@@ -1,0 +1,19 @@
+{
+ "n_windows": 256,
+ "elapsed_s": 9.22,
+ "windows_per_s": 27.76,
+ "est_50k_cpu_hours_8workers": 0.5,
+ "buckets": {
+  "family": 128,
+  "global_le60": 59,
+  "gt60": 38,
+  "ocean": 31
+ },
+ "land_coast_pct": 87.9,
+ "gt60_pct": 18.4,
+ "ice_like_count": 0,
+ "ice_like_pct": 0.0,
+ "max_quant_err_m": 0.0474,
+ "families_covered": 19,
+ "disk_mb": 46.3
+}

@@ -72,3 +72,16 @@ Clean-room Priority-Flood + D8 accumulation (`64×64` at `1.92 km`, stream thres
 | `blockouts` (smooth/terraced) | **78.4%** / 93.6% | 0.3101 | 0.00% |
 
 - Smooth blockouts produce **7.4×** more straight/parallel grid-aligned D8 channels than real Earth plans (`78.4%` vs `10.6%`), and real-plan drainage density strongly leaks true 240 m roughness (`Spearman rho = -0.839` vs `S_m`), confirming the plan's decision to exclude drainage conditioning from G2.
+
+---
+
+## Sample Data Pack & Sketch Degradations (`sketch.py`, `pack_data.py`)
+
+Verified locally on an 8-worker 256-window sample shard (`build/g2-sample-pack`, `cop240_global.tif` + ETOPO 2022 60s). Details: [`pack_sample_summary.json`](pack_sample_summary.json), [`packer_sketch_samples.jpg`](packer_sketch_samples.jpg).
+
+- **Sketch suite (`sketch.py --selftest --render-samples`):** All 7 degradation modes (`clean`, `clean_soft`, `blur`, `quantise`, `elastic_warp`, `voronoi_morph`, `contrast_flatten`) passed `200`-trial selftest with strength `s` spanning `0.00 / 0.45 / 0.82` (min/med/max), leaving local `plan_spread` untouched so G2 learns relief amplitude from spread and fidelity from `s`.
+- **Sample shard (`n = 256`, 8 Mac CPU workers):**
+  - Packed **256 / 256** windows in **`9.22 s`** (**`27.76 windows/s`** → estimated **`~0.50 CPU hours`** for a full 50k pack on 8 Mac cores, or ~10–15 min on a multi-core Colab CPU VM; `46.3 MB` for 256 windows → **`~9.0 GB`** for 50k windows).
+  - **Bucket split:** `family=128` (50.0%, all **19/19** families covered), `global_le60=59` (23.0%), `gt60=38`, `ocean=31`; overall `land_coast_pct = 87.9%`, total `gt60_pct = 18.4%`, `ice_like_pct = 0.0%` (`0` high-flat arctic ice windows).
+  - **Accuracy & cleanliness:** `leaks = 0` (`excluded_from_training`), `uint16` quantization max error **`0.0474 m`**.
+  - **Live dataloader + `G2UNet` check:** Mmap decode + random D4 symmetry + `sketch.degrade_plan` + conditioning dropout (`B=8` on `mps`) ran 2 forward+backward training steps with finite MSE losses (`0.8090 → 0.4864`).
