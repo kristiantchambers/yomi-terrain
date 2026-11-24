@@ -110,7 +110,18 @@ def _extract_one(job: tuple) -> dict | None:
     }
 
 
-def _load_named_family_anchors() -> dict[str, list[tuple[float, float]]]:
+def _load_named_family_anchors(anchors_json: Path | None = None) -> dict[str, list[tuple[float, float]]]:
+    p_std = Path(anchors_json) if anchors_json else (HERE / "family_anchors.json")
+    if p_std.is_file():
+        raw = json.loads(p_std.read_text())
+        out = {}
+        for k, pts in raw.items():
+            fam = G.norm_family(k)
+            if fam:
+                valid = [(float(la), float(lo)) for la, lo in pts if not G.excluded_from_training(float(la), float(lo))]
+                if valid:
+                    out[fam] = valid
+        return out
     by_fam: dict[str, dict[tuple[float, float], tuple[float, float]]] = {f: {} for f in G.FAMILIES}
     for p in sorted(glob.glob(str(G.PILGRIM_REPO / "runtime/tdrt/tools/train/landform_places*.json"))):
         d = json.loads(Path(p).read_text())
@@ -134,13 +145,22 @@ def _cos_weights(pts: list[tuple[float, float]]) -> np.ndarray:
     return w / w.sum()
 
 
-def _build_candidate_jobs(n_target: int, seed: int = 2026) -> tuple[dict[str, list[tuple]], dict[str, int]]:
+def _build_candidate_jobs(
+    n_target: int,
+    seed: int = 2026,
+    cop_path: Path | None = None,
+    etopo_path: Path | None = None,
+    anchors_json: Path | None = None,
+    total_n_for_cap: int | None = None,
+) -> tuple[dict[str, list[tuple]], dict[str, int]]:
     import rasterio
     from rasterio.enums import Resampling
     rng = np.random.default_rng(seed)
-    anchors = _load_named_family_anchors()
+    anchors = _load_named_family_anchors(anchors_json)
+    cop_p = Path(cop_path) if cop_path else G.COP240_DEFAULT
+    etopo_p = Path(etopo_path) if etopo_path else G.ETOPO60_DEFAULT
 
-    with rasterio.open(G.COP240_DEFAULT) as cds, rasterio.open(G.ETOPO60_DEFAULT) as eds:
+    with rasterio.open(cop_p) as cds, rasterio.open(etopo_p) as eds:
         a_cop = cds.read(1, out_shape=(145, 360), resampling=Resampling.nearest)
         cop_v = (a_cop != cds.nodata)
         et = eds.read(1, out_shape=(180, 360), resampling=Resampling.average)
@@ -181,11 +201,12 @@ def _build_candidate_jobs(n_target: int, seed: int = 2026) -> tuple[dict[str, li
             if -4500.0 <= float(et[r, c]) <= -60.0 and not G.excluded_from_training(la, lo):
                 ocean_pts.append((la, lo))
 
-    # Cap total family share when large n_target would over-duplicate scarce anchors (>15-20 copies/anchor)
+    # Cap total family share when large packs would over-duplicate scarce anchors (<=18 copies/anchor globally)
     total_anchors = sum(len(v) for v in anchors.values())
     max_per_anchor = 18
-    n_fam_raw = int(round(n_target * 0.50))
-    n_fam = min(n_fam_raw, total_anchors * max_per_anchor) if n_target >= 1000 else n_fam_raw
+    cap_n = int(total_n_for_cap or n_target)
+    fam_frac = min(0.50, (total_anchors * max_per_anchor) / max(float(cap_n), 1.0)) if cap_n >= 1000 else 0.50
+    n_fam = int(round(n_target * fam_frac))
     n_gt60 = int(round(n_target * 0.15))
     n_ocean = int(round(n_target * 0.12))
     n_glob = n_target - n_fam - n_gt60 - n_ocean
@@ -257,11 +278,25 @@ def _build_candidate_jobs(n_target: int, seed: int = 2026) -> tuple[dict[str, li
     return pools, quotas
 
 
-def pack_shard(out_dir: Path, n_target: int = 256, workers: int = 8, seed: int = 2026) -> dict:
+def pack_shard(
+    out_dir: Path,
+    n_target: int = 256,
+    workers: int = 8,
+    seed: int = 2026,
+    cop_path: Path | None = None,
+    etopo_path: Path | None = None,
+    anchors_json: Path | None = None,
+    total_n_for_cap: int | None = None,
+) -> dict:
     t0 = time.time()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    pools, quotas = _build_candidate_jobs(n_target, seed=seed)
+    cop_p = Path(cop_path) if cop_path else G.COP240_DEFAULT
+    etopo_p = Path(etopo_path) if etopo_path else G.ETOPO60_DEFAULT
+    pools, quotas = _build_candidate_jobs(
+        n_target, seed=seed, cop_path=cop_p, etopo_path=etopo_p,
+        anchors_json=anchors_json, total_n_for_cap=total_n_for_cap,
+    )
     ice_cap = max(1, int(math.floor(0.018 * n_target)))   # strictly < 2%
 
     picked = []
@@ -279,7 +314,7 @@ def pack_shard(out_dir: Path, n_target: int = 256, workers: int = 8, seed: int =
     with ProcessPoolExecutor(
         max_workers=workers,
         initializer=_init_worker,
-        initargs=(str(G.COP240_DEFAULT), str(G.ETOPO60_DEFAULT)),
+        initargs=(str(cop_p), str(etopo_p)),
     ) as ex:
         try:
             while len(picked) < n_target:
@@ -364,20 +399,47 @@ def pack_shard(out_dir: Path, n_target: int = 256, workers: int = 8, seed: int =
 
 
 class G2ShardDataset:
-    """Memory-mapped reader over one or more packed Stage G shards."""
+    """Memory-mapped reader over one or more packed Stage G shards (zero Python-dict COW in DataLoader workers)."""
 
     def __init__(self, pack_dir: Path | str):
         d = Path(pack_dir)
-        self.hq = np.load(d / "h240_q.npy", mmap_mode="r")
-        self.hsc = np.load(d / "h240_scale.npy", mmap_mode="r")
-        self.pm = np.load(d / "plan_mean.npy", mmap_mode="r")
-        self.ps = np.load(d / "plan_spread.npy", mmap_mode="r")
-        self.sea = np.load(d / "sea_mask.npy", mmap_mode="r")
-        self.dbits = np.load(d / "deep_sea_bits.npy", mmap_mode="r")
-        self.metas = json.loads((d / "meta.json").read_text())
-        self.pad_win = int(self.hq.shape[-1])
-        self.c_sz = int(self.pm.shape[-1])
-        self.n = len(self.metas)
+        if (d / "h240_q.npy").is_file():
+            shard_dirs = [d]
+        else:
+            shard_dirs = sorted(p.parent for p in d.glob("shard_*/h240_q.npy"))
+            if not shard_dirs:
+                shard_dirs = sorted(p.parent for p in d.glob("*/h240_q.npy"))
+        assert shard_dirs, f"No Stage G shards (h240_q.npy) found under {d}"
+
+        self.shard_dirs = shard_dirs
+        self._shards = []
+        self._offsets = [0]
+        fam_idx_all = []
+        self.metas = []
+        for sd in shard_dirs:
+            hq = np.load(sd / "h240_q.npy", mmap_mode="r")
+            hsc = np.load(sd / "h240_scale.npy", mmap_mode="r")
+            pm = np.load(sd / "plan_mean.npy", mmap_mode="r")
+            ps = np.load(sd / "plan_spread.npy", mmap_mode="r")
+            sea = np.load(sd / "sea_mask.npy", mmap_mode="r")
+            dbits = np.load(sd / "deep_sea_bits.npy", mmap_mode="r")
+            ms = json.loads((sd / "meta.json").read_text())
+            self._shards.append((hq, hsc, pm, ps, sea, dbits))
+            self._offsets.append(self._offsets[-1] + len(ms))
+            self.metas.extend(ms)
+            for m in ms:
+                fam = G.norm_family(m.get("family", ""))
+                fam_idx_all.append(G.FAMILIES.index(fam) if fam else -1)
+
+        self._offsets_np = np.array(self._offsets, dtype=np.int64)
+        self.fam_idx = np.array(fam_idx_all, dtype=np.int16)
+        self.pad_win = int(self._shards[0][0].shape[-1])
+        self.c_sz = int(self._shards[0][2].shape[-1])
+        self.n = int(self._offsets[-1])
+
+    def _locate(self, global_i: int) -> tuple[int, int]:
+        si = int(np.searchsorted(self._offsets_np, global_i, side="right")) - 1
+        return si, int(global_i - self._offsets_np[si])
 
     def make_cpu_raw(self, idx: np.ndarray, rng: np.random.Generator, clean_only: bool = False) -> dict[str, np.ndarray]:
         B = len(idx)
@@ -392,14 +454,16 @@ class G2ShardDataset:
         s_arr = np.empty(B, dtype=np.float32)
         st_arr = np.empty(B, dtype=np.float32)
 
-        for b, i in enumerate(idx):
-            m = self.metas[int(i)]
-            base_m, step_m = float(self.hsc[i, 0]), float(self.hsc[i, 1])
-            h = self.hq[i].astype(np.float32) * step_m + base_m
-            dp = np.unpackbits(self.dbits[i])[:P * P].reshape(P, P).astype(np.float32)
-            pmc = self.pm[i].astype(np.float32)
-            psc = self.ps[i].astype(np.float32)
-            sc = self.sea[i].astype(np.float32)
+        for b, gi in enumerate(idx):
+            gi_int = int(gi)
+            si, li = self._locate(gi_int)
+            hq, hsc, pm, ps, sea, dbits = self._shards[si]
+            base_m, step_m = float(hsc[li, 0]), float(hsc[li, 1])
+            h = hq[li].astype(np.float32) * step_m + base_m
+            dp = np.unpackbits(dbits[li])[:P * P].reshape(P, P).astype(np.float32)
+            pmc = pm[li].astype(np.float32)
+            psc = ps[li].astype(np.float32)
+            sc = sea[li].astype(np.float32)
 
             if not clean_only:
                 k_rot = int(rng.integers(0, 4))
@@ -422,8 +486,7 @@ class G2ShardDataset:
             else:
                 deg_pm, deg_sea, s_val, spread_keep = pmc, sc, 0.0, True
 
-            fam = G.norm_family(m["family"])
-            fi = G.FAMILIES.index(fam) if fam else -1
+            fi = int(self.fam_idx[gi_int])
             fam_keep = bool(fi >= 0 and (clean_only or rng.random() < 0.75))
 
             h_pad[b] = h
@@ -552,15 +615,109 @@ def verify_pack_and_train_step(pack_dir: Path) -> dict:
     return res
 
 
+def _copy_dir_sync(src: Path, dst: Path):
+    import shutil
+    dst.mkdir(parents=True, exist_ok=True)
+    for f in sorted(src.iterdir()):
+        if f.is_file():
+            tmp = dst / (f.name + ".tmp")
+            shutil.copy2(f, tmp)
+            os.replace(tmp, dst / f.name)
+
+
+def pack_multi_shards(
+    out_dir: Path,
+    n_total: int,
+    shards: int,
+    workers: int,
+    seed: int,
+    cop_path: Path | None = None,
+    etopo_path: Path | None = None,
+    anchors_json: Path | None = None,
+    resume: bool = False,
+    sync_dir: Path | None = None,
+) -> dict:
+    t0 = time.time()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    per = [n_total // shards + (1 if i < (n_total % shards) else 0) for i in range(shards)]
+    summaries = []
+    for si, n_s in enumerate(per):
+        sd = out_dir / f"shard_{si:02d}"
+        sd_sync = (Path(sync_dir) / f"shard_{si:02d}") if sync_dir else None
+        if resume and (sd / "pack_summary.json").is_file():
+            s = json.loads((sd / "pack_summary.json").read_text())
+            print(f"Skipping existing shard_{si:02d} ({s['n_windows']} windows)", flush=True)
+            summaries.append(s)
+            if sd_sync is not None and not (sd_sync / "pack_summary.json").is_file():
+                _copy_dir_sync(sd, sd_sync)
+            continue
+        if resume and sd_sync is not None and (sd_sync / "pack_summary.json").is_file():
+            print(f"Copying already-synced shard_{si:02d} from {sd_sync}...", flush=True)
+            _copy_dir_sync(sd_sync, sd)
+            summaries.append(json.loads((sd / "pack_summary.json").read_text()))
+            continue
+        print(f"\n=== Packing shard_{si:02d}/{shards:02d} (n={n_s}, seed={seed + si * 997}) ===", flush=True)
+        s = pack_shard(
+            sd, n_target=n_s, workers=workers, seed=seed + si * 997,
+            cop_path=cop_path, etopo_path=etopo_path, anchors_json=anchors_json,
+            total_n_for_cap=n_total,
+        )
+        summaries.append(s)
+        if sd_sync is not None:
+            print(f"  Syncing shard_{si:02d} -> {sd_sync}...", flush=True)
+            _copy_dir_sync(sd, sd_sync)
+
+    tot_win = sum(s["n_windows"] for s in summaries)
+    tot_mb = round(sum(s["disk_mb"] for s in summaries), 1)
+    tot_ice = sum(s["ice_like_count"] for s in summaries)
+    agg = {
+        "n_windows": tot_win,
+        "shards": shards,
+        "pad_win": G.PAD_WIN,
+        "disk_mb": tot_mb,
+        "ice_like_count": tot_ice,
+        "ice_like_pct": round(100.0 * tot_ice / max(tot_win, 1), 2),
+        "max_quant_err_m": max(s["max_quant_err_m"] for s in summaries),
+        "elapsed_min": round((time.time() - t0) / 60.0, 2),
+    }
+    (out_dir / "pack_summary.json").write_text(json.dumps(agg, indent=1) + "\n")
+    if sync_dir is not None:
+        import shutil
+        Path(sync_dir).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out_dir / "pack_summary.json", Path(sync_dir) / "pack_summary.json")
+    print("Multi-shard pack summary:", json.dumps(agg), flush=True)
+    return agg
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", default=str(REPO / "build/g2-sample-pack"))
     ap.add_argument("--n", type=int, default=256)
+    ap.add_argument("--shards", type=int, default=1)
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 4))
     ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--cop-path", default="")
+    ap.add_argument("--etopo-path", default="")
+    ap.add_argument("--anchors-json", default="")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--sync-dir", default="")
     ap.add_argument("--verify", action="store_true")
     a = ap.parse_args()
-    pack_shard(Path(a.out), n_target=a.n, workers=a.workers, seed=a.seed)
+    cop_p = Path(a.cop_path) if a.cop_path else None
+    etopo_p = Path(a.etopo_path) if a.etopo_path else None
+    anc_p = Path(a.anchors_json) if a.anchors_json else None
+    sync_p = Path(a.sync_dir) if a.sync_dir else None
+    if a.shards > 1:
+        pack_multi_shards(
+            Path(a.out), n_total=a.n, shards=a.shards, workers=a.workers, seed=a.seed,
+            cop_path=cop_p, etopo_path=etopo_p, anchors_json=anc_p, resume=a.resume, sync_dir=sync_p,
+        )
+    else:
+        pack_shard(
+            Path(a.out), n_target=a.n, workers=a.workers, seed=a.seed,
+            cop_path=cop_p, etopo_path=etopo_p, anchors_json=anc_p,
+        )
     if a.verify:
         verify_pack_and_train_step(Path(a.out))
 

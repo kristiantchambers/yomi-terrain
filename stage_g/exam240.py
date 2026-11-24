@@ -27,13 +27,8 @@ import time
 from pathlib import Path
 
 import numpy as np
-import rasterio
 import torch
 from PIL import Image, ImageDraw
-from rasterio.enums import Resampling
-from rasterio.merge import merge as rio_merge
-from rasterio.transform import from_origin
-from rasterio.warp import reproject, transform_bounds
 from scipy import ndimage, stats
 
 HERE = Path(__file__).resolve().parent
@@ -476,6 +471,11 @@ def _aggregate_group(scores: list[dict], drawn_feats: list[np.ndarray], truth_fe
 
 def _sample_usgs_lidar_240(lat: float, lon: float, n: int = 256) -> np.ndarray | None:
     """Reproject intersecting USGS 3DEP 1/3" (~10 m) tiles onto the exact local LAEA 240 m grid."""
+    import rasterio
+    from rasterio.enums import Resampling
+    from rasterio.merge import merge as rio_merge
+    from rasterio.transform import from_origin
+    from rasterio.warp import reproject, transform_bounds
     dst_crs = f"+proj=laea +lat_0={float(lat)} +lon_0={float(lon)} +datum=WGS84 +units=m +no_defs"
     half = 0.5 * n * G.DX
     dst_transform = from_origin(-half, half, G.DX, G.DX)
@@ -574,6 +574,7 @@ def _make_buyer_maps() -> dict[str, np.ndarray]:
 
 
 def build_fixture():
+    import rasterio
     t0 = time.time()
     FIX_PATH.parent.mkdir(parents=True, exist_ok=True)
     arrays, metas = {}, []
@@ -753,8 +754,10 @@ def _make_g2_drawer(net, dev: torch.device, steps: int = 1, guide: float = 1.0,
 # ---- Evaluation runner ----
 
 def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g2_steps: int = 1,
-                   g2_guide: float = 1.0, g2_guide_net=None, g2_apg_eta: float = 1.0, amp: bool = False) -> dict:
-    z = np.load(FIX_PATH, allow_pickle=True)
+                   g2_guide: float = 1.0, g2_guide_net=None, g2_apg_eta: float = 1.0, amp: bool = False,
+                   fixture_path: Path | str = FIX_PATH, skip_lv30: bool = False,
+                   return_buyer_vis: bool = False):
+    z = np.load(fixture_path, allow_pickle=True)
     metas = json.loads(str(z["meta"].item()))
 
     fork_ref = None
@@ -930,7 +933,7 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
         }
 
     # Buyer-style map probe (blockout, noise, azgaar, sketch)
-    buyer_res = {}
+    buyer_res, buyer_vis = {}, {}
     for bname in ("buyer_blockout", "buyer_noise", "buyer_azgaar", "buyer_sketch"):
         bpm = z[f"{bname}_pm56"]
         bps = np.maximum(z[f"{bname}_ps56"], 25.0).astype(np.float32)  # realistic mountain spread when smooth
@@ -945,8 +948,10 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
             sv = 0.7 if bname in ("buyer_blockout", "buyer_azgaar", "buyer_sketch") else 0.6
             bd = g2_draw_pad(bpm, bps, bsea, out_n=256, crop_c0=12, seed=400, fam_idx=-1, strength_s=sv, spread_told=True)
         buyer_res[bname] = _score_buyer_single(bd)
+        buyer_vis[bname] = bd.astype(np.float32)
 
-    ds_lv30 = _downstream_lv30_score(drawn_crops_64, truth_crops_64) if drawn_crops_64 else {}
+    can_lv30 = (not skip_lv30) and (PILGRIM / "build/onnx-probe").is_dir() and bool(drawn_crops_64)
+    ds_lv30 = _downstream_lv30_score(drawn_crops_64, truth_crops_64) if can_lv30 else {}
 
     report = {
         "mode": mode,
@@ -962,6 +967,8 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
         "downstream_lv30": ds_lv30,
         "per_window": per_window,
     }
+    if return_buyer_vis:
+        return report, drawn_vis, buyer_vis
     return report, drawn_vis
 
 
@@ -1025,14 +1032,55 @@ def run_all_baselines():
     print(f"Saved visual comparison sheet: {OUT_EVIDENCE / 'exam240_ref_sheet.jpg'}")
 
 
+def render_g2_sheet(fixture_path: Path | str, drawn_vis: dict[str, np.ndarray],
+                    buyer_vis: dict[str, np.ndarray], out_jpg: Path | str, title: str = "G2"):
+    """Render a 2-block inspection sheet: 8 held-out regions (truth vs G2, incl. >60 deg) + 4 buyer maps (in vs G2)."""
+    z = np.load(fixture_path, allow_pickle=True)
+    metas = {m["name"]: m for m in json.loads(str(z["meta"].item()))}
+    vis_names = [
+        "co_grand_canyon", "alps_bernese", "him_everest", "karst_guilin",
+        "sahara_tassili", "andes_iquique", "norway_sognefjord", "alaska_denali",
+    ]
+    px = 256
+    rows = []
+    for i in range(0, len(vis_names), 2):
+        row = Image.new("RGB", (px * 4, px), (20, 20, 20))
+        for j in range(2):
+            name = vis_names[i + j]
+            idx = metas[name]["idx"]
+            row.paste(_panel(z[f"truth240_{idx}"], f"{name}: truth", px=px), (j * 2 * px, 0))
+            row.paste(_panel(drawn_vis[name], f"{name}: {title}", px=px), ((j * 2 + 1) * px, 0))
+        rows.append(row)
+    b_names = ("buyer_blockout", "buyer_noise", "buyer_azgaar", "buyer_sketch")
+    for i in range(0, len(b_names), 2):
+        row = Image.new("RGB", (px * 4, px), (20, 20, 20))
+        for j in range(2):
+            bn = b_names[i + j]
+            inp = z[f"{bn}_h448"][96:352, 96:352]
+            row.paste(_panel(inp, f"{bn}: input", px=px), (j * 2 * px, 0))
+            row.paste(_panel(buyer_vis[bn], f"{bn}: {title}", px=px), ((j * 2 + 1) * px, 0))
+        rows.append(row)
+    sheet = Image.new("RGB", (px * 4, px * len(rows)), (20, 20, 20))
+    for k, r in enumerate(rows):
+        sheet.paste(r, (0, k * px))
+    out_p = Path(out_jpg)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_p, quality=90)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--build-fixture", action="store_true")
     ap.add_argument("--run", choices=("baseline_cubic", "baseline_fbm", "ref_fork240", "g2", "all"))
+    ap.add_argument("--fixture", default=str(FIX_PATH))
     ap.add_argument("--g2-ckpt", default="")
+    ap.add_argument("--g2-guide-ckpt", default="")
     ap.add_argument("--g2-steps", type=int, default=1)
     ap.add_argument("--g2-guide", type=float, default=1.0)
     ap.add_argument("--g2-apg-eta", type=float, default=1.0)
+    ap.add_argument("--amp", action="store_true")
+    ap.add_argument("--skip-lv30", action="store_true")
+    ap.add_argument("--sheet", default="")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     if a.build_fixture:
@@ -1043,28 +1091,40 @@ def main():
         import g2_net as N
         assert a.g2_ckpt, "--g2-ckpt required for --run g2"
         dev = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
-        sd = torch.load(a.g2_ckpt, map_location="cpu", weights_only=False)
-        meta_k = sd.get("meta", {}) if isinstance(sd, dict) else {}
-        w = sd["ema"] if (isinstance(sd, dict) and "ema" in sd and isinstance(sd["ema"], dict) and "inp.weight" in sd["ema"]) else (
-            sd["net"] if (isinstance(sd, dict) and "net" in sd) else sd
+
+        def _load_net(p_str: str):
+            sd = torch.load(p_str, map_location="cpu", weights_only=False)
+            meta_k = sd.get("meta", {}) if isinstance(sd, dict) else {}
+            w = sd["ema"] if (isinstance(sd, dict) and "ema" in sd and isinstance(sd["ema"], dict) and "inp.weight" in sd["ema"]) else (
+                sd["net"] if (isinstance(sd, dict) and "net" in sd) else sd
+            )
+            m = N.G2UNet(
+                ch=tuple(meta_k.get("ch", (48, 96, 192, 256, 384))),
+                blocks=tuple(meta_k.get("blocks", (2, 2, 2, 3, 3))),
+                td=int(meta_k.get("td", 192)),
+                dilations=tuple(meta_k.get("dilations", (2,))),
+                l3_attn=bool(meta_k.get("l3_attn", True)),
+                l4_dilations=tuple(meta_k.get("l4_dilations", (1,))),
+            ).to(dev).eval()
+            m.load_state_dict(w)
+            return m
+
+        net = _load_net(a.g2_ckpt)
+        guide_net = _load_net(a.g2_guide_ckpt) if a.g2_guide_ckpt else None
+        rep, vis, bvis = evaluate_model(
+            "g2", g2_net=net, g2_dev=dev, g2_steps=a.g2_steps, g2_guide=a.g2_guide,
+            g2_guide_net=guide_net, g2_apg_eta=a.g2_apg_eta, amp=a.amp,
+            fixture_path=a.fixture, skip_lv30=a.skip_lv30, return_buyer_vis=True,
         )
-        net = N.G2UNet(
-            ch=tuple(meta_k.get("ch", (48, 96, 192, 256, 384))),
-            blocks=tuple(meta_k.get("blocks", (2, 2, 2, 3, 3))),
-            td=int(meta_k.get("td", 192)),
-            dilations=tuple(meta_k.get("dilations", (2,))),
-            l3_attn=bool(meta_k.get("l3_attn", True)),
-            l4_dilations=tuple(meta_k.get("l4_dilations", (1,))),
-        ).to(dev).eval()
-        net.load_state_dict(w)
-        rep, _ = evaluate_model("g2", g2_net=net, g2_dev=dev, g2_steps=a.g2_steps, g2_guide=a.g2_guide, g2_apg_eta=a.g2_apg_eta)
         out_p = Path(a.out) if a.out else (OUT_EVIDENCE / "g2_eval.json")
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(rep, indent=1) + "\n")
+        if a.sheet:
+            render_g2_sheet(a.fixture, vis, bvis, a.sheet, title=f"G2 s={a.g2_steps}")
         print(json.dumps({k: rep[k] for k in ("mode", "below_60", "above_60", "lidar_240", "coastal", "seam", "dial_probe", "sketch_probe", "untold_spread_probe", "downstream_lv30")}, indent=1))
     elif a.run:
         OUT_EVIDENCE.mkdir(parents=True, exist_ok=True)
-        rep, _ = evaluate_model(a.run)
+        rep, _ = evaluate_model(a.run, fixture_path=a.fixture, skip_lv30=a.skip_lv30)
         (OUT_EVIDENCE / f"{a.run}.json").write_text(json.dumps(rep, indent=1) + "\n")
         print(json.dumps({k: rep[k] for k in ("mode", "below_60", "above_60", "lidar_240", "coastal", "seam", "dial_probe", "buyer_maps", "downstream_lv30")}, indent=1))
 
