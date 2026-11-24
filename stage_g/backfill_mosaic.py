@@ -234,23 +234,14 @@ def _load_meta_block_4500(chm_path: Path, lat10: int, lon10: int) -> np.ndarray:
 
 def _fetch_cop_450(tile_name: str, retries: int = 4) -> np.ndarray | None:
     url = COP_COG_URL.format(n=tile_name)
-    env_opts = {
-        "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
-        "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif",
-        "GDAL_HTTP_MAX_RETRY": "4",
-        "GDAL_HTTP_RETRY_DELAY": "2",
-        "GDAL_HTTP_TIMEOUT": "45",
-        "VSI_CACHE": "TRUE",
-    }
     for attempt in range(retries):
         try:
-            with rasterio.Env(**env_opts):
-                with rasterio.open(url) as src:
-                    arr = src.read(1, out_shape=(PPD, PPD), resampling=Resampling.average).astype(np.float32)
-                    nod = src.nodata
-                    if nod is not None and np.isfinite(nod):
-                        arr = np.where(arr == nod, np.nan, arr)
-                    return arr
+            with rasterio.open(url) as src:
+                arr = src.read(1, out_shape=(PPD, PPD), resampling=Resampling.average).astype(np.float32)
+                nod = src.nodata
+                if nod is not None and np.isfinite(nod):
+                    arr = np.where(arr == nod, np.nan, arr)
+                return arr
         except Exception:
             if attempt + 1 < retries:
                 time.sleep(1.5 * (attempt + 1))
@@ -326,6 +317,15 @@ def build_or_backfill(
     only_tiles: set[tuple[int, int]] | None = None,
     tmp_dir: Path | None = None,
 ) -> dict:
+    # Configure GDAL once at process level (VSI_CACHE=FALSE avoids O(N^2) RAM/lookup bloat across 19k COGs)
+    os.environ["VSI_CACHE"] = "FALSE"
+    os.environ["GDAL_CACHEMAX"] = "128"
+    os.environ["GDAL_DISABLE_READDIR_ON_OPEN"] = "EMPTY_DIR"
+    os.environ["CPL_VSIL_CURL_ALLOWED_EXTENSIONS"] = ".tif"
+    os.environ["GDAL_HTTP_MAX_RETRY"] = "4"
+    os.environ["GDAL_HTTP_RETRY_DELAY"] = "2"
+    os.environ["GDAL_HTTP_TIMEOUT"] = "45"
+
     t0 = time.time()
     out_path = Path(out_path)
     if not out_path.exists():
@@ -385,67 +385,72 @@ def build_or_backfill(
 
     written, failed, blocks_done = 0, 0, 0
     try:
-        with rasterio.open(out_path, "r+") as dst, ThreadPoolExecutor(max_workers=1) as dl_ex:
+        with ThreadPoolExecutor(max_workers=1) as dl_ex:
             next_fut = dl_ex.submit(_dl_meta_for, blocks[0]) if blocks else None
-            for bi, (lat10, lon10) in enumerate(blocks):
-                t_b = time.time()
-                tile_jobs = by_block[(lat10, lon10)]
+            # Flush & close mosaic every 10 blocks so TIFF IFD persists for --resume and GDAL cache stays flat
+            for chunk_start in range(0, len(blocks), 10):
+                chunk_end = min(chunk_start + 10, len(blocks))
+                with rasterio.Env(GDAL_CACHEMAX="256", VSI_CACHE="FALSE"):
+                    with rasterio.open(out_path, "r+") as dst:
+                        for bi in range(chunk_start, chunk_end):
+                            lat10, lon10 = blocks[bi]
+                            t_b = time.time()
+                            tile_jobs = by_block[(lat10, lon10)]
 
-                # Wait for prefetched Meta CHM and immediately start prefetching the next block's Meta CHM
-                chm_file = next_fut.result() if next_fut is not None else None
-                next_fut = dl_ex.submit(_dl_meta_for, blocks[bi + 1]) if (bi + 1 < len(blocks)) else None
+                            # Wait for prefetched Meta CHM and immediately start prefetching the next block's Meta CHM
+                            chm_file = next_fut.result() if next_fut is not None else None
+                            next_fut = dl_ex.submit(_dl_meta_for, blocks[bi + 1]) if (bi + 1 < len(blocks)) else None
 
-                chm_grid = None
-                if chm_file is not None:
-                    try:
-                        chm_grid = _load_meta_block_4500(chm_file, lat10, lon10)
-                    except Exception as e:
-                        print(f"  WARN: Meta CHM read failed for {chm_file.name}: {e}", flush=True)
-                    finally:
-                        chm_file.unlink(missing_ok=True)
+                            chm_grid = None
+                            if chm_file is not None:
+                                try:
+                                    chm_grid = _load_meta_block_4500(chm_file, lat10, lon10)
+                                except Exception as e:
+                                    print(f"  WARN: Meta CHM read failed for {chm_file.name}: {e}", flush=True)
+                                finally:
+                                    chm_file.unlink(missing_ok=True)
 
-                # 2) Fetch all missing Copernicus 1-deg COG overviews in this 10-deg block in parallel
-                fetched: dict[tuple[int, int], np.ndarray | None] = {}
-                with ThreadPoolExecutor(max_workers=cop_workers) as ex:
-                    futs = {ex.submit(_fetch_cop_450, name): (la, lo) for la, lo, name in tile_jobs}
-                    for fut in as_completed(futs):
-                        fetched[futs[fut]] = fut.result()
+                            # 2) Fetch all missing Copernicus 1-deg COG overviews in this 10-deg block in parallel
+                            fetched: dict[tuple[int, int], np.ndarray | None] = {}
+                            with ThreadPoolExecutor(max_workers=cop_workers) as ex:
+                                futs = {ex.submit(_fetch_cop_450, name): (la, lo) for la, lo, name in tile_jobs}
+                                for fut in as_completed(futs):
+                                    fetched[futs[fut]] = fut.result()
 
-                # 3) Subtract canopy (coastal-guarded) and write 1-deg blocks into mosaic
-                blk_ok = 0
-                for la, lo, _ in tile_jobs:
-                    cop = fetched.get((la, lo))
-                    if cop is None:
-                        failed += 1
-                        continue
-                    chm_sub = None
-                    if chm_grid is not None:
-                        # chm_grid covers [lat10, lat10+10] x [lon10, lon10+10], row 0 = lat10+10
-                        r0 = (lat10 + 10 - (la + 1)) * PPD
-                        c0 = (lo - lon10) * PPD
-                        chm_sub = chm_grid[r0:r0 + PPD, c0:c0 + PPD]
-                    q = _apply_canopy_and_quantize(cop, chm_sub)
-                    row0 = (LAT_MAX - (la + 1)) * PPD
-                    col0 = (lo - LON_MIN) * PPD
-                    dst.write(q, 1, window=Window(col0, row0, PPD, PPD))
-                    written += 1
-                    blk_ok += 1
+                            # 3) Subtract canopy (coastal-guarded) and write 1-deg blocks into mosaic
+                            blk_ok = 0
+                            for la, lo, _ in tile_jobs:
+                                cop = fetched.get((la, lo))
+                                if cop is None:
+                                    failed += 1
+                                    continue
+                                chm_sub = None
+                                if chm_grid is not None:
+                                    r0 = (lat10 + 10 - (la + 1)) * PPD
+                                    c0 = (lo - lon10) * PPD
+                                    chm_sub = chm_grid[r0:r0 + PPD, c0:c0 + PPD]
+                                q = _apply_canopy_and_quantize(cop, chm_sub)
+                                row0 = (LAT_MAX - (la + 1)) * PPD
+                                col0 = (lo - LON_MIN) * PPD
+                                dst.write(q, 1, window=Window(col0, row0, PPD, PPD))
+                                written += 1
+                                blk_ok += 1
 
-                blocks_done += 1
-                if (bi + 1) % 5 == 0 or bi == 0 or bi + 1 == len(blocks):
-                    print(
-                        json.dumps({
-                            "block": f"{bi + 1}/{len(blocks)}",
-                            "cell": [lat10, lon10],
-                            "blk_tiles": f"{blk_ok}/{len(tile_jobs)}",
-                            "has_chm": chm_grid is not None,
-                            "written_total": written,
-                            "failed_total": failed,
-                            "blk_s": round(time.time() - t_b, 1),
-                            "elapsed_min": round((time.time() - t0) / 60.0, 2),
-                        }),
-                        flush=True,
-                    )
+                            blocks_done += 1
+                            if (bi + 1) % 5 == 0 or bi == 0 or bi + 1 == len(blocks):
+                                print(
+                                    json.dumps({
+                                        "block": f"{bi + 1}/{len(blocks)}",
+                                        "cell": [lat10, lon10],
+                                        "blk_tiles": f"{blk_ok}/{len(tile_jobs)}",
+                                        "has_chm": chm_grid is not None,
+                                        "written_total": written,
+                                        "failed_total": failed,
+                                        "blk_s": round(time.time() - t_b, 1),
+                                        "elapsed_min": round((time.time() - t0) / 60.0, 2),
+                                    }),
+                                    flush=True,
+                                )
     finally:
         if tmp_dir is None:
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -468,6 +473,15 @@ def download_etopo(dest: Path) -> Path:
     if dest.is_file() and dest.stat().st_size > 300_000_000:
         print(f"ETOPO already present: {dest} ({dest.stat().st_size / 1e6:.1f} MB)", flush=True)
         return dest
+    # Configure GDAL once at process level (VSI_CACHE=FALSE avoids O(N^2) RAM/lookup bloat across 19k COGs)
+    os.environ["VSI_CACHE"] = "FALSE"
+    os.environ["GDAL_CACHEMAX"] = "128"
+    os.environ["GDAL_DISABLE_READDIR_ON_OPEN"] = "EMPTY_DIR"
+    os.environ["CPL_VSIL_CURL_ALLOWED_EXTENSIONS"] = ".tif"
+    os.environ["GDAL_HTTP_MAX_RETRY"] = "4"
+    os.environ["GDAL_HTTP_RETRY_DELAY"] = "2"
+    os.environ["GDAL_HTTP_TIMEOUT"] = "45"
+
     t0 = time.time()
     print(f"Downloading NOAA ETOPO 2022 60s -> {dest}...", flush=True)
     ok = _download_file(ETOPO_URL, dest, connections=8)
