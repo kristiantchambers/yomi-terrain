@@ -390,7 +390,7 @@ def build_or_backfill(
             # Flush & close mosaic every 10 blocks so TIFF IFD persists for --resume and GDAL cache stays flat
             for chunk_start in range(0, len(blocks), 10):
                 chunk_end = min(chunk_start + 10, len(blocks))
-                with rasterio.Env(GDAL_CACHEMAX="256", VSI_CACHE="FALSE"):
+                with rasterio.Env(GDAL_CACHEMAX=256 * 1024 * 1024, VSI_CACHE=False):
                     with rasterio.open(out_path, "r+") as dst:
                         for bi in range(chunk_start, chunk_end):
                             lat10, lon10 = blocks[bi]
