@@ -55,10 +55,15 @@ If G2 alone cannot make continental structure out of noise or an Azgaar map, a s
 
 ## Data
 
-Copernicus GLO-90 brought to 240 m and 1.92 km on local equal-area grids (Pilgrim's `coarse_data.py` reader), ETOPO
-2022 under the sea, the two joined at sea level along the coast. Land and coast 85-90 % of the windows, the deep sea's
-fine detail masked (ETOPO's own resolution is kilometres). All land past 60 degrees too (the original stopped there),
-but the ice sheets' interiors (Greenland, Antarctica: about a tenth of the land) held under 2 %. The sketch inputs are
+The 240 m ground the levels below were trained on: Pilgrim's bare-earth Copernicus mosaic (`build/td-train/
+cop240_global.tif`, 1.3 GB, made by `runtime/tdrt/tools/train/lv30_mosaic.py` from GLO-30 with the canopy taken off by
+Meta's canopy height map and the pits drained; 60 S to 85 N). `lv30-v2` read its 240 m skeletons from it (and from
+lidar's 240 m means where a lidar tile lay), and Pilgrim's Earth skeleton is baked from it, so what G2 learns from is
+what the 30 m level expects. At 240 m lidar adds little (its gain is under 30 m and under canopy, both averaged away)
+and covers too little of the world's landforms; its 240 m means are kept for the exam. Read on local equal-area grids
+(the mosaic is 8 arc-seconds). ETOPO 2022 under the sea, joined at sea level along the coast; land and coast 85-90 % of
+the windows, the deep sea's fine detail masked (ETOPO's own resolution is kilometres). Past 60 N too (the original
+stopped at 60), with Greenland's ice-sheet interior held under 2 %; Antarctica is outside the mosaic. The sketch inputs are
 made from the target by what sketches do: blurs of random width, quantised steps, elastic warps of 2-6 km, Voronoi and
 superpixel pooling with morphological opening and closing (Azgaar's blobs, a blockout's flat tops), contrast warps,
 each paired with its strength `s`. No MERIT, no WorldClim.
@@ -66,8 +71,7 @@ each paired with its strength `s`. No MERIT, no WorldClim.
 ## Exam
 
 `exam240`, written first. Contiguous blocks of 500-1,000 km held out, split at 60 degrees (the release was trained only
-below). Scored against GLO-90 and, where it exists, bare-earth lidar brought to 240 m (GLO-90 is a surface model with
-canopy). Measures: hypsometry, relief by window, slope spread, the spectrum's slope from 0.5 to 30 km, ridge and valley
+below). Scored against the held-out mosaic and, where it exists, bare-earth lidar brought to 240 m. Measures: hypsometry, relief by window, slope spread, the spectrum's slope from 0.5 to 30 km, ridge and valley
 skew, the share of pits, drainage density, patch KID; the seam jump and the error between draw orders; the dial's
 response on a flat blockout; and `lv30-v2`'s relief and KID drawn on top. `fork240` is drawn from the same plans below
 60 degrees beside it. Then a sheet for the owner: a blockout, plain noise, an Azgaar map and a painted sketch through
@@ -75,16 +79,16 @@ G2 (and G1 if made) and the 30 m, 7.5 m and walking levels.
 
 ## Before any GPU (each minutes on the Mac, the last half a unit)
 
-1. GLO-90 at 240 m, plain and 15 % blurred and sharpened, through `lv30-v2` and `lv75-v2`: how close to Earth's
-   spectrum G2 must draw for the levels below.
+1. The mosaic's 240 m ground, plain and 15 % blurred and sharpened, through `lv30-v2` and `lv75-v2`: how close to
+   Earth's spectrum G2 must draw for the levels below.
 2. The changed network with random weights, exported to Core ML: all of it on the Neural Engine, and its time.
-3. The coast where GLO-90 and ETOPO meet, and relief against spread above and below 60 degrees.
+3. The coast where the mosaic and ETOPO meet, and relief against spread above and below 60 degrees.
 4. Drainage on ten blockouts and Azgaar maps beside real 1.92 km plans.
 5. 500 teacher and 200 distillation steps on an A100 from local shards, to set the step counts.
 
 ## Cost
 
-About 120-165 Colab units, capped at 200: packing ~10 (CPU VMs), the step benchmark ~1, G2's teacher ~80-100 (12-15
+About 115-160 Colab units, capped at 200: packing ~5 (the mosaic is already made; CPU VMs), the step benchmark ~1, G2's teacher ~80-100 (12-15
 A100 hours at 6.8 units an hour), its students ~30-40, G1 if made ~10-15. Pilgrim's rounds for scale: A ~160, B ~30,
 D ~105 (+25 for karst), E 140.
 
@@ -103,8 +107,8 @@ code or weights left in the stack.
 
 ## What the review said that did not hold
 
-- That `fork240` learnt from bare-earth MERIT: it is the original's 30 m line, trained on Copernicus GLO-30. Scoring
-  against bare-earth lidar stays, for the canopy.
+- That `fork240` learnt from bare-earth MERIT: it is the original's 30 m line, trained on Copernicus GLO-30. Its point
+  about canopy holds for GLO-90, which is why G2 learns from the bare-earth mosaic instead.
 - That the ice sheets are 15 % of the land: about 10 %.
 - That `lv30-v2` amplifies a mismatch "exponentially": its scale grows as the input's roughness to the power 0.81. The
   downstream check (the first above) stays.
