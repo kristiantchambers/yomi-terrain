@@ -635,37 +635,57 @@ def pack_multi_shards(
     etopo_path: Path | None = None,
     anchors_json: Path | None = None,
     resume: bool = False,
-    sync_dir: Path | None = None,
+    sync_dir: str | Path | None = None,
 ) -> dict:
+    import hf_sync as HFS
     t0 = time.time()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    hf_target = HFS.parse_hf_target(str(sync_dir)) if sync_dir else None
+    hf_existing = set()
+    if hf_target is not None and resume:
+        try:
+            api = HFS.hf_api()
+            hf_existing = {Path(f).stem for f in api.list_repo_files(hf_target[0], repo_type="dataset") if f.startswith("shards/") and f.endswith(".g2z")}
+        except Exception:
+            hf_existing = set()
+
     per = [n_total // shards + (1 if i < (n_total % shards) else 0) for i in range(shards)]
     summaries = []
     for si, n_s in enumerate(per):
-        sd = out_dir / f"shard_{si:02d}"
-        sd_sync = (Path(sync_dir) / f"shard_{si:02d}") if sync_dir else None
+        sname = f"shard_{si:02d}"
+        sd = out_dir / sname
+        sd_sync = (Path(sync_dir) / sname) if (sync_dir and hf_target is None) else None
+        if resume and hf_target is not None and sname in hf_existing:
+            print(f"Skipping {sname} (already pushed to HF {hf_target[0]})", flush=True)
+            if (sd / "pack_summary.json").is_file():
+                summaries.append(json.loads((sd / "pack_summary.json").read_text()))
+            continue
         if resume and (sd / "pack_summary.json").is_file():
             s = json.loads((sd / "pack_summary.json").read_text())
-            print(f"Skipping existing shard_{si:02d} ({s['n_windows']} windows)", flush=True)
+            print(f"Skipping existing {sname} ({s['n_windows']} windows)", flush=True)
             summaries.append(s)
-            if sd_sync is not None and not (sd_sync / "pack_summary.json").is_file():
+            if hf_target is not None and sname not in hf_existing:
+                HFS.push_shard_hf(sd, hf_target[0], sname)
+            elif sd_sync is not None and not (sd_sync / "pack_summary.json").is_file():
                 _copy_dir_sync(sd, sd_sync)
             continue
         if resume and sd_sync is not None and (sd_sync / "pack_summary.json").is_file():
-            print(f"Copying already-synced shard_{si:02d} from {sd_sync}...", flush=True)
+            print(f"Copying already-synced {sname} from {sd_sync}...", flush=True)
             _copy_dir_sync(sd_sync, sd)
             summaries.append(json.loads((sd / "pack_summary.json").read_text()))
             continue
-        print(f"\n=== Packing shard_{si:02d}/{shards:02d} (n={n_s}, seed={seed + si * 997}) ===", flush=True)
+        print(f"\n=== Packing {sname}/{shards:02d} (n={n_s}, seed={seed + si * 997}) ===", flush=True)
         s = pack_shard(
             sd, n_target=n_s, workers=workers, seed=seed + si * 997,
             cop_path=cop_path, etopo_path=etopo_path, anchors_json=anchors_json,
             total_n_for_cap=n_total,
         )
         summaries.append(s)
-        if sd_sync is not None:
-            print(f"  Syncing shard_{si:02d} -> {sd_sync}...", flush=True)
+        if hf_target is not None:
+            HFS.push_shard_hf(sd, hf_target[0], sname)
+        elif sd_sync is not None:
+            print(f"  Syncing {sname} -> {sd_sync}...", flush=True)
             _copy_dir_sync(sd, sd_sync)
 
     tot_win = sum(s["n_windows"] for s in summaries)
@@ -678,11 +698,11 @@ def pack_multi_shards(
         "disk_mb": tot_mb,
         "ice_like_count": tot_ice,
         "ice_like_pct": round(100.0 * tot_ice / max(tot_win, 1), 2),
-        "max_quant_err_m": max(s["max_quant_err_m"] for s in summaries),
+        "max_quant_err_m": max((s["max_quant_err_m"] for s in summaries), default=0.0),
         "elapsed_min": round((time.time() - t0) / 60.0, 2),
     }
     (out_dir / "pack_summary.json").write_text(json.dumps(agg, indent=1) + "\n")
-    if sync_dir is not None:
+    if sync_dir is not None and hf_target is None:
         import shutil
         Path(sync_dir).mkdir(parents=True, exist_ok=True)
         shutil.copy2(out_dir / "pack_summary.json", Path(sync_dir) / "pack_summary.json")
@@ -707,7 +727,7 @@ def main():
     cop_p = Path(a.cop_path) if a.cop_path else None
     etopo_p = Path(a.etopo_path) if a.etopo_path else None
     anc_p = Path(a.anchors_json) if a.anchors_json else None
-    sync_p = Path(a.sync_dir) if a.sync_dir else None
+    sync_p = a.sync_dir or None
     if a.shards > 1:
         pack_multi_shards(
             Path(a.out), n_total=a.n, shards=a.shards, workers=a.workers, seed=a.seed,

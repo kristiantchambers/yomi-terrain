@@ -41,6 +41,7 @@ sys.path.insert(0, str(HERE))
 import geometry as G  # noqa: E402
 import g2_net as N  # noqa: E402
 import g2_optim as O  # noqa: E402
+import hf_sync as HFS  # noqa: E402
 import pack_data as P  # noqa: E402
 
 P_STD = 1.5
@@ -101,43 +102,8 @@ def _atomic_save(obj: dict, path: Path):
     os.replace(tmp, path)
 
 
-_SYNC_LOCK = threading.Lock()
-
-
-def _sync_files(out_dir: Path, sync_dir: Path, names: tuple[str, ...]):
-    sync_dir.mkdir(parents=True, exist_ok=True)
-    for name in names:
-        src = out_dir / name
-        if not src.is_file():
-            continue
-        dst = sync_dir / name
-        tmp = sync_dir / (name + ".tmp")
-        shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
-
-
-def sync_async(out_dir: Path, sync_dir: Path | None, names: tuple[str, ...], wait: bool = False):
-    if sync_dir is None:
-        return
-    if wait:
-        with _SYNC_LOCK:
-            try:
-                _sync_files(out_dir, sync_dir, names)
-            except Exception as e:
-                print(json.dumps({"sync_err": str(e)[:200]}), flush=True)
-        return
-    if not _SYNC_LOCK.acquire(blocking=False):
-        return
-
-    def _run():
-        try:
-            _sync_files(out_dir, sync_dir, names)
-        except Exception as e:
-            print(json.dumps({"sync_err": str(e)[:200]}), flush=True)
-        finally:
-            _SYNC_LOCK.release()
-
-    threading.Thread(target=_run, daemon=True).start()
+def sync_async(out_dir: Path, sync_dir: str | Path | None, names: tuple[str, ...], wait: bool = False):
+    HFS.sync_files_target(out_dir, str(sync_dir) if sync_dir else None, names, wait=wait)
 
 
 def _set_opt_lr(opt: torch.optim.Optimizer, muon_lr: float, adam_lr: float):
@@ -256,14 +222,14 @@ def _eval_sweep(args, dev: torch.device):
             results.append(rec)
             print(f"[SWEEP {tag}] {json.dumps(rec)}", flush=True)
     (out_dir / "eval_sweep.json").write_text(json.dumps(results, indent=1) + "\n")
-    sync_async(out_dir, Path(args.sync_dir) if args.sync_dir else None, ("eval_sweep.json",), wait=True)
+    sync_async(out_dir, args.sync_dir or None, ("eval_sweep.json",), wait=True)
 
 
 def train(args):
     t_global = time.time()
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    sync_dir = Path(args.sync_dir) if args.sync_dir else None
+    sync_dir = args.sync_dir or None
     fixture_path = Path(args.fixture) if args.fixture else None
 
     if args.dry_run:
@@ -321,14 +287,12 @@ def train(args):
     done_256 = 0
     guide_saved = (out_dir / "ema-guide.pt").is_file()
 
-    # Auto-pull checkpoint from sync_dir on fresh VM if --resume and local ckpt missing
+    # Auto-pull checkpoint from sync_dir (local/Drive or hf:<repo>/<subpath>) on fresh VM if --resume and local ckpt missing
     ckpt_path = out_dir / "ckpt.pt"
-    if args.resume and not ckpt_path.is_file() and sync_dir is not None and (sync_dir / "ckpt.pt").is_file():
-        print(f"Pulling resume checkpoint from {sync_dir}...", flush=True)
-        for fname in ("ckpt.pt", "ema-0.05.pt", "ema-0.10.pt", "ema-guide.pt", "train.jsonl", "eval.jsonl"):
-            sp = sync_dir / fname
-            if sp.is_file():
-                shutil.copy2(sp, out_dir / fname)
+    if args.resume and not ckpt_path.is_file() and sync_dir:
+        n_pulled = HFS.pull_resume_target(sync_dir, out_dir, ("ckpt.pt", "ema-0.05.pt", "ema-0.10.pt", "ema-guide.pt", "train.jsonl", "eval.jsonl"))
+        if n_pulled:
+            print(f"Pulled {n_pulled} resume files from {sync_dir}", flush=True)
         guide_saved = (out_dir / "ema-guide.pt").is_file()
 
     if args.resume and ckpt_path.is_file():

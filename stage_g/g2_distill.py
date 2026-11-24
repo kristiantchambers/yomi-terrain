@@ -51,6 +51,7 @@ sys.path.insert(0, str(HERE))
 import geometry as G  # noqa: E402
 import g2_net as N  # noqa: E402
 import g2_optim as O  # noqa: E402
+import hf_sync as HFS  # noqa: E402
 import pack_data as P  # noqa: E402
 
 
@@ -101,41 +102,8 @@ def _atomic_save(obj: dict, path: Path):
     os.replace(tmp, path)
 
 
-_SYNC_LOCK = threading.Lock()
-
-
-def sync_async(out_dir: Path, sync_dir: Path | None, names: tuple[str, ...], wait: bool = False):
-    if sync_dir is None:
-        return
-
-    def _do():
-        sync_dir.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            src = out_dir / name
-            if src.is_file():
-                tmp = sync_dir / (name + ".tmp")
-                shutil.copy2(src, tmp)
-                os.replace(tmp, sync_dir / name)
-
-    if wait:
-        with _SYNC_LOCK:
-            try:
-                _do()
-            except Exception as e:
-                print(json.dumps({"sync_err": str(e)[:200]}), flush=True)
-        return
-    if not _SYNC_LOCK.acquire(blocking=False):
-        return
-
-    def _run():
-        try:
-            _do()
-        except Exception as e:
-            print(json.dumps({"sync_err": str(e)[:200]}), flush=True)
-        finally:
-            _SYNC_LOCK.release()
-
-    threading.Thread(target=_run, daemon=True).start()
+def sync_async(out_dir: Path, sync_dir: str | Path | None, names: tuple[str, ...], wait: bool = False):
+    HFS.sync_files_target(out_dir, str(sync_dir) if sync_dir else None, names, wait=wait)
 
 
 def _load_g2_ckpt(path: Path, dev: torch.device) -> tuple[torch.nn.Module, dict]:
@@ -226,7 +194,7 @@ def distill(args):
     t_global = time.time()
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    sync_dir = Path(args.sync_dir) if args.sync_dir else None
+    sync_dir = args.sync_dir or None
     fixture_path = Path(args.fixture) if args.fixture else None
 
     if args.dry_run:
@@ -296,12 +264,10 @@ def distill(args):
 
     ckpt_path = out_dir / "ckpt_distill.pt"
     ect_path = out_dir / "ect_done.pt"
-    if args.resume and not ckpt_path.is_file() and sync_dir is not None and (sync_dir / "ckpt_distill.pt").is_file():
-        print(f"Pulling distill checkpoint from {sync_dir}...", flush=True)
-        for fn in ("ckpt_distill.pt", "ect_done.pt", "student_ema.pt", "best.pt", "distill.jsonl", "eval_distill.jsonl"):
-            sp = sync_dir / fn
-            if sp.is_file():
-                shutil.copy2(sp, out_dir / fn)
+    if args.resume and not ckpt_path.is_file() and sync_dir:
+        n_pulled = HFS.pull_resume_target(sync_dir, out_dir, ("ckpt_distill.pt", "ect_done.pt", "student_ema.pt", "best.pt", "distill.jsonl", "eval_distill.jsonl"))
+        if n_pulled:
+            print(f"Pulled {n_pulled} distill resume files from {sync_dir}", flush=True)
 
     if args.resume and ckpt_path.is_file():
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)

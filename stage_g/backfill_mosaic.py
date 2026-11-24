@@ -200,23 +200,36 @@ def _download_file(url: str, dest: Path, connections: int = 8) -> bool:
 
 
 def _load_meta_block_4500(chm_path: Path, lat10: int, lon10: int) -> np.ndarray:
-    """Reproject a 10x10 deg Meta CHM tile (40000x40000 uint16 cm) to 4500x4500 float32 metres."""
-    dst = np.full((10 * PPD, 10 * PPD), np.nan, dtype=np.float32)
-    dst_tf = from_origin(float(lon10), float(lat10 + 10), 1.0 / PPD, 1.0 / PPD)
-    with rasterio.open(chm_path) as src:
-        reproject(
-            source=rasterio.band(src, 1),
-            destination=dst,
-            src_transform=src.transform,
-            src_crs=src.crs,
-            src_nodata=None,
-            dst_transform=dst_tf,
-            dst_crs="EPSG:4326",
-            dst_nodata=np.nan,
-            resampling=Resampling.average,
-        )
-    dst *= 0.01  # cm -> metres
-    return dst
+    """Downsample a 10x10 deg Meta CHM tile (40000x40000 uint16 cm) to 4500x4500 float32 metres."""
+    with rasterio.Env(GDAL_NUM_THREADS="ALL_CPUS"):
+        with rasterio.open(chm_path) as src:
+            b = src.bounds
+            exact_box = (
+                abs(b.left - lon10) < 1e-3
+                and abs(b.right - (lon10 + 10)) < 1e-3
+                and abs(b.bottom - lat10) < 1e-3
+                and abs(b.top - (lat10 + 10)) < 1e-3
+            )
+            if exact_box:
+                arr = src.read(1, out_shape=(10 * PPD, 10 * PPD), resampling=Resampling.average).astype(np.float32)
+                arr *= 0.01
+                return arr
+            dst = np.full((10 * PPD, 10 * PPD), np.nan, dtype=np.float32)
+            dst_tf = from_origin(float(lon10), float(lat10 + 10), 1.0 / PPD, 1.0 / PPD)
+            reproject(
+                source=rasterio.band(src, 1),
+                destination=dst,
+                src_transform=src.transform,
+                src_crs=src.crs,
+                src_nodata=None,
+                dst_transform=dst_tf,
+                dst_crs="EPSG:4326",
+                dst_nodata=np.nan,
+                resampling=Resampling.average,
+                num_threads=os.cpu_count() or 4,
+            )
+            dst *= 0.01
+            return dst
 
 
 def _fetch_cop_450(tile_name: str, retries: int = 4) -> np.ndarray | None:
@@ -357,29 +370,38 @@ def build_or_backfill(
     work_dir = Path(tmp_dir) if tmp_dir else Path(tempfile.mkdtemp(prefix="g2_backfill_"))
     work_dir.mkdir(parents=True, exist_ok=True)
 
+    def _dl_meta_for(blk_key: tuple[int, int]) -> Path | None:
+        info = meta_tiles.get(blk_key)
+        if info is None:
+            return None
+        m_name, m_sz = info
+        chm_file = work_dir / m_name
+        ok = _download_file(META_URL_BASE + m_name, chm_file, connections=8)
+        if ok and chm_file.is_file():
+            return chm_file
+        print(f"  WARN: Meta CHM download failed for {m_name} ({m_sz / 1e6:.1f} MB)", flush=True)
+        chm_file.unlink(missing_ok=True)
+        return None
+
     written, failed, blocks_done = 0, 0, 0
     try:
-        with rasterio.open(out_path, "r+") as dst:
+        with rasterio.open(out_path, "r+") as dst, ThreadPoolExecutor(max_workers=1) as dl_ex:
+            next_fut = dl_ex.submit(_dl_meta_for, blocks[0]) if blocks else None
             for bi, (lat10, lon10) in enumerate(blocks):
                 t_b = time.time()
                 tile_jobs = by_block[(lat10, lon10)]
 
-                # 1) Fetch and downsample 10-deg Meta CHM once for this block (if Meta covers it)
+                # Wait for prefetched Meta CHM and immediately start prefetching the next block's Meta CHM
+                chm_file = next_fut.result() if next_fut is not None else None
+                next_fut = dl_ex.submit(_dl_meta_for, blocks[bi + 1]) if (bi + 1 < len(blocks)) else None
+
                 chm_grid = None
-                meta_info = meta_tiles.get((lat10, lon10))
-                if meta_info is not None:
-                    m_name, m_sz = meta_info
-                    chm_file = work_dir / m_name
-                    ok = _download_file(META_URL_BASE + m_name, chm_file, connections=8)
-                    if ok and chm_file.is_file():
-                        try:
-                            chm_grid = _load_meta_block_4500(chm_file, lat10, lon10)
-                        except Exception as e:
-                            print(f"  WARN: Meta CHM read failed for {m_name}: {e}", flush=True)
-                        finally:
-                            chm_file.unlink(missing_ok=True)
-                    else:
-                        print(f"  WARN: Meta CHM download failed for {m_name} ({m_sz / 1e6:.1f} MB)", flush=True)
+                if chm_file is not None:
+                    try:
+                        chm_grid = _load_meta_block_4500(chm_file, lat10, lon10)
+                    except Exception as e:
+                        print(f"  WARN: Meta CHM read failed for {chm_file.name}: {e}", flush=True)
+                    finally:
                         chm_file.unlink(missing_ok=True)
 
                 # 2) Fetch all missing Copernicus 1-deg COG overviews in this 10-deg block in parallel
