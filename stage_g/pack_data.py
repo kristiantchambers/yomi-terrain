@@ -26,9 +26,7 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait as cf_
 from pathlib import Path
 
 import numpy as np
-import rasterio
 import torch
-from rasterio.enums import Resampling
 from scipy import ndimage
 
 HERE = Path(__file__).resolve().parent
@@ -43,6 +41,7 @@ _WORKER_EDS = None
 
 
 def _init_worker(cop_path: str, etopo_path: str):
+    import rasterio
     global _WORKER_CDS, _WORKER_EDS
     _WORKER_CDS = rasterio.open(cop_path)
     _WORKER_EDS = rasterio.open(etopo_path)
@@ -136,6 +135,8 @@ def _cos_weights(pts: list[tuple[float, float]]) -> np.ndarray:
 
 
 def _build_candidate_jobs(n_target: int, seed: int = 2026) -> tuple[dict[str, list[tuple]], dict[str, int]]:
+    import rasterio
+    from rasterio.enums import Resampling
     rng = np.random.default_rng(seed)
     anchors = _load_named_family_anchors()
 
@@ -441,18 +442,21 @@ class G2ShardDataset:
 
 
 @torch.no_grad()
-def assemble_g2_batch(raw: dict[str, np.ndarray], dev: torch.device, crop_sz: int = G.WIN,
+def assemble_g2_batch(raw: dict[str, np.ndarray | torch.Tensor], dev: torch.device, crop_sz: int = G.WIN,
                       rng: np.random.Generator | None = None, center_crop: bool = False) -> dict[str, torch.Tensor]:
     """Pad-first GPU assembly: runs Gaussian targets & spatial conditioning on full PAD_WIN (320x320)
     BEFORE cropping `crop_sz x crop_sz` (256 or 128), eliminating border V-kink reflection artifacts."""
-    h_pad = torch.from_numpy(raw["h_pad"]).to(dev, non_blocking=True)
-    deep_pad = torch.from_numpy(raw["deep_pad"]).to(dev, non_blocking=True)
-    pm_c = torch.from_numpy(raw["pm_c"]).to(dev, non_blocking=True)
-    ps_c = torch.from_numpy(raw["ps_c"]).to(dev, non_blocking=True)
-    sea_c = torch.from_numpy(raw["sea_c"]).to(dev, non_blocking=True)
-    cv = torch.from_numpy(raw["cv"]).to(dev, non_blocking=True)
-    s_t = torch.from_numpy(raw["s"]).to(dev, non_blocking=True)
-    st_t = torch.from_numpy(raw["st"]).to(dev, non_blocking=True)
+    def _td(x):
+        return (x if torch.is_tensor(x) else torch.from_numpy(x)).to(dev, non_blocking=True)
+
+    h_pad = _td(raw["h_pad"])
+    deep_pad = _td(raw["deep_pad"])
+    pm_c = _td(raw["pm_c"])
+    ps_c = _td(raw["ps_c"])
+    sea_c = _td(raw["sea_c"])
+    cv = _td(raw["cv"])
+    s_t = _td(raw["s"])
+    st_t = _td(raw["st"])
 
     pm_pad = G.up1920_t(pm_c)
     ps_pad = G.upsample_spread_t(ps_c)

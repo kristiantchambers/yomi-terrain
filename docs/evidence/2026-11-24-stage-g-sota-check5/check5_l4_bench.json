@@ -1,0 +1,88 @@
+{
+ "date": "2026-11-24",
+ "gpu": "NVIDIA L4 (23034 MiB)",
+ "note": "Colab A100 (--high-mem) and H100 returned HTTP 503 Service Unavailable at midday Pacific; ran Check #5 on L4 (2.33 units/hr).",
+ "colab_units_spent": 1.49,
+ "balance_before": 1978.02,
+ "balance_after": 1976.53,
+ "active_assignments_after": 0,
+ "init_val_baseline": {
+  "val_mse_total": 0.00408,
+  "val_mse_ch": [0.00113, 0.00154, 0.00957]
+ },
+ "arm_a_adamw_l4d1": {
+  "params_m": 41.0,
+  "res_128": {
+   "steps_done": 200,
+   "batch": 32,
+   "ms_per_step_med": 295.29,
+   "img_per_s": 108.4,
+   "peak_vram_gb": 6.33,
+   "loss_start": 0.9081,
+   "loss_end": -0.3062
+  },
+  "res_256": {
+   "steps_done": 109,
+   "batch": 16,
+   "ms_per_step_med": 669.8,
+   "img_per_s": 23.9,
+   "peak_vram_gb": 11.83,
+   "loss_start": -0.4767,
+   "loss_end": -0.6143,
+   "val_mse_total": 0.00074,
+   "val_mse_ch": [0.00019, 0.00094, 0.00108]
+  }
+ },
+ "arm_b_cmuon_disp_l4d1": {
+  "params_m": 41.0,
+  "disp_w": 0.25,
+  "res_128": {
+   "steps_done": 200,
+   "batch": 32,
+   "ms_per_step_med": 472.42,
+   "img_per_s": 67.7,
+   "peak_vram_gb": 6.34,
+   "loss_start": 0.891,
+   "loss_end": -0.9409,
+   "disp_end": -3.3191
+  },
+  "res_256": {
+   "steps_done": 109,
+   "batch": 16,
+   "ms_per_step_med": 843.78,
+   "img_per_s": 19.0,
+   "peak_vram_gb": 11.68,
+   "loss_start": -0.9292,
+   "loss_end": -1.0662,
+   "disp_end": -2.9792,
+   "val_mse_total": 0.00059,
+   "val_mse_ch": [0.00011, 0.00088, 0.00076]
+  },
+  "vs_adamw_val_mse_delta_pct": -20.3,
+  "note_bmm_fix": "Pre-bmm CMuon added +175 ms/step from Python loop over 145 tensors; replaced with shape-bucketed torch.bmm in g2_optim.py."
+ },
+ "arm_c_l4d12_note": {
+  "params_m": 44.4,
+  "compile_elapsed_s_res128": 274.5,
+  "peak_vram_gb_res128": 5.66,
+  "decision": "Keep Arm B architecture L3(3x3) + L4(5x5 d=1) + ctx(2) (41.0M) as v1 default."
+ },
+ "phase_b_l4_note": {
+  "batch": 8,
+  "ttur": 5,
+  "ect_and_d_steps_passed": true,
+  "oom_at": "overlap_consistency double-crop grad (21.94/22.03 GiB on 22 GB L4)",
+  "fixes_applied": [
+   "Stop-grad on reference crop in overlap_consistency_loss (cuts extra overlap VRAM 50%+).",
+   "Run full Phase B distillation on 80 GB A100 (--high-mem, ~58 GiB headroom)."
+  ]
+ },
+ "revised_stage_g_unit_projections": {
+  "pack_50k_mac_local_units": 0.0,
+  "pack_50k_colab_cpu_with_backfill_units": "3-5",
+  "teacher_3p2M128_1p92M256_l4_units": 75.0,
+  "teacher_3p2M128_1p92M256_a100_est_units": "61-75",
+  "distill_3kECT_3kDMD_a100_est_units": "28-35",
+  "total_est_units": "90-115"
+ }
+}
