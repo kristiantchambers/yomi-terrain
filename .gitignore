@@ -1,0 +1,9 @@
+build/
+data/
+__pycache__/
+*.pt
+*.onnx
+*.safetensors
+*.mlpackage/
+*.mlmodelc/
+.DS_Store

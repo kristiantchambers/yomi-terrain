@@ -1,0 +1,16 @@
+# Working in yomi-terrain
+
+The learnt terrain stack, spun out of Pilgrim (`~/Code/Pilgrim`) on 23 Nov 2026 to ship on its own: in Pilgrim, and as
+engine plugins. The owner's newest message outranks every note here.
+
+- **Clean to sell.** Train only on data whose licence allows commercial use, and record each source with its licence and
+  credit in `docs/credits.md` (start it from Pilgrim's `docs/project/credits.md`). No copied non-commercial code: a
+  paper's method may be written anew, its repository's code may not (EDM2, DMD2, IMM). No Terrain Diffusion code or
+  weights.
+- **Judged by exam and eye.** A model is adopted on its held-out exam and the owner's pick of its pictures; a training
+  loss decides nothing.
+- **One path per job.** A replacement deletes what it replaces; a switch lives only until its change is judged; no dead
+  code; scratch in `build/` (ignored).
+- **Cloud.** Colab through the `colab` CLI, as Pilgrim's `docs/project/notes.md` (Cloud) describes: one GPU session at a
+  time, each round's units asked first.
+- **Commits** by file, your own work only, with the session's attribution lines; push after each batch.
