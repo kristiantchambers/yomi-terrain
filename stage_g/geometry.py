@@ -35,7 +35,7 @@ WIN = 256                      # 61.44 km
 HALO = 56
 FEATHER = 16
 STRIDE = 128                   # WIN - 2*HALO = 144 = STRIDE + FEATHER; multiple of 2^4 = 16
-PAD_WIN = 288                  # 36 x 36 coarse cells = 69.12 km (packer extract size)
+PAD_WIN = 320                  # 40 x 40 coarse cells = 76.80 km (gives 32 px = 4*sigma margin for PLAN_HP_SIGMA=8)
 
 H0 = 75.0                      # asinh scale height (m)
 BAND_SIGMA = 4.0               # 960 m Gaussian separating low-pass base & high-pass residual
@@ -43,11 +43,11 @@ PLAN_HP_SIGMA = 8.0            # 1.92 km local high-pass on upsampled plan (4*si
 SPREAD_SMOOTH_SIGMA = 2.0      # smooth bilinear+Gaussian upsampling of coarse spread
 
 S_M_FLOOR = 1.0                # minimum detrended spread (m)
-S_U_FLOOR = 0.005              # minimum spread in asinh units
+S_U_FLOOR = 0.005              # retained for diagnostics (unused in linear metric residual)
 LOGS_MEAN = 3.0                # log(S_m) centering (~20 m)
 LOGS_STD = 1.5
-BASE_SCALE = 0.25              # scale for y_base = (u_lp - u_plan) / BASE_SCALE
-RES_SCALE = 1.0                # scale for y_res = u_hp / (S_u * RES_SCALE)
+BASE_SCALE = 0.08              # clean s=0 scale for y_base = (u_lp - u_pm_lp) / base_scale_of_s(s)
+RES_SCALE = 1.42               # scale for metric y_res = (h - h_lp) / (S_m * RES_SCALE) so std(y_res) ~ 1.0
 
 OUT_CH = 3                     # [y_base, y_res, y_logS]
 COND_SP_CH = 7                 # [u_plan_norm, u_plan_hp, log_spread, spread_told, strength_s, ocean_mask, plan_slope_norm]
@@ -253,7 +253,7 @@ def gauss_t(x: torch.Tensor, sigma: float) -> torch.Tensor:
     return y[:, 0] if squeeze else y
 
 
-# ---- Two-band asinh target encoding / decoding ----
+# ---- Two-band target encoding / decoding (linear-LP + asinh base + exact metric residual) ----
 
 def asinh_h(h: np.ndarray | torch.Tensor):
     return torch.arcsinh(h / H0) if torch.is_tensor(h) else np.arcsinh(np.asarray(h, dtype=np.float64) / H0)
@@ -263,68 +263,97 @@ def inv_asinh_h(u: np.ndarray | torch.Tensor):
     return H0 * torch.sinh(u) if torch.is_tensor(u) else H0 * np.sinh(np.asarray(u, dtype=np.float64))
 
 
-def encode_targets_np(h240: np.ndarray, plan_mean_240: np.ndarray, S_m_240: np.ndarray) -> np.ndarray:
-    """Encode 240 m heights (..., H, W) into 3 normalized target channels [y_base, y_res, y_logS]."""
+def base_scale_of_s(s: float | np.ndarray | torch.Tensor):
+    """Smooth s-dependent scale for y_base: 0.08 at s=0 (tight clean fit) -> 0.85 at s=1 (heavy sketch)."""
+    if torch.is_tensor(s):
+        sc = s.float().clamp(0.0, 1.0)
+        return 0.08 + 0.12 * sc + 0.65 * (sc ** 2)
+    sc = np.clip(np.asarray(s, dtype=np.float64), 0.0, 1.0)
+    out = 0.08 + 0.12 * sc + 0.65 * (sc ** 2)
+    return float(out) if np.ndim(s) == 0 else out
+
+
+def encode_targets_np(h240: np.ndarray, plan_mean_240: np.ndarray, S_m_240: np.ndarray,
+                      strength_s: float | np.ndarray = 0.0) -> np.ndarray:
+    """Encode 240 m heights (..., H, W) into [y_base, y_res, y_logS].
+
+    Low-pass filters in metres first (eliminating Jensen mismatch on asinh), encodes base shift in
+    asinh space scaled by base_scale_of_s(s), and encodes fine residual linearly in metres so the
+    spread dial is strictly linear to arbitrary relief (zero sinh explosion).
+    """
     h = np.asarray(h240, dtype=np.float64)
     pm = np.asarray(plan_mean_240, dtype=np.float64)
     sm = np.maximum(np.asarray(S_m_240, dtype=np.float64), S_M_FLOOR)
-    u = np.arcsinh(h / H0)
-    axes_filter = (0.0,) * (u.ndim - 2) + (BAND_SIGMA, BAND_SIGMA)
-    u_lp = ndimage.gaussian_filter(u, axes_filter, mode="mirror")
-    u_hp = u - u_lp
-    u_plan = np.arcsinh(pm / H0)
-    h_base = H0 * np.sinh(u_lp)
-    S_u = np.maximum(sm / np.sqrt(h_base ** 2 + H0 ** 2), S_U_FLOOR)
-    y_base = (u_lp - u_plan) / BASE_SCALE
-    y_res = u_hp / (S_u * RES_SCALE)
+    axes_filter = (0.0,) * (h.ndim - 2) + (BAND_SIGMA, BAND_SIGMA)
+    h_lp = ndimage.gaussian_filter(h, axes_filter, mode="mirror")
+    pm_lp = ndimage.gaussian_filter(pm, axes_filter, mode="mirror")
+    u_lp = np.arcsinh(h_lp / H0)
+    u_pm_lp = np.arcsinh(pm_lp / H0)
+    bs = base_scale_of_s(strength_s)
+    if np.ndim(bs) == 1 and h.ndim == 3:
+        bs = bs[:, None, None]
+    y_base = (u_lp - u_pm_lp) / bs
+    y_res = (h - h_lp) / (sm * RES_SCALE)
     y_logS = (np.log(sm) - LOGS_MEAN) / LOGS_STD
-    axis = -3 if u.ndim >= 3 else 0
+    axis = -3 if h.ndim >= 3 else 0
     return np.stack([y_base, y_res, y_logS], axis=axis)
 
 
-def encode_targets_t(h240: torch.Tensor, plan_mean_240: torch.Tensor, S_m_240: torch.Tensor) -> torch.Tensor:
+def encode_targets_t(h240: torch.Tensor, plan_mean_240: torch.Tensor, S_m_240: torch.Tensor,
+                     strength_s: float | torch.Tensor = 0.0) -> torch.Tensor:
     """PyTorch version of encode_targets for batched training [B, H, W] -> [B, 3, H, W]."""
-    u = torch.arcsinh(h240.float() / H0)
-    u_lp = gauss_t(u, BAND_SIGMA)
-    u_hp = u - u_lp
-    u_plan = torch.arcsinh(plan_mean_240.float() / H0)
-    h_base = H0 * torch.sinh(u_lp)
+    h = h240.float()
+    pm = plan_mean_240.float()
     sm = S_m_240.float().clamp(min=S_M_FLOOR)
-    S_u = (sm / torch.sqrt(h_base ** 2 + H0 ** 2)).clamp(min=S_U_FLOOR)
-    y_base = (u_lp - u_plan) / BASE_SCALE
-    y_res = u_hp / (S_u * RES_SCALE)
+    h_lp = gauss_t(h, BAND_SIGMA)
+    pm_lp = gauss_t(pm, BAND_SIGMA)
+    u_lp = torch.arcsinh(h_lp / H0)
+    u_pm_lp = torch.arcsinh(pm_lp / H0)
+    bs = base_scale_of_s(strength_s)
+    if torch.is_tensor(bs) and bs.ndim == 1:
+        bs = bs.view(-1, 1, 1)
+    y_base = (u_lp - u_pm_lp) / bs
+    y_res = (h - h_lp) / (sm * RES_SCALE)
     y_logS = (torch.log(sm) - LOGS_MEAN) / LOGS_STD
     return torch.stack([y_base, y_res, y_logS], dim=1)
 
 
 def decode_targets_np(y: np.ndarray, plan_mean_240: np.ndarray, S_m_240: np.ndarray | None = None,
-                      spread_told: bool = True, dial_mult: float = 1.0) -> np.ndarray:
+                      spread_told: bool = True, dial_mult: float = 1.0,
+                      strength_s: float | np.ndarray = 0.0) -> np.ndarray:
     """Decode [3, H, W] or [B, 3, H, W] predictions back into 240 m elevation (metres)."""
     y = np.asarray(y, dtype=np.float64)
     pm = np.asarray(plan_mean_240, dtype=np.float64)
     y_base = y[..., 0, :, :]
     y_res = y[..., 1, :, :]
     y_logS = y[..., 2, :, :]
-    u_plan = np.arcsinh(pm / H0)
-    u_lp = u_plan + y_base * BASE_SCALE
-    h_base = H0 * np.sinh(u_lp)
+    axes_filter = (0.0,) * (pm.ndim - 2) + (BAND_SIGMA, BAND_SIGMA)
+    pm_lp = ndimage.gaussian_filter(pm, axes_filter, mode="mirror")
+    bs = base_scale_of_s(strength_s)
+    if np.ndim(bs) == 1 and pm.ndim == 3:
+        bs = bs[:, None, None]
+    u_lp = np.clip(np.arcsinh(pm_lp / H0) + y_base * bs, -8.0, 8.0)
+    h_lp = H0 * np.sinh(u_lp)
     if spread_told and S_m_240 is not None:
         S_m_use = np.maximum(np.asarray(S_m_240, dtype=np.float64), S_M_FLOOR) * float(dial_mult)
     else:
         S_m_use = np.maximum(np.exp(np.clip(y_logS * LOGS_STD + LOGS_MEAN, -4.0, 10.0)), S_M_FLOOR) * float(dial_mult)
-    S_u = np.maximum(S_m_use / np.sqrt(h_base ** 2 + H0 ** 2), S_U_FLOOR)
-    u_out = u_lp + y_res * S_u * RES_SCALE
-    return H0 * np.sinh(u_out)
+    return h_lp + y_res * S_m_use * RES_SCALE
 
 
 def decode_targets_t(y: torch.Tensor, plan_mean_240: torch.Tensor, S_m_240: torch.Tensor | None = None,
-                     spread_told: bool | torch.Tensor = True, dial_mult: float = 1.0) -> torch.Tensor:
+                     spread_told: bool | torch.Tensor = True, dial_mult: float = 1.0,
+                     strength_s: float | torch.Tensor = 0.0) -> torch.Tensor:
     """PyTorch version of decode_targets [B, 3, H, W] -> [B, H, W] metres."""
     y = y.float()
+    pm = plan_mean_240.float()
     y_base, y_res, y_logS = y[:, 0], y[:, 1], y[:, 2]
-    u_plan = torch.arcsinh(plan_mean_240.float() / H0)
-    u_lp = u_plan + y_base * BASE_SCALE
-    h_base = H0 * torch.sinh(u_lp)
+    pm_lp = gauss_t(pm, BAND_SIGMA)
+    bs = base_scale_of_s(strength_s)
+    if torch.is_tensor(bs) and bs.ndim == 1:
+        bs = bs.view(-1, 1, 1)
+    u_lp = (torch.arcsinh(pm_lp / H0) + y_base * bs).clamp(-8.0, 8.0)
+    h_lp = H0 * torch.sinh(u_lp)
     S_m_pred = torch.exp((y_logS * LOGS_STD + LOGS_MEAN).clamp(-4.0, 10.0)).clamp(min=S_M_FLOOR)
     if S_m_240 is None:
         S_m_use = S_m_pred * float(dial_mult)
@@ -332,9 +361,10 @@ def decode_targets_t(y: torch.Tensor, plan_mean_240: torch.Tensor, S_m_240: torc
         S_m_use = (S_m_240.float().clamp(min=S_M_FLOOR) if spread_told else S_m_pred) * float(dial_mult)
     else:
         told = spread_told.float()
+        if told.ndim == 1:
+            told = told.view(-1, 1, 1)
         S_m_use = (told * S_m_240.float().clamp(min=S_M_FLOOR) + (1.0 - told) * S_m_pred) * float(dial_mult)
-    S_u = (S_m_use / torch.sqrt(h_base ** 2 + H0 ** 2)).clamp(min=S_U_FLOOR)
-    return H0 * torch.sinh(u_lp + y_res * S_u * RES_SCALE)
+    return h_lp + y_res * S_m_use * RES_SCALE
 
 
 # ---- Spatial and global conditioning builders (strictly local, zero global stats) ----
@@ -569,19 +599,32 @@ def selftest():
     pm_c, ps_c = detrended_spread_240_to_1920(h_test)
     pm_240 = up1920_np(pm_c)
     sm_240 = upsample_spread_np(ps_c)
-    y_np = encode_targets_np(h_test, pm_240, sm_240)
-    rec_told = decode_targets_np(y_np, pm_240, sm_240, spread_told=True)
-    rec_untold = decode_targets_np(y_np, pm_240, None, spread_told=False)
+    y_np = encode_targets_np(h_test, pm_240, sm_240, strength_s=0.0)
+    rec_told = decode_targets_np(y_np, pm_240, sm_240, spread_told=True, strength_s=0.0)
+    rec_untold = decode_targets_np(y_np, pm_240, None, spread_told=False, strength_s=0.0)
     err_told = float(np.abs(rec_told - h_test).max())
     err_untold = float(np.abs(rec_untold - h_test).max())
     assert err_told < 1e-8 and err_untold < 1e-8, f"Round-trip failed: told={err_told}, untold={err_untold}"
 
+    # s=0.7 roundtrip + extreme dial linearity (S_in = 600 m and 3000 m, zero sinh blowup!)
+    y_s7 = encode_targets_np(h_test, pm_240, sm_240, strength_s=0.7)
+    rec_s7 = decode_targets_np(y_s7, pm_240, sm_240, spread_told=True, strength_s=0.7)
+    assert float(np.abs(rec_s7 - h_test).max()) < 1e-8
+    y_unit = np.stack([np.zeros((256, 256)), rng.standard_normal((256, 256)), np.zeros((256, 256))], axis=0)
+    pm_flat = np.full((256, 256), 600.0)
+    h600 = decode_targets_np(y_unit, pm_flat, np.full((256, 256), 600.0), spread_told=True)
+    h3000 = decode_targets_np(y_unit, pm_flat, np.full((256, 256), 3000.0), spread_told=True)
+    dial_ratio = float(np.std(h3000 - 600.0) / max(np.std(h600 - 600.0), 1e-6))
+    assert abs(dial_ratio - 5.0) < 1e-6 and float(np.abs(h3000).max()) < 25000.0, f"Dial blowup: ratio={dial_ratio}, max={np.abs(h3000).max()}"
+
     # Torch encode/decode parity
     y_pt = encode_targets_t(torch.from_numpy(h_test.astype(np.float32))[None],
                             torch.from_numpy(pm_240.astype(np.float32))[None],
-                            torch.from_numpy(sm_240.astype(np.float32))[None])
+                            torch.from_numpy(sm_240.astype(np.float32))[None],
+                            strength_s=torch.tensor([0.7]))
     rec_pt = decode_targets_t(y_pt, torch.from_numpy(pm_240.astype(np.float32))[None],
-                              torch.from_numpy(sm_240.astype(np.float32))[None], spread_told=True)[0].numpy()
+                              torch.from_numpy(sm_240.astype(np.float32))[None],
+                              spread_told=True, strength_s=torch.tensor([0.7]))[0].numpy()
     err_pt = float(np.abs(rec_pt - h_test).max())
     assert err_pt < 5e-3, f"Torch float32 round-trip err={err_pt}"
 

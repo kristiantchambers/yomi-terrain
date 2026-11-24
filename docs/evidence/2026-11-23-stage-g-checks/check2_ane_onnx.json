@@ -1,6 +1,6 @@
 {
- "params_m": 42.69,
- "elapsed_s": 65.1,
+ "params_m": 41.0,
+ "elapsed_s": 62.1,
  "ane_256": {
   "stem": "g2_256",
   "sigma": 80.0,
@@ -8,18 +8,18 @@
   "quant": "none",
   "output": "out",
   "ops": {
-   "NeuralEngine": 800
+   "NeuralEngine": 2576
   },
   "ops_ane_pct": 100.0,
   "cost_ane_pct": 100.0,
   "off_ane": 0,
   "off_ane_details": [],
-  "fp16_rel_rms": 0.01059,
-  "fp16_extreme_std8_rel_rms": 0.00862,
-  "ms_median": 19.51,
-  "ms_p10": 19.37,
-  "ms_p90": 19.9,
-  "convert_s": 14.9
+  "fp16_rel_rms": 0.00913,
+  "fp16_extreme_std8_rel_rms": 0.00883,
+  "ms_median": 15.54,
+  "ms_p10": 15.51,
+  "ms_p90": 15.56,
+  "convert_s": 22.4
  },
  "ane_128": {
   "stem": "g2_128",
@@ -28,36 +28,36 @@
   "quant": "none",
   "output": "out",
   "ops": {
-   "NeuralEngine": 800
+   "NeuralEngine": 2576
   },
   "ops_ane_pct": 100.0,
   "cost_ane_pct": 100.0,
   "off_ane": 0,
   "off_ane_details": [],
-  "fp16_rel_rms": 0.01051,
+  "fp16_rel_rms": 0.00919,
   "fp16_extreme_std8_rel_rms": null,
-  "ms_median": 5.08,
-  "ms_p10": 4.98,
-  "ms_p90": 5.12,
-  "convert_s": 12.9
+  "ms_median": 3.85,
+  "ms_p10": 3.83,
+  "ms_p90": 3.89,
+  "convert_s": 21.0
  },
  "onnx": {
   "exporter": "torchscript",
-  "export_s": 2.8,
-  "onnx_mb": 162.9,
+  "export_s": 2.1,
+  "onnx_mb": 157.3,
   "b4_256_max_abs": 2.6226043701171875e-06,
-  "b4_256_rel_rms": 5.974189321023005e-07,
-  "b3_128_max_abs": 2.2649765014648438e-06,
-  "b3_128_rel_rms": 5.949393653281732e-07,
-  "ort_cpu_ms_per_tile": 592.5
+  "b4_256_rel_rms": 5.491111210176314e-07,
+  "b3_128_max_abs": 2.9802322387695312e-06,
+  "b3_128_rel_rms": 5.501177042788186e-07,
+  "ort_cpu_ms_per_tile": 321.8
  },
  "seam_order": {
-  "overlap_strip_rms_m": 0.945,
-  "signal_hp_std_m": 78.57,
-  "overlap_rel_rms": 0.01203,
+  "overlap_strip_rms_m": 0.1068,
+  "signal_hp_std_m": 158.01,
+  "overlap_rel_rms": 0.00068,
   "order_error_max_m": 2.2737367544323206e-13,
-  "seam_step_m": 104.316,
-  "interior_step_m": 101.587,
-  "seam_ratio": 1.0269
+  "seam_step_m": 62.386,
+  "interior_step_m": 62.404,
+  "seam_ratio": 0.9997
  }
 }

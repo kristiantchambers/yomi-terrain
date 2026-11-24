@@ -57,21 +57,25 @@ def plan_summary(mlmodel, compute_units=None, verbose: bool = False) -> dict:
 class BakedG2Step(torch.nn.Module):
     """One EDM denoiser step of G2UNet at fixed sigma for Core ML Neural Engine inference.
 
+    Accepts unit-normal noise z ~ N(0, 1) directly in channels 0..2 (absorbing sigma into
+    c_in_z and c_skip_z so float16 input/skip quantization error drops ~33%).
+
     Inputs:
-      - x_raw: [1, SPATIAL_IN=10, H, W] (channels 0..2 are raw noisy x; channels 3..9 are cond_sp)
+      - x_raw: [1, SPATIAL_IN=10, H, W] (channels 0..2 are unit-normal z; channels 3..9 are cond_sp)
       - cond_vec: [1, COND_DIM=22]
     Output:
-      - [1, OUT_CH=3, H, W]: c_skip * x0 + c_out * net([c_in * x0, cond_sp], log(sigma)/4, cond_vec)
+      - [1, OUT_CH=3, H, W]: c_skip_z * z + c_out * net([c_in_z * z, cond_sp], log(sigma)/4, cond_vec)
     """
 
     def __init__(self, net: N.G2UNet, sigma: float = N.SMAX, sd: float = 1.0):
         super().__init__()
         self.net = net
-        self.c_skip = float(sd ** 2 / (sigma ** 2 + sd ** 2))
-        self.c_out = float(sigma * sd / math.sqrt(sigma ** 2 + sd ** 2))
-        self.c_in = float(1.0 / math.sqrt(sigma ** 2 + sd ** 2))
+        sig = float(sigma)
+        self.c_skip_z = float(sig * (sd ** 2) / (sig ** 2 + sd ** 2))
+        self.c_out = float(sig * sd / math.sqrt(sig ** 2 + sd ** 2))
+        self.c_in_z = float(sig / math.sqrt(sig ** 2 + sd ** 2))
         with torch.no_grad():
-            label = math.log(float(sigma)) / 4.0
+            label = math.log(sig) / 4.0
             h2 = net.td // 2
             f = torch.exp(-torch.arange(h2, dtype=torch.float32) * (9.2 / h2))
             ang = torch.full((1,), label) * f[None, :] * 100.0
@@ -79,11 +83,11 @@ class BakedG2Step(torch.nn.Module):
             self.register_buffer("te_fixed", te)
 
     def forward(self, x_raw: torch.Tensor, cond_vec: torch.Tensor) -> torch.Tensor:
-        x0 = x_raw[:, 0:G.OUT_CH]
+        z0 = x_raw[:, 0:G.OUT_CH]
         cond_sp = x_raw[:, G.OUT_CH:]
         te = self.te_fixed + self.net.cemb(cond_vec)
-        out = self.net.forward_with_emb(torch.cat([x0 * self.c_in, cond_sp], dim=1), te)
-        return self.c_skip * x0 + self.c_out * out
+        out = self.net.forward_with_emb(torch.cat([z0 * self.c_in_z, cond_sp], dim=1), te)
+        return self.c_skip_z * z0 + self.c_out * out
 
 
 def export_coreml_ane(net: N.G2UNet, hw: int, out_dir: Path, stem: str = "g2_ane_s1",
@@ -95,74 +99,78 @@ def export_coreml_ane(net: N.G2UNet, hw: int, out_dir: Path, stem: str = "g2_ane
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    mod = BakedG2Step(net.eval(), sigma=sigma).eval()
-    rng = np.random.default_rng(7)
-    x_np = rng.standard_normal((1, net.cin, hw, hw)).astype(np.float32)
-    x_np[:, :G.OUT_CH] *= float(sigma)
-    cv_np = rng.standard_normal((1, net.cond_dim)).astype(np.float32)
-    x_t, cv_t = torch.from_numpy(x_np), torch.from_numpy(cv_np)
+    prev_ane = any(getattr(m, "ane_mode", False) for m in net.modules() if isinstance(m, N.LocalNeighborhoodAttn))
+    net.set_ane_mode(True)
+    try:
+        mod = BakedG2Step(net.eval(), sigma=sigma).eval()
+        rng = np.random.default_rng(7)
+        x_np = rng.standard_normal((1, net.cin, hw, hw)).astype(np.float32)
+        cv_np = rng.standard_normal((1, net.cond_dim)).astype(np.float32)
+        x_t, cv_t = torch.from_numpy(x_np), torch.from_numpy(cv_np)
 
-    with torch.no_grad():
-        ref = mod(x_t, cv_t).numpy()
-        traced = torch.jit.trace(mod, (x_t, cv_t))
-
-    t0 = time.time()
-    ml = ct.convert(
-        traced,
-        inputs=[
-            ct.TensorType(name="x", shape=(1, net.cin, hw, hw), dtype=np.float16),
-            ct.TensorType(name="cond_vec", shape=(1, net.cond_dim), dtype=np.float16),
-        ],
-        outputs=[ct.TensorType(name="out", dtype=np.float16)],
-        convert_to="mlprogram",
-        compute_precision=ct.precision.FLOAT16,
-        compute_units=ct.ComputeUnit.CPU_AND_NE,
-        minimum_deployment_target=ct.target.macOS15,
-    )
-    if quant == "w8":
-        import coremltools.optimize as cto
-        ml = cto.coreml.linear_quantize_weights(
-            ml,
-            cto.coreml.OptimizationConfig(
-                global_config=cto.coreml.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8")
-            ),
-        )
-
-    pkg = out_dir / f"{stem}.mlpackage"
-    if pkg.exists():
-        shutil.rmtree(pkg)
-    ml.save(str(pkg))
-    ml = ct.models.MLModel(str(pkg), compute_units=ct.ComputeUnit.CPU_AND_NE)
-    plan = plan_summary(ml, verbose=True)
-    off = [o for o in plan.get("off_ane", []) if o[1] != "none"]
-
-    spec = ml.get_spec().description
-    oname = spec.output[0].name
-    x_16, cv_16 = x_np.astype(np.float16), cv_np.astype(np.float16)
-    for _ in range(5):
-        got = np.asarray(ml.predict({"x": x_16, "cond_vec": cv_16})[oname], np.float32)
-    ts = []
-    for _ in range(20):
-        t1 = time.perf_counter()
-        ml.predict({"x": x_16, "cond_vec": cv_16})
-        ts.append((time.perf_counter() - t1) * 1e3)
-    rel_rms = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
-
-    extreme_rel_rms = None
-    if check_extreme:
-        x_ext = x_np.copy()
-        x_ext[:, G.OUT_CH:] *= 8.0
-        cv_ext = cv_np * 8.0
         with torch.no_grad():
-            ref_ext = mod(torch.from_numpy(x_ext), torch.from_numpy(cv_ext)).numpy()
-        got_ext = np.asarray(ml.predict({"x": x_ext.astype(np.float16), "cond_vec": cv_ext.astype(np.float16)})[oname], np.float32)
-        extreme_rel_rms = round(float(np.sqrt(np.mean((got_ext - ref_ext) ** 2)) / max(np.sqrt(np.mean(ref_ext ** 2)), 1e-6)), 5)
+            ref = mod(x_t, cv_t).numpy()
+            traced = torch.jit.trace(mod, (x_t, cv_t))
 
-    dst = out_dir / f"{stem}.mlmodelc"
-    if dst.exists():
-        shutil.rmtree(dst)
-    shutil.copytree(ml.get_compiled_model_path(), dst)
-    shutil.rmtree(pkg)
+        t0 = time.time()
+        ml = ct.convert(
+            traced,
+            inputs=[
+                ct.TensorType(name="x", shape=(1, net.cin, hw, hw), dtype=np.float16),
+                ct.TensorType(name="cond_vec", shape=(1, net.cond_dim), dtype=np.float16),
+            ],
+            outputs=[ct.TensorType(name="out", dtype=np.float16)],
+            convert_to="mlprogram",
+            compute_precision=ct.precision.FLOAT16,
+            compute_units=ct.ComputeUnit.CPU_AND_NE,
+            minimum_deployment_target=ct.target.macOS15,
+        )
+        if quant == "w8":
+            import coremltools.optimize as cto
+            ml = cto.coreml.linear_quantize_weights(
+                ml,
+                cto.coreml.OptimizationConfig(
+                    global_config=cto.coreml.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8")
+                ),
+            )
+
+        pkg = out_dir / f"{stem}.mlpackage"
+        if pkg.exists():
+            shutil.rmtree(pkg)
+        ml.save(str(pkg))
+        ml = ct.models.MLModel(str(pkg), compute_units=ct.ComputeUnit.CPU_AND_NE)
+        plan = plan_summary(ml, verbose=True)
+        off = [o for o in plan.get("off_ane", []) if o[1] != "none"]
+
+        spec = ml.get_spec().description
+        oname = spec.output[0].name
+        x_16, cv_16 = x_np.astype(np.float16), cv_np.astype(np.float16)
+        for _ in range(5):
+            got = np.asarray(ml.predict({"x": x_16, "cond_vec": cv_16})[oname], np.float32)
+        ts = []
+        for _ in range(20):
+            t1 = time.perf_counter()
+            ml.predict({"x": x_16, "cond_vec": cv_16})
+            ts.append((time.perf_counter() - t1) * 1e3)
+        rel_rms = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
+
+        extreme_rel_rms = None
+        if check_extreme:
+            x_ext = x_np.copy()
+            x_ext[:, G.OUT_CH:] *= 8.0
+            cv_ext = cv_np * 8.0
+            with torch.no_grad():
+                ref_ext = mod(torch.from_numpy(x_ext), torch.from_numpy(cv_ext)).numpy()
+            got_ext = np.asarray(ml.predict({"x": x_ext.astype(np.float16), "cond_vec": cv_ext.astype(np.float16)})[oname], np.float32)
+            extreme_rel_rms = round(float(np.sqrt(np.mean((got_ext - ref_ext) ** 2)) / max(np.sqrt(np.mean(ref_ext ** 2)), 1e-6)), 5)
+
+        dst = out_dir / f"{stem}.mlmodelc"
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(ml.get_compiled_model_path(), dst)
+        shutil.rmtree(pkg)
+    finally:
+        net.set_ane_mode(prev_ane)
 
     return {
         "stem": stem,
@@ -200,62 +208,65 @@ def export_onnx(net: N.G2UNet, out_path: Path, opset: int = 18) -> dict:
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     net = net.eval()
-    x = torch.randn(2, net.cin, 256, 256)
-    t = torch.full((2,), float(math.log(N.SMAX) / 4.0))
-    cv = torch.rand(2, net.cond_dim)
-    kw = dict(
-        input_names=["x", "t", "cond_vec"],
-        output_names=["y"],
-        opset_version=opset,
-        dynamic_axes={
-            "x": {0: "B", 2: "H", 3: "W"},
-            "t": {0: "B"},
-            "cond_vec": {0: "B"},
-            "y": {0: "B", 2: "H", 3: "W"},
-        },
-    )
-    t0 = time.time()
+    prev_ane = any(getattr(m, "ane_mode", False) for m in net.modules() if isinstance(m, N.LocalNeighborhoodAttn))
+    net.set_ane_mode(True)
     try:
-        torch.onnx.export(_OnnxWrapper(net).eval(), (x, t, cv), str(out_path), dynamo=False, **kw)
-        how = "torchscript"
-    except Exception as exc:
-        print(f"torchscript onnx export failed ({type(exc).__name__}: {str(exc)[:160]}), trying dynamo", flush=True)
-        torch.onnx.export(_OnnxWrapper(net).eval(), (x, t, cv), str(out_path), dynamo=True, **kw)
-        how = "dynamo"
-    export_s = time.time() - t0
+        x = torch.randn(2, net.cin, 256, 256)
+        t = torch.full((2,), float(math.log(N.SMAX) / 4.0))
+        cv = torch.rand(2, net.cond_dim)
+        kw = dict(
+            input_names=["x", "t", "cond_vec"],
+            output_names=["y"],
+            opset_version=opset,
+            dynamic_axes={
+                "x": {0: "B", 2: "H", 3: "W"},
+                "t": {0: "B"},
+                "cond_vec": {0: "B"},
+                "y": {0: "B", 2: "H", 3: "W"},
+            },
+        )
+        t0 = time.time()
+        try:
+            torch.onnx.export(_OnnxWrapper(net).eval(), (x, t, cv), str(out_path), dynamo=False, **kw)
+            how = "torchscript"
+        except Exception as exc:
+            print(f"torchscript onnx export failed ({type(exc).__name__}: {str(exc)[:160]}), trying dynamo", flush=True)
+            torch.onnx.export(_OnnxWrapper(net).eval(), (x, t, cv), str(out_path), dynamo=True, **kw)
+            how = "dynamo"
+        export_s = time.time() - t0
 
-    so = ort.SessionOptions()
-    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    sess = ort.InferenceSession(str(out_path), so, providers=["CPUExecutionProvider"])
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess = ort.InferenceSession(str(out_path), so, providers=["CPUExecutionProvider"])
 
-    g = torch.Generator().manual_seed(11)
-    # 1) (4, 10, 256, 256)
-    x256 = torch.randn(4, net.cin, 256, 256, generator=g)
-    t256 = torch.full((4,), float(math.log(N.SMAX) / 4.0))
-    cv256 = torch.rand(4, net.cond_dim, generator=g)
-    with torch.no_grad():
-        ref256 = net(x256, t256, cv256).numpy()
-    feeds256 = {"x": x256.numpy(), "t": t256.numpy(), "cond_vec": cv256.numpy()}
-    got256 = sess.run(None, feeds256)[0]
-    for _ in range(2):
-        sess.run(None, feeds256)
-    ts = []
-    for _ in range(3):
-        t1 = time.perf_counter()
-        sess.run(None, feeds256)
-        ts.append((time.perf_counter() - t1) / 4.0 * 1e3)
-    d256 = got256 - ref256
-    rel256 = float(np.sqrt(np.mean(d256 ** 2)) / max(np.sqrt(np.mean(ref256 ** 2)), 1e-8))
+        g = torch.Generator().manual_seed(11)
+        x256 = torch.randn(4, net.cin, 256, 256, generator=g)
+        t256 = torch.full((4,), float(math.log(N.SMAX) / 4.0))
+        cv256 = torch.rand(4, net.cond_dim, generator=g)
+        with torch.no_grad():
+            ref256 = net(x256, t256, cv256).numpy()
+        feeds256 = {"x": x256.numpy(), "t": t256.numpy(), "cond_vec": cv256.numpy()}
+        got256 = sess.run(None, feeds256)[0]
+        for _ in range(2):
+            sess.run(None, feeds256)
+        ts = []
+        for _ in range(3):
+            t1 = time.perf_counter()
+            sess.run(None, feeds256)
+            ts.append((time.perf_counter() - t1) / 4.0 * 1e3)
+        d256 = got256 - ref256
+        rel256 = float(np.sqrt(np.mean(d256 ** 2)) / max(np.sqrt(np.mean(ref256 ** 2)), 1e-8))
 
-    # 2) (3, 10, 128, 128) dynamic shape + different noise level
-    x128 = torch.randn(3, net.cin, 128, 128, generator=g)
-    t128 = torch.full((3,), float(math.log(0.5) / 4.0))
-    cv128 = torch.rand(3, net.cond_dim, generator=g)
-    with torch.no_grad():
-        ref128 = net(x128, t128, cv128).numpy()
-    got128 = sess.run(None, {"x": x128.numpy(), "t": t128.numpy(), "cond_vec": cv128.numpy()})[0]
-    d128 = got128 - ref128
-    rel128 = float(np.sqrt(np.mean(d128 ** 2)) / max(np.sqrt(np.mean(ref128 ** 2)), 1e-8))
+        x128 = torch.randn(3, net.cin, 128, 128, generator=g)
+        t128 = torch.full((3,), float(math.log(0.5) / 4.0))
+        cv128 = torch.rand(3, net.cond_dim, generator=g)
+        with torch.no_grad():
+            ref128 = net(x128, t128, cv128).numpy()
+        got128 = sess.run(None, {"x": x128.numpy(), "t": t128.numpy(), "cond_vec": cv128.numpy()})[0]
+        d128 = got128 - ref128
+        rel128 = float(np.sqrt(np.mean(d128 ** 2)) / max(np.sqrt(np.mean(ref128 ** 2)), 1e-8))
+    finally:
+        net.set_ane_mode(prev_ane)
 
     return {
         "exporter": how,
