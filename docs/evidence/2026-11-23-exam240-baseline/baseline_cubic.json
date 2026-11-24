@@ -5,6 +5,8 @@
   "hypsometry_w1_med_m": 12.18,
   "hp_ratio_med": 0.4749,
   "hp_within_20": "0/18",
+  "band0_ratio_med": 0.1523,
+  "band0_within_10": "0/18",
   "relief_1920m_med": 0.6231,
   "relief_1920m_within_20_pct": 23.5,
   "relief_7680m_med": 0.8607,
@@ -41,6 +43,14 @@
    0.17,
    0.349
   ],
+  "coherence_drawn_vs_truth": [
+   0.8211,
+   0.5479
+  ],
+  "soft_sink_m_drawn_vs_truth": [
+   0.0006,
+   0.01743
+  ],
   "strict_sink_pct_drawn_vs_truth": [
    0.086,
    0.631
@@ -53,13 +63,16 @@
    0.1593,
    0.1857
   ],
-  "patch_kid": 27.451
+  "patch_kid": 27.451,
+  "struct_kid": 39.29483
  },
  "above_60": {
   "n_windows": 6,
   "hypsometry_w1_med_m": 20.12,
   "hp_ratio_med": 0.4723,
   "hp_within_20": "0/6",
+  "band0_ratio_med": 0.166,
+  "band0_within_10": "0/6",
   "relief_1920m_med": 0.5509,
   "relief_1920m_within_20_pct": 16.5,
   "relief_7680m_med": 0.806,
@@ -96,6 +109,14 @@
    0.336,
    0.39
   ],
+  "coherence_drawn_vs_truth": [
+   0.7976,
+   0.5458
+  ],
+  "soft_sink_m_drawn_vs_truth": [
+   0.00068,
+   0.01438
+  ],
   "strict_sink_pct_drawn_vs_truth": [
    0.124,
    0.677
@@ -108,13 +129,16 @@
    0.1522,
    0.1915
   ],
-  "patch_kid": 105.01146
+  "patch_kid": 105.01146,
+  "struct_kid": 123.36241
  },
  "lidar_240": {
   "n_windows": 4,
   "hypsometry_w1_med_m": 7.96,
   "hp_ratio_med": 0.4302,
   "hp_within_20": "0/4",
+  "band0_ratio_med": 0.1085,
+  "band0_within_10": "0/4",
   "relief_1920m_med": 0.6612,
   "relief_1920m_within_20_pct": 24.5,
   "relief_7680m_med": 0.8805,
@@ -151,6 +175,14 @@
    0.056,
    0.163
   ],
+  "coherence_drawn_vs_truth": [
+   0.825,
+   0.4854
+  ],
+  "soft_sink_m_drawn_vs_truth": [
+   0.00046,
+   0.03983
+  ],
   "strict_sink_pct_drawn_vs_truth": [
    0.074,
    0.945
@@ -163,7 +195,74 @@
    0.1666,
    0.204
   ],
-  "patch_kid": 22.09999
+  "patch_kid": 22.09999,
+  "struct_kid": 327.63816
+ },
+ "coastal": {
+  "n_windows": 4,
+  "hypsometry_w1_med_m": 20.02,
+  "hp_ratio_med": 0.4947,
+  "hp_within_20": "0/4",
+  "band0_ratio_med": 0.1986,
+  "band0_within_10": "0/4",
+  "relief_1920m_med": 0.5822,
+  "relief_1920m_within_20_pct": 19.0,
+  "relief_7680m_med": 0.8134,
+  "relief_30720m_med": 0.8654,
+  "slope_p50_drawn_vs_truth": [
+   5.6,
+   10.4
+  ],
+  "slope_p90_drawn_vs_truth": [
+   13.02,
+   22.73
+  ],
+  "over15_drawn_vs_truth_pct": [
+   11.13,
+   28.33
+  ],
+  "over30_drawn_vs_truth_pct": [
+   0.04,
+   7.39
+  ],
+  "band_ratios_med": [
+   0.1986,
+   0.3688,
+   0.6183,
+   0.8609,
+   0.9618,
+   0.9897
+  ],
+  "psd_beta_drawn_vs_truth": [
+   -7.264,
+   -3.571
+  ],
+  "ridge_valley_skew_drawn_vs_truth": [
+   0.234,
+   0.311
+  ],
+  "coherence_drawn_vs_truth": [
+   0.7976,
+   0.5953
+  ],
+  "soft_sink_m_drawn_vs_truth": [
+   0.00099,
+   0.01588
+  ],
+  "strict_sink_pct_drawn_vs_truth": [
+   0.12,
+   0.676
+  ],
+  "flood_pit_gt1m_pct_drawn_vs_truth": [
+   9.0,
+   5.08
+  ],
+  "drain_density_drawn_vs_truth": [
+   0.1474,
+   0.168
+  ],
+  "patch_kid": 83.47461,
+  "struct_kid": 77.15155
  },
  "seam": {
   "seam_ratio": 0.8587,
@@ -190,6 +289,46 @@
   "monotonic": false,
   "log_slope": 0.0
  },
+ "sketch_probe": {},
+ "untold_spread_probe": {},
+ "buyer_maps": {
+  "buyer_blockout": {
+   "hp_std_m": 3.27,
+   "slope_p50": 4.08,
+   "slope_p90": 6.33,
+   "psd_beta": -8.012,
+   "coherence": 0.9937,
+   "soft_sink_m": 0.0,
+   "strict_sink_pct": 0.0
+  },
+  "buyer_noise": {
+   "hp_std_m": 12.21,
+   "slope_p50": 2.65,
+   "slope_p90": 5.13,
+   "psd_beta": -7.891,
+   "coherence": 0.8703,
+   "soft_sink_m": 0.00011,
+   "strict_sink_pct": 0.046
+  },
+  "buyer_azgaar": {
+   "hp_std_m": 45.17,
+   "slope_p50": 2.57,
+   "slope_p90": 16.52,
+   "psd_beta": -7.633,
+   "coherence": 0.825,
+   "soft_sink_m": 0.0005,
+   "strict_sink_pct": 0.219
+  },
+  "buyer_sketch": {
+   "hp_std_m": 8.45,
+   "slope_p50": 0.16,
+   "slope_p90": 4.13,
+   "psd_beta": -7.807,
+   "coherence": 0.8395,
+   "soft_sink_m": 4e-05,
+   "strict_sink_pct": 0.249
+  }
+ },
  "downstream_lv30": {
   "n_crops": 6,
   "lv30_hp_ratio_med": 0.0658,
@@ -199,6 +338,7 @@
   "co_grand_canyon": {
    "hypsometry_w1_m": 17.92,
    "hp_ratio": 0.4135,
+   "band0_ratio": 0.1219,
    "relief_1920m_ratios": [
     0.43739146381062616,
     0.2320523700487783,
@@ -1059,6 +1199,10 @@
    "psd_beta_truth": -3.264,
    "ridge_valley_skew_drawn": -0.049,
    "ridge_valley_skew_truth": 0.001,
+   "coherence_drawn": 0.8263,
+   "coherence_truth": 0.4897,
+   "soft_sink_m_drawn": 0.00067,
+   "soft_sink_m_truth": 0.03257,
    "hydro_drawn": {
     "strict_sink_pct": 0.066,
     "flood_pit_gt1m_pct": 7.26,
@@ -1073,6 +1217,7 @@
   "co_zion": {
    "hypsometry_w1_m": 9.7,
    "hp_ratio": 0.4394,
+   "band0_ratio": 0.1245,
    "relief_1920m_ratios": [
     0.9482966749005942,
     0.9875271406586805,
@@ -1933,6 +2078,10 @@
    "psd_beta_truth": -2.894,
    "ridge_valley_skew_drawn": 0.144,
    "ridge_valley_skew_truth": 0.305,
+   "coherence_drawn": 0.8219,
+   "coherence_truth": 0.5353,
+   "soft_sink_m_drawn": 0.00053,
+   "soft_sink_m_truth": 0.03541,
    "hydro_drawn": {
     "strict_sink_pct": 0.098,
     "flood_pit_gt1m_pct": 3.78,
@@ -1947,6 +2096,7 @@
   "co_marble_canyon": {
    "hypsometry_w1_m": 4.92,
    "hp_ratio": 0.4792,
+   "band0_ratio": 0.1431,
    "relief_1920m_ratios": [
     0.40198124338872715,
     0.7543369009557749,
@@ -2807,6 +2957,10 @@
    "psd_beta_truth": -3.589,
    "ridge_valley_skew_drawn": -0.032,
    "ridge_valley_skew_truth": -0.317,
+   "coherence_drawn": 0.849,
+   "coherence_truth": 0.5952,
+   "soft_sink_m_drawn": 0.00039,
+   "soft_sink_m_truth": 0.02154,
    "hydro_drawn": {
     "strict_sink_pct": 0.082,
     "flood_pit_gt1m_pct": 8.33,
@@ -2821,6 +2975,7 @@
   "co_san_francisco": {
    "hypsometry_w1_m": 1.51,
    "hp_ratio": 0.4969,
+   "band0_ratio": 0.1609,
    "relief_1920m_ratios": [
     0.2830574721975396,
     0.18518012299332762,
@@ -3681,6 +3836,10 @@
    "psd_beta_truth": -3.297,
    "ridge_valley_skew_drawn": 4.075,
    "ridge_valley_skew_truth": 3.91,
+   "coherence_drawn": 0.8237,
+   "coherence_truth": 0.4986,
+   "soft_sink_m_drawn": 4e-05,
+   "soft_sink_m_truth": 0.0067,
    "hydro_drawn": {
     "strict_sink_pct": 0.06,
     "flood_pit_gt1m_pct": 1.99,
@@ -3695,6 +3854,7 @@
   "alps_bernese": {
    "hypsometry_w1_m": 27.81,
    "hp_ratio": 0.5416,
+   "band0_ratio": 0.2238,
    "relief_1920m_ratios": [
     0.5730736340590514,
     0.38194559199872496,
@@ -4553,6 +4713,10 @@
    "psd_beta_truth": -3.583,
    "ridge_valley_skew_drawn": 0.153,
    "ridge_valley_skew_truth": 0.268,
+   "coherence_drawn": 0.8237,
+   "coherence_truth": 0.6448,
+   "soft_sink_m_drawn": 0.00163,
+   "soft_sink_m_truth": 0.01394,
    "hydro_drawn": {
     "strict_sink_pct": 0.114,
     "flood_pit_gt1m_pct": 4.37,
@@ -4567,6 +4731,7 @@
   "alps_dolomites": {
    "hypsometry_w1_m": 25.75,
    "hp_ratio": 0.5036,
+   "band0_ratio": 0.1915,
    "relief_1920m_ratios": [
     0.4848566818121935,
     0.5518191478288982,
@@ -5427,6 +5592,10 @@
    "psd_beta_truth": -3.456,
    "ridge_valley_skew_drawn": 0.188,
    "ridge_valley_skew_truth": 0.201,
+   "coherence_drawn": 0.8064,
+   "coherence_truth": 0.5681,
+   "soft_sink_m_drawn": 0.00178,
+   "soft_sink_m_truth": 0.02253,
    "hydro_drawn": {
     "strict_sink_pct": 0.12,
     "flood_pit_gt1m_pct": 7.33,
@@ -5441,6 +5610,7 @@
   "alps_mont_blanc": {
    "hypsometry_w1_m": 31.32,
    "hp_ratio": 0.5294,
+   "band0_ratio": 0.212,
    "relief_1920m_ratios": [
     2.3784082635260484,
     1.5236016609252543,
@@ -6301,6 +6471,10 @@
    "psd_beta_truth": -3.902,
    "ridge_valley_skew_drawn": 0.038,
    "ridge_valley_skew_truth": 0.189,
+   "coherence_drawn": 0.8203,
+   "coherence_truth": 0.6106,
+   "soft_sink_m_drawn": 0.00241,
+   "soft_sink_m_truth": 0.01414,
    "hydro_drawn": {
     "strict_sink_pct": 0.118,
     "flood_pit_gt1m_pct": 5.27,
@@ -6315,6 +6489,7 @@
   "him_everest": {
    "hypsometry_w1_m": 29.53,
    "hp_ratio": 0.5046,
+   "band0_ratio": 0.2014,
    "relief_1920m_ratios": [
     0.5352825001903864,
     1.1042133345537928,
@@ -7175,6 +7350,10 @@
    "psd_beta_truth": -3.623,
    "ridge_valley_skew_drawn": 0.436,
    "ridge_valley_skew_truth": 0.798,
+   "coherence_drawn": 0.7936,
+   "coherence_truth": 0.5484,
+   "soft_sink_m_drawn": 0.00114,
+   "soft_sink_m_truth": 0.00928,
    "hydro_drawn": {
     "strict_sink_pct": 0.07,
     "flood_pit_gt1m_pct": 1.24,
@@ -7189,6 +7368,7 @@
   "him_annapurna": {
    "hypsometry_w1_m": 25.61,
    "hp_ratio": 0.5811,
+   "band0_ratio": 0.2518,
    "relief_1920m_ratios": [
     0.4304893933780904,
     0.7894193287592021,
@@ -8049,6 +8229,10 @@
    "psd_beta_truth": -4.028,
    "ridge_valley_skew_drawn": 0.135,
    "ridge_valley_skew_truth": 0.248,
+   "coherence_drawn": 0.8232,
+   "coherence_truth": 0.6207,
+   "soft_sink_m_drawn": 0.00114,
+   "soft_sink_m_truth": 0.01994,
    "hydro_drawn": {
     "strict_sink_pct": 0.07,
     "flood_pit_gt1m_pct": 1.86,
@@ -8063,6 +8247,7 @@
   "him_tibet": {
    "hypsometry_w1_m": 14.18,
    "hp_ratio": 0.4367,
+   "band0_ratio": 0.1438,
    "relief_1920m_ratios": [
     0.25169470894109136,
     0.31703346182389197,
@@ -8923,6 +9108,10 @@
    "psd_beta_truth": -3.41,
    "ridge_valley_skew_drawn": 0.349,
    "ridge_valley_skew_truth": 0.392,
+   "coherence_drawn": 0.8054,
+   "coherence_truth": 0.5382,
+   "soft_sink_m_drawn": 0.00073,
+   "soft_sink_m_truth": 0.0098,
    "hydro_drawn": {
     "strict_sink_pct": 0.09,
     "flood_pit_gt1m_pct": 10.16,
@@ -8937,6 +9126,7 @@
   "karst_guilin": {
    "hypsometry_w1_m": 10.17,
    "hp_ratio": 0.3849,
+   "band0_ratio": 0.1066,
    "relief_1920m_ratios": [
     0.12610600545963285,
     0.37539169353789886,
@@ -9796,6 +9986,10 @@
    "psd_beta_truth": -2.874,
    "ridge_valley_skew_drawn": 0.36,
    "ridge_valley_skew_truth": 0.47,
+   "coherence_drawn": 0.7753,
+   "coherence_truth": 0.4285,
+   "soft_sink_m_drawn": 0.00053,
+   "soft_sink_m_truth": 0.07844,
    "hydro_drawn": {
     "strict_sink_pct": 0.151,
     "flood_pit_gt1m_pct": 17.74,
@@ -9810,6 +10004,7 @@
   "karst_guangxi": {
    "hypsometry_w1_m": 14.66,
    "hp_ratio": 0.2751,
+   "band0_ratio": 0.0568,
    "relief_1920m_ratios": [
     0.1509819304939338,
     0.2906256755201388,
@@ -10670,6 +10865,10 @@
    "psd_beta_truth": -2.422,
    "ridge_valley_skew_drawn": 0.12,
    "ridge_valley_skew_truth": -0.074,
+   "coherence_drawn": 0.7513,
+   "coherence_truth": 0.4467,
+   "soft_sink_m_drawn": 0.00074,
+   "soft_sink_m_truth": 0.43268,
    "hydro_drawn": {
     "strict_sink_pct": 0.205,
     "flood_pit_gt1m_pct": 24.48,
@@ -10684,6 +10883,7 @@
   "karst_guizhou": {
    "hypsometry_w1_m": 18.22,
    "hp_ratio": 0.4706,
+   "band0_ratio": 0.1612,
    "relief_1920m_ratios": [
     0.24536417372289987,
     0.1973037686514753,
@@ -11544,6 +11744,10 @@
    "psd_beta_truth": -3.143,
    "ridge_valley_skew_drawn": 0.598,
    "ridge_valley_skew_truth": 0.468,
+   "coherence_drawn": 0.7839,
+   "coherence_truth": 0.4639,
+   "soft_sink_m_drawn": 0.0009,
+   "soft_sink_m_truth": 0.06083,
    "hydro_drawn": {
     "strict_sink_pct": 0.161,
     "flood_pit_gt1m_pct": 15.69,
@@ -11558,6 +11762,7 @@
   "sahara_tassili": {
    "hypsometry_w1_m": 2.75,
    "hp_ratio": 0.384,
+   "band0_ratio": 0.1004,
    "relief_1920m_ratios": [
     0.4336701559680009,
     0.493221577872491,
@@ -12418,6 +12623,10 @@
    "psd_beta_truth": -3.023,
    "ridge_valley_skew_drawn": 0.027,
    "ridge_valley_skew_truth": 0.481,
+   "coherence_drawn": 0.8052,
+   "coherence_truth": 0.5475,
+   "soft_sink_m_drawn": 0.00018,
+   "soft_sink_m_truth": 0.02729,
    "hydro_drawn": {
     "strict_sink_pct": 0.098,
     "flood_pit_gt1m_pct": 4.71,
@@ -12432,6 +12641,7 @@
   "sahara_djado": {
    "hypsometry_w1_m": 1.98,
    "hp_ratio": 0.4166,
+   "band0_ratio": 0.1031,
    "relief_1920m_ratios": [
     0.4785830200118885,
     0.8231979150688654,
@@ -13292,6 +13502,10 @@
    "psd_beta_truth": -3.151,
    "ridge_valley_skew_drawn": 0.849,
    "ridge_valley_skew_truth": 1.498,
+   "coherence_drawn": 0.8095,
+   "coherence_truth": 0.485,
+   "soft_sink_m_drawn": 9e-05,
+   "soft_sink_m_truth": 0.00623,
    "hydro_drawn": {
     "strict_sink_pct": 0.076,
     "flood_pit_gt1m_pct": 8.98,
@@ -13306,6 +13520,7 @@
   "andes_iquique": {
    "hypsometry_w1_m": 6.67,
    "hp_ratio": 0.5205,
+   "band0_ratio": 0.1969,
    "relief_1920m_ratios": [
     0.5784707212070613,
     4.786572436042842,
@@ -13944,6 +14159,10 @@
    "psd_beta_truth": -3.986,
    "ridge_valley_skew_drawn": 0.462,
    "ridge_valley_skew_truth": 0.88,
+   "coherence_drawn": 0.8311,
+   "coherence_truth": 0.5951,
+   "soft_sink_m_drawn": 0.00022,
+   "soft_sink_m_truth": 0.00854,
    "hydro_drawn": {
     "strict_sink_pct": 0.075,
     "flood_pit_gt1m_pct": 10.07,
@@ -13958,6 +14177,7 @@
   "andes_licancabur": {
    "hypsometry_w1_m": 7.56,
    "hp_ratio": 0.5918,
+   "band0_ratio": 0.2205,
    "relief_1920m_ratios": [
     0.5491384795380014,
     0.6348072497802228,
@@ -14812,6 +15032,10 @@
    "psd_beta_truth": -3.899,
    "ridge_valley_skew_drawn": 1.757,
    "ridge_valley_skew_truth": 1.831,
+   "coherence_drawn": 0.8571,
+   "coherence_truth": 0.6071,
+   "soft_sink_m_drawn": 0.00017,
+   "soft_sink_m_truth": 0.00763,
    "hydro_drawn": {
     "strict_sink_pct": 0.05,
     "flood_pit_gt1m_pct": 6.51,
@@ -14826,6 +15050,7 @@
   "andes_cordillera": {
    "hypsometry_w1_m": 4.28,
    "hp_ratio": 0.4329,
+   "band0_ratio": 0.1425,
    "relief_1920m_ratios": [
     0.4584234998776111,
     0.9157466627019338,
@@ -15686,6 +15911,10 @@
    "psd_beta_truth": -2.96,
    "ridge_valley_skew_drawn": -0.05,
    "ridge_valley_skew_truth": -0.097,
+   "coherence_drawn": 0.86,
+   "coherence_truth": 0.6633,
+   "soft_sink_m_drawn": 0.00023,
+   "soft_sink_m_truth": 0.01493,
    "hydro_drawn": {
     "strict_sink_pct": 0.032,
     "flood_pit_gt1m_pct": 0.58,
@@ -15700,6 +15929,7 @@
   "norway_sognefjord": {
    "hypsometry_w1_m": 30.62,
    "hp_ratio": 0.4886,
+   "band0_ratio": 0.2002,
    "relief_1920m_ratios": [
     0.4235816714059702,
     0.29688507058744595,
@@ -16459,6 +16689,10 @@
    "psd_beta_truth": -3.858,
    "ridge_valley_skew_drawn": -0.267,
    "ridge_valley_skew_truth": -0.219,
+   "coherence_drawn": 0.7959,
+   "coherence_truth": 0.5955,
+   "soft_sink_m_drawn": 0.00152,
+   "soft_sink_m_truth": 0.0213,
    "hydro_drawn": {
     "strict_sink_pct": 0.109,
     "flood_pit_gt1m_pct": 4.67,
@@ -16473,6 +16707,7 @@
   "norway_geiranger": {
    "hypsometry_w1_m": 43.2,
    "hp_ratio": 0.5007,
+   "band0_ratio": 0.2151,
    "relief_1920m_ratios": [
     0.19323537097736307,
     0.6841085302410145,
@@ -17300,6 +17535,10 @@
    "psd_beta_truth": -3.283,
    "ridge_valley_skew_drawn": 0.005,
    "ridge_valley_skew_truth": 0.143,
+   "coherence_drawn": 0.7994,
+   "coherence_truth": 0.6553,
+   "soft_sink_m_drawn": 0.00243,
+   "soft_sink_m_truth": 0.01045,
    "hydro_drawn": {
     "strict_sink_pct": 0.158,
     "flood_pit_gt1m_pct": 8.35,
@@ -17314,6 +17553,7 @@
   "norway_namdalen": {
    "hypsometry_w1_m": 9.42,
    "hp_ratio": 0.4559,
+   "band0_ratio": 0.1422,
    "relief_1920m_ratios": [
     0.4293591921638684,
     0.40055622298253274,
@@ -18141,6 +18381,10 @@
    "psd_beta_truth": -3.14,
    "ridge_valley_skew_drawn": 0.655,
    "ridge_valley_skew_truth": 0.48,
+   "coherence_drawn": 0.7943,
+   "coherence_truth": 0.5411,
+   "soft_sink_m_drawn": 0.00046,
+   "soft_sink_m_truth": 0.03052,
    "hydro_drawn": {
     "strict_sink_pct": 0.132,
     "flood_pit_gt1m_pct": 9.65,
@@ -18155,6 +18399,7 @@
   "alaska_denali": {
    "hypsometry_w1_m": 21.87,
    "hp_ratio": 0.495,
+   "band0_ratio": 0.1898,
    "relief_1920m_ratios": [
     0.8865657732490301,
     1.037962693096779,
@@ -19015,6 +19260,10 @@
    "psd_beta_truth": -3.966,
    "ridge_valley_skew_drawn": 0.606,
    "ridge_valley_skew_truth": 0.907,
+   "coherence_drawn": 0.8097,
+   "coherence_truth": 0.5506,
+   "soft_sink_m_drawn": 0.00044,
+   "soft_sink_m_truth": 0.00188,
    "hydro_drawn": {
     "strict_sink_pct": 0.038,
     "flood_pit_gt1m_pct": 0.51,
@@ -19029,6 +19278,7 @@
   "alaska_yukon": {
    "hypsometry_w1_m": 10.14,
    "hp_ratio": 0.3963,
+   "band0_ratio": 0.1236,
    "relief_1920m_ratios": [
     0.45685167760216716,
     0.4930197595670464,
@@ -19889,6 +20139,10 @@
    "psd_beta_truth": -3.099,
    "ridge_valley_skew_drawn": 0.404,
    "ridge_valley_skew_truth": 0.573,
+   "coherence_drawn": 0.8137,
+   "coherence_truth": 0.5221,
+   "soft_sink_m_drawn": 0.00052,
+   "soft_sink_m_truth": 0.01323,
    "hydro_drawn": {
     "strict_sink_pct": 0.116,
     "flood_pit_gt1m_pct": 7.12,
@@ -19903,6 +20157,7 @@
   "alaska_tanana": {
    "hypsometry_w1_m": 18.38,
    "hp_ratio": 0.4078,
+   "band0_ratio": 0.1359,
    "relief_1920m_ratios": [
     0.37767741312348335,
     0.6161931320447069,
@@ -20763,6 +21018,10 @@
    "psd_beta_truth": -3.075,
    "ridge_valley_skew_drawn": 0.267,
    "ridge_valley_skew_truth": 0.301,
+   "coherence_drawn": 0.7837,
+   "coherence_truth": 0.4811,
+   "soft_sink_m_drawn": 0.00085,
+   "soft_sink_m_truth": 0.01552,
    "hydro_drawn": {
     "strict_sink_pct": 0.153,
     "flood_pit_gt1m_pct": 7.23,
@@ -20775,5 +21034,5 @@
    }
   }
  },
- "elapsed_s": 18.7
+ "elapsed_s": 20.7
 }

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """On-the-fly sketch degradation suite paired with explicit fidelity/strength s in [0, 1].
 
-Transforms clean 1.92 km `plan_mean` (36x36 cells) into sketch-like inputs while leaving
-`plan_spread` untouched, forcing G2 to rely on spread for relief amplitude and follow
-explicit strength `s` (0 = honor plan closely, 1 = heavily abstracted sketch).
+Transforms clean 1.92 km `plan_mean` (40x40 padded coarse cells) into sketch-like buyer inputs
+while leaving `plan_spread` untouched (and signalling `force_drop_spread=True` on warped/heavy
+sketches so G2 cannot cheat by reading original ridge locations off un-warped `plan_spread`).
 
-    ~/Code/Pilgrim/build/td-venv/bin/python stage_g/sketch.py --selftest
+    ~/Code/Pilgrim/build/td-venv/bin/python stage_g/sketch.py --selftest --render-samples
 """
 from __future__ import annotations
 
@@ -29,19 +29,22 @@ def _blur(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, float]:
 
 
 def _quantise(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, float]:
-    step = float(rng.uniform(50.0, 400.0))
+    # Relief-relative step so flat plains (<100 m relief) are not wiped to a single constant value
+    relief = max(float(np.percentile(pm, 95) - np.percentile(pm, 5)), 30.0)
+    n_steps = float(rng.uniform(3.0, 12.0))
+    step = float(np.clip(relief / n_steps, 15.0, 400.0))
     soft = float(rng.uniform(0.05, 0.35))
     u = pm / step
     fl = np.floor(u)
     fr = np.clip((u - fl - (1.0 - soft)) / max(soft, 1e-3), 0.0, 1.0)
     out = step * (fl + fr * fr * (3.0 - 2.0 * fr))
-    s_op = np.clip(0.25 + 0.50 * (step - 50.0) / 350.0, 0.25, 0.75)
+    s_op = np.clip(0.25 + 0.50 * (12.0 - n_steps) / 9.0, 0.25, 0.78)
     return out, float(s_op)
 
 
-def _elastic_warp(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, float]:
+def _elastic_warp(pm: np.ndarray, rng: np.random.Generator, amp_lo: float = 1.0, amp_hi: float = 3.2) -> tuple[np.ndarray, float]:
     H, W = pm.shape
-    amp_cells = float(rng.uniform(1.0, 3.2))   # 1.92 km .. 6.14 km
+    amp_cells = float(rng.uniform(amp_lo, amp_hi))   # 1.92 km .. 6.14 km (or wider in heavy_sketch)
     sig = float(rng.uniform(3.0, 7.0))
     dy = ndimage.gaussian_filter(rng.standard_normal((H, W)), sig, mode="mirror")
     dx = ndimage.gaussian_filter(rng.standard_normal((H, W)), sig, mode="mirror")
@@ -49,13 +52,13 @@ def _elastic_warp(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray,
     dx = dx / max(float(dx.std()), 1e-6) * amp_cells
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
     out = ndimage.map_coordinates(pm, [yy + dy, xx + dx], order=1, mode="nearest")
-    s_op = np.clip(0.35 + 0.55 * (amp_cells - 1.0) / 2.2, 0.35, 0.90)
+    s_op = np.clip(0.35 + 0.55 * (amp_cells - 1.0) / 2.2, 0.35, 0.92)
     return out, float(s_op)
 
 
-def _voronoi_morph(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, float]:
+def _voronoi_morph(pm: np.ndarray, rng: np.random.Generator, k_lo: int = 12, k_hi: int = 49) -> tuple[np.ndarray, float]:
     H, W = pm.shape
-    k_pts = int(rng.integers(12, 49))
+    k_pts = int(rng.integers(k_lo, k_hi))
     py = rng.uniform(0, H, size=k_pts)
     px = rng.uniform(0, W, size=k_pts)
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
@@ -71,16 +74,17 @@ def _voronoi_morph(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray
         out = ndimage.grey_opening(out, size=(msz, msz))
     elif morph_choice == 2:
         out = ndimage.grey_closing(out, size=(msz, msz))
-    if rng.random() < 0.6:
-        out = ndimage.gaussian_filter(out, float(rng.uniform(0.4, 1.0)), mode="nearest")
-    s_op = np.clip(0.45 + 0.50 * (49 - k_pts) / 37.0, 0.45, 0.95)
+    if rng.random() < 0.65:
+        out = ndimage.gaussian_filter(out, float(rng.uniform(0.4, 1.1)), mode="nearest")
+    s_op = np.clip(0.45 + 0.50 * (k_hi - k_pts) / max(k_hi - k_lo, 1), 0.45, 0.95)
     return out, float(s_op)
 
 
-def _contrast_flatten(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, float]:
-    mu = float(pm.mean())
+def _contrast_flatten(pm: np.ndarray, sea_mask: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, float]:
+    # Anchor at sea level (0.0 m) on coastal windows so near-coast land does not jump across 0 m
+    is_coastal = bool((np.asarray(sea_mask) > 0.3).any())
+    mu = 0.0 if is_coastal else float(pm.mean())
     alpha = float(rng.uniform(0.20, 0.65))
-    # Monotonic relief flattening + mild soft-knee compression independent of spread
     delta = pm - mu
     scale = max(float(delta.std()), 50.0)
     out = mu + alpha * scale * np.tanh(delta / scale) + (1.0 - alpha) * 0.25 * delta
@@ -88,72 +92,140 @@ def _contrast_flatten(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndar
     return out, float(s_op)
 
 
+def _procedural_noise(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, float]:
+    """Corrupt coarse plan with multi-octave fBm + ridged procedural noise (simulates `buyer_noise`)."""
+    H, W = pm.shape
+    z = np.zeros((H, W), dtype=np.float64)
+    for k, sig in enumerate((5.5, 2.8, 1.4)):
+        f = ndimage.gaussian_filter(rng.standard_normal((H, W)), sig, mode="mirror")
+        f /= max(float(f.std()), 1e-6)
+        if k < 2 and rng.random() < 0.6:
+            f = 0.65 * f + 0.35 * (1.0 - np.abs(f))
+        z += f * (0.55 ** k)
+    z = (z - z.mean()) / max(float(z.std()), 1e-6)
+    pm_s = ndimage.gaussian_filter(pm, float(rng.uniform(1.0, 2.5)), mode="nearest")
+    amp = max(float(pm.std()), 60.0) * float(rng.uniform(0.30, 0.75))
+    w = float(rng.uniform(0.35, 0.85))
+    out = (1.0 - w) * pm + w * (pm_s + amp * z)
+    s_op = np.clip(0.40 + 0.50 * w, 0.40, 0.90)
+    return out, float(s_op)
+
+
+def _heavy_sketch(pm: np.ndarray, sea_mask: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, float]:
+    """High-abstraction s in [0.80, 1.0] Azgaar / coarse blockout sketch."""
+    if rng.random() < 0.55:
+        out, s1 = _voronoi_morph(pm, rng, k_lo=8, k_hi=22)
+        out = ndimage.gaussian_filter(out, float(rng.uniform(0.9, 2.2)), mode="nearest")
+        s_op = max(s1, float(rng.uniform(0.82, 0.96)))
+    else:
+        out, s1 = _contrast_flatten(pm, sea_mask, rng)
+        out, s2 = _elastic_warp(out, rng, amp_lo=2.0, amp_hi=4.0)
+        out = ndimage.gaussian_filter(out, float(rng.uniform(0.8, 1.8)), mode="nearest")
+        s_op = max(0.84, 0.5 * (s1 + s2))
+    return out, float(np.clip(s_op, 0.82, 0.98))
+
+
 def degrade_plan(plan_mean: np.ndarray, plan_spread: np.ndarray, sea_mask: np.ndarray,
-                 rng: np.random.Generator) -> tuple[np.ndarray, float, str]:
-    """Degrade 1.92 km `plan_mean` independently of `plan_spread`, returning (degraded_mean, s, kind)."""
+                 rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, float, str, bool]:
+    """Degrade 1.92 km `plan_mean` independently of `plan_spread`.
+
+    Returns `(degraded_mean, degraded_sea_mask, s, kind, force_drop_spread)`.
+    """
     pm = np.asarray(plan_mean, dtype=np.float64)
+    sea_in = np.clip(np.asarray(sea_mask, dtype=np.float64), 0.0, 1.0)
     p = float(rng.random())
 
-    if p < 0.16:
-        return pm.astype(np.float32), 0.0, "clean"
-    if p < 0.25:
+    if p < 0.14:
+        return pm.astype(np.float32), sea_in.astype(np.float32), 0.0, "clean", False
+    if p < 0.22:
         sig = float(rng.uniform(0.25, 0.55))
         out = ndimage.gaussian_filter(pm, sig, mode="nearest")
-        return out.astype(np.float32), round(float(rng.uniform(0.02, 0.08)), 4), "clean_soft"
+        return out.astype(np.float32), sea_in.astype(np.float32), round(float(rng.uniform(0.02, 0.08)), 4), "clean_soft", False
 
-    if p < 0.40:
+    if p < 0.34:
         out, s_op = _blur(pm, rng)
         kind = "blur"
-    elif p < 0.52:
+    elif p < 0.46:
         out, s_op = _quantise(pm, rng)
         kind = "quantise"
-    elif p < 0.68:
+    elif p < 0.59:
         out, s_op = _elastic_warp(pm, rng)
         kind = "elastic_warp"
-    elif p < 0.86:
+    elif p < 0.71:
         out, s_op = _voronoi_morph(pm, rng)
         kind = "voronoi_morph"
-    else:
-        out, s_op = _contrast_flatten(pm, rng)
+    elif p < 0.79:
+        out, s_op = _contrast_flatten(pm, sea_in, rng)
         kind = "contrast_flatten"
+    elif p < 0.88:
+        out, s_op = _procedural_noise(pm, rng)
+        kind = "procedural_noise"
+    else:
+        out, s_op = _heavy_sketch(pm, sea_in, rng)
+        kind = "heavy_sketch"
 
-    # Optional second light operator so network cannot invert one fixed filter
-    if rng.random() < 0.35:
+    # Optional second light operator so the network cannot invert one fixed filter
+    if kind != "heavy_sketch" and rng.random() < 0.30:
         if kind != "blur":
             out, s2 = _blur(out, rng)
-            s_op = max(s_op, 0.8 * s_op + 0.2 * s2)
         else:
             out, s2 = _quantise(out, rng)
-            s_op = max(s_op, 0.8 * s_op + 0.2 * s2)
+        s_op = max(s_op, 0.8 * s_op + 0.2 * s2)
 
-    # Keep clear deep-ocean pixels at or below sea level
-    sea = np.asarray(sea_mask) > 0.7
-    if sea.any():
-        out = np.where(sea, np.minimum(out, 0.0), out)
+    # Keep clear deep-ocean cells at or below sea level
+    deep_sea = sea_in > 0.7
+    if deep_sea.any():
+        out = np.where(deep_sea, np.minimum(out, 0.0), out)
 
-    # Calibrate strength s from operator severity and normalized asinh deviation
     du = float(np.sqrt(np.mean((np.arcsinh(out / G.H0) - np.arcsinh(pm / G.H0)) ** 2)))
     rel_dev = float(np.clip(du / 0.8, 0.0, 1.0))
-    s = float(np.clip(0.65 * s_op + 0.35 * rel_dev, 0.05, 1.0))
-    return out.astype(np.float32), round(s, 4), kind
+    if kind == "heavy_sketch":
+        s = float(np.clip(max(0.80, 0.70 * s_op + 0.30 * rel_dev), 0.80, 1.0))
+    else:
+        s = float(np.clip(0.65 * s_op + 0.35 * rel_dev, 0.05, 1.0))
+
+    # Keep degraded ocean mask consistent with shifted coastlines on moderate/heavy sketches
+    if s > 0.25 and (sea_in > 0.1).any():
+        deg_sea_est = ndimage.gaussian_filter((out <= 0.0).astype(np.float64), 0.5, mode="nearest")
+        blend = float(np.clip((s - 0.25) / 0.55, 0.0, 0.85))
+        deg_sea = np.clip((1.0 - blend) * sea_in + blend * deg_sea_est, 0.0, 1.0)
+    else:
+        deg_sea = sea_in
+
+    # Kill un-warped spread geometry leakage cleanly via conditional spread dropout
+    force_drop_spread = bool(
+        kind == "elastic_warp"
+        or (kind in ("voronoi_morph", "procedural_noise", "heavy_sketch") and s > 0.50 and rng.random() < 0.80)
+    )
+    return out.astype(np.float32), deg_sea.astype(np.float32), round(s, 4), kind, force_drop_spread
 
 
 def selftest():
     rng = np.random.default_rng(123)
-    yy, xx = np.mgrid[0:36, 0:36].astype(np.float64)
-    pm = 400.0 + 900.0 * np.exp(-((yy - 18) ** 2 + (xx - 14) ** 2) / 90.0) + 180.0 * np.sin(xx * 0.35)
-    ps = np.full((36, 36), 60.0)
-    sea = np.zeros((36, 36), dtype=np.float32)
+    c_sz = G.PAD_WIN // G.COARSE_FACTOR
+    yy, xx = np.mgrid[0:c_sz, 0:c_sz].astype(np.float64)
+    pm = 400.0 + 900.0 * np.exp(-((yy - 20) ** 2 + (xx - 16) ** 2) / 90.0) + 180.0 * np.sin(xx * 0.35)
+    ps = np.full((c_sz, c_sz), 60.0)
+    sea = (pm < 260.0).astype(np.float32)
 
-    kinds = {}
-    s_vals = []
-    for _ in range(200):
-        deg, s, kind = degrade_plan(pm, ps, sea, rng)
-        assert deg.shape == pm.shape and np.isfinite(deg).all()
+    kinds, s_vals, drop_warp, n_warp, n_hi = {}, [], 0, 0, 0
+    for _ in range(400):
+        deg, dsea, s, kind, drop_sp = degrade_plan(pm, ps, sea, rng)
+        assert deg.shape == pm.shape and dsea.shape == sea.shape
+        assert np.isfinite(deg).all() and np.isfinite(dsea).all()
         assert 0.0 <= s <= 1.0
         kinds[kind] = kinds.get(kind, 0) + 1
         s_vals.append(s)
-    print(f"sketch selftest OK | kinds={kinds} | s min/med/max={min(s_vals):.2f}/{np.median(s_vals):.2f}/{max(s_vals):.2f}")
+        if kind == "elastic_warp":
+            n_warp += 1
+            drop_warp += int(drop_sp)
+        if s >= 0.80:
+            n_hi += 1
+    assert n_warp > 0 and drop_warp == n_warp, "elastic_warp must always force_drop_spread"
+    assert len(kinds) == 9, f"Expected all 9 sketch kinds, got {kinds}"
+    assert n_hi >= 35, f"Expected >=10% heavy s>=0.80 sketches, got {n_hi}/400"
+    print(f"sketch selftest OK | kinds={kinds} | s min/med/max={min(s_vals):.2f}/{np.median(s_vals):.2f}/{max(s_vals):.2f} | "
+          f"hi_s_pct={100*n_hi/400:.1f}%")
 
 
 def render_samples(out_path: Path | None = None):
@@ -165,17 +237,19 @@ def render_samples(out_path: Path | None = None):
         out_path = HERE.parent / "docs/evidence/2026-11-23-stage-g-checks/packer_sketch_samples.jpg"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    sites = [("Alps", 46.55, 7.85), ("Canyon", 36.15, -112.15), ("Karst", 24.92, 110.48)]
+    sites = [("Alps", 46.55, 7.85), ("Canyon", 36.15, -112.15), ("AndesCoast", -20.50, -70.05)]
     ops = [
         ("clean", lambda pm, ps, oc, r: (pm, 0.0)),
         ("blur", lambda pm, ps, oc, r: _blur(pm, r)),
         ("quantise", lambda pm, ps, oc, r: _quantise(pm, r)),
         ("elastic_warp", lambda pm, ps, oc, r: _elastic_warp(pm, r)),
         ("voronoi_morph", lambda pm, ps, oc, r: _voronoi_morph(pm, r)),
-        ("contrast_flatten", lambda pm, ps, oc, r: _contrast_flatten(pm, r)),
+        ("contrast_flat", lambda pm, ps, oc, r: _contrast_flatten(pm, oc, r)),
+        ("proc_noise", lambda pm, ps, oc, r: _procedural_noise(pm, r)),
+        ("heavy_sketch", lambda pm, ps, oc, r: _heavy_sketch(pm, oc, r)),
     ]
 
-    def _shade_panel(h: np.ndarray, dx: float, label: str, px: int = 200) -> Image.Image:
+    def _shade_panel(h: np.ndarray, dx: float, label: str, px: int = 180) -> Image.Image:
         gy, gx = np.gradient(h.astype(np.float64), dx)
         n = np.stack([-gx, -gy, np.ones_like(gx)]) / np.sqrt(gx ** 2 + gy ** 2 + 1.0)
         c = np.cos(np.radians(40.0)) / np.sqrt(2.0)
@@ -186,7 +260,7 @@ def render_samples(out_path: Path | None = None):
         d.text((4, 2), label, fill=(255, 255, 255))
         return im
 
-    def _spread_panel(ps: np.ndarray, label: str, px: int = 200) -> Image.Image:
+    def _spread_panel(ps: np.ndarray, label: str, px: int = 180) -> Image.Image:
         t = np.clip(np.log1p(ps) / np.log1p(180.0), 0.0, 1.0)
         rgb = np.stack([240 * t, 140 * (1.0 - np.abs(t - 0.5) * 1.5), 220 * (1.0 - t)], axis=-1).astype(np.uint8)
         im = Image.fromarray(rgb).resize((px, px), Image.NEAREST)
@@ -196,23 +270,32 @@ def render_samples(out_path: Path | None = None):
         return im
 
     rng = np.random.default_rng(7)
-    px = 200
+    px = 180
     rows = []
+    c_sz = G.PAD_WIN // G.COARSE_FACTOR
+    m_off = (G.PAD_WIN - G.WIN) // 2   # 32 px margin
+    c_off = m_off // G.COARSE_FACTOR
     with rasterio.open(G.COP240_DEFAULT) as cds, rasterio.open(G.ETOPO60_DEFAULT) as eds:
         for sname, la, lo in sites:
             res = G.sample_laea_240(cds, eds, la, lo, n=G.PAD_WIN)
             assert res is not None
-            h288, sea288, _, _ = res
-            pm36, ps36 = G.detrended_spread_240_to_1920(h288)
+            h_pad, sea_pad, _, _ = res
+            pm_c, ps_c = G.detrended_spread_240_to_1920(h_pad)
+            sea_c = sea_pad.reshape(c_sz, 8, c_sz, 8).mean(axis=(1, 3))
             cells = [
-                _shade_panel(h288[16:-16, 16:-16], G.DX, f"{sname}: 240m target", px),
-                _spread_panel(ps36[2:-2, 2:-2], f"spread S_m (med={np.median(ps36):.0f}m)", px),
+                _shade_panel(h_pad[m_off:m_off + G.WIN, m_off:m_off + G.WIN], G.DX, f"{sname}: 240m target", px),
+                _spread_panel(ps_c[c_off:c_sz - c_off, c_off:c_sz - c_off], f"spread S_m (med={np.median(ps_c):.0f}m)", px),
             ]
             for op_name, fn in ops:
-                deg, s_op = fn(pm36, ps36, sea288, rng)
-                du = float(np.sqrt(np.mean((np.arcsinh(deg / G.H0) - np.arcsinh(pm36 / G.H0)) ** 2)))
-                s_val = 0.0 if op_name == "clean" else float(np.clip(0.65 * s_op + 0.35 * min(du / 0.8, 1.0), 0.05, 1.0))
-                up = G.up1920_np(deg)[16:-16, 16:-16]
+                deg, s_op = fn(pm_c, ps_c, sea_c, rng)
+                du = float(np.sqrt(np.mean((np.arcsinh(deg / G.H0) - np.arcsinh(pm_c / G.H0)) ** 2)))
+                if op_name == "clean":
+                    s_val = 0.0
+                elif op_name == "heavy_sketch":
+                    s_val = float(np.clip(max(0.80, 0.70 * s_op + 0.30 * min(du / 0.8, 1.0)), 0.80, 1.0))
+                else:
+                    s_val = float(np.clip(0.65 * s_op + 0.35 * min(du / 0.8, 1.0), 0.05, 1.0))
+                up = G.up1920_np(deg)[m_off:m_off + G.WIN, m_off:m_off + G.WIN]
                 cells.append(_shade_panel(up, G.DX, f"{op_name} s={s_val:.2f}", px))
             row = Image.new("RGB", (px * len(cells), px), (20, 20, 20))
             for k, im in enumerate(cells):

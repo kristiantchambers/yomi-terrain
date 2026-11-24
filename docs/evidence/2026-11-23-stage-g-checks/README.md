@@ -8,7 +8,7 @@ owner approval).
 | Check | Result | Key Measurement |
 |---|---|---|
 | 1. Downstream `lv30-v2` + `lv75-v2` (`check1_downstream.py`) | **Pass (critical bound)** | `lv30` exponent **1.487**, `lv75` exponent **1.746**; a `0.6`-cell Gaussian blur (`-14.5%` 240 m HP) collapses `lv30` >35° cliffs `11.44% -> 2.16%` (`KID 3.443`) and `lv75` detail to `0.309×` |
-| 2. `G2UNet` ANE, ONNX & seam (`check2_ane_onnx.py`) | **Pass** | **42.69M** params; **100.0% NeuralEngine** (`800/800` ops, `off_ane=0`) at `19.51 ms` (`256×256`) & `5.08 ms` (`128×128`); `fp16_rel_rms = 0.0106`; ONNX dynamic `rel_rms = 5.97e-7`; overlap diff **1.20%**, order err `2.27e-13 m` |
+| 2. `G2UNet` ANE, ONNX & seam (`check2_ane_onnx.py`) | **Pass (upgraded)** | **41.00M** params (dual-level `L3 3×3` + `L4 5×5 d=1` local attn, `replicate` + `bilinear`, unit-`z` export); **100.0% NeuralEngine** (`2576/2576` ops, `off_ane=0`) at **`15.54 ms`** (`256×256`) & **`3.85 ms`** (`128×128`); `fp16_rel_rms = 0.00913`; ONNX dynamic `rel_rms = 5.49e-7`; overlap diff **`0.068%`** (`0.107 m`), `seam_ratio = 0.9997`, order err `2.27e-13 m` |
 | 3. Coast join & `<60°` vs `>60°` (`check3_coast_lat60.py`) | **Pass** | Found & fixed `-42 m` Meta CHM coastal ocean artifact (`2.7–4.0%` of coastal windows) & 1° tile seam; `clean_shore_step p50=0.23 m, p90=0.63 m`; Dead Sea/Death Valley `sea_frac=0.0`; `y_res std` holds **1.30–1.43** (`<=60°`) & **1.36–1.55** (`>60°`) across all elevations |
 | 4. D8 drainage shift (`check4_drainage.py`) | **Pass (confirms dropping drainage)** | `straight_run4` channels: real 1.92 km **10.6%** (max 31.1%) vs Azgaar **32.6%** vs blockouts **78.4%** (max 93.6%); real-plan `density` leaks spread (`Spearman = -0.839`) |
 
@@ -36,12 +36,12 @@ Details: [`check1_downstream.json`](check1_downstream.json), [`check1_downstream
 
 ## Check 2: `G2UNet` Core ML Neural Engine, dynamic ONNX, and overlap/order invariance
 
-Full-scale `G2UNet` (`ch=(48, 96, 192, 256, 384)`, `blocks=(2,2,2,3,3)`, `PixelRMSNorm`, `LocalContextBlock` dilations `(2, 3)`, `42.69M` params) with Kaiming + 0.1× residual init and Kaiming output conv. Details: [`check2_ane_onnx.json`](check2_ane_onnx.json).
+Full-scale upgraded `G2UNet` (`ch=(48, 96, 192, 256, 384)`, `blocks=(2,2,2,3,3)`, `PixelRMSNorm`, `padding_mode="replicate"`, `bilinear` upsampling, dual-level `L3 3×3` + `L4 5×5 d=1` `LocalNeighborhoodAttn`, `LocalContextBlock` dilation `2`, unit-normal `z` `BakedG2Step`, `41.00M` params) with Kaiming + 0.1× residual init and Kaiming output conv. Details: [`check2_ane_onnx.json`](check2_ane_onnx.json).
 
-- **Core ML (`256×256`, fp16):** `800/800` ops on `NeuralEngine` (`100.0%`, `off_ane=0`), **`ms_median = 19.51 ms`** (`p10=19.37`, `p90=19.90`), `fp16_rel_rms = 0.01059` (`0.00862` at 8× input scale).
-- **Core ML (`128×128`, fp16):** `800/800` ops on `NeuralEngine` (`100.0%`, `off_ane=0`), **`ms_median = 5.08 ms`**, `fp16_rel_rms = 0.01051`.
-- **Dynamic ONNX (`opset=18`, `162.9 MB`):** TorchScript export verified on ORT CPU at both `(4, 10, 256, 256)` (`rel_rms = 5.97e-7`) and `(3, 10, 128, 128)` (`rel_rms = 5.95e-7`), `ort_cpu_ms_per_tile = 592.5 ms`.
-- **Overlap & Order (`STRIDE=128`, `HALO=56`, `FEATHER=16`):** `order_error_max_m = 2.27e-13 m`, raw overlap-strip agreement `0.945 m / 78.57 m` (**1.20%** relative RMS), `seam_ratio = 1.0269`.
+- **Core ML (`256×256`, fp16):** `2576/2576` ops on `NeuralEngine` (`100.0%`, `off_ane=0`), **`ms_median = 15.54 ms`** (`p10=15.51`, `p90=15.56`), `fp16_rel_rms = 0.00913` (`0.00883` at 8× input scale).
+- **Core ML (`128×128`, fp16):** `2576/2576` ops on `NeuralEngine` (`100.0%`, `off_ane=0`), **`ms_median = 3.85 ms`**, `fp16_rel_rms = 0.00919`.
+- **Dynamic ONNX (`opset=18`, `157.3 MB`):** TorchScript export verified on ORT CPU at both `(4, 10, 256, 256)` (`rel_rms = 5.49e-7`) and `(3, 10, 128, 128)` (`rel_rms = 5.50e-7`), `ort_cpu_ms_per_tile = 321.8 ms`.
+- **Overlap & Order (`STRIDE=128`, `HALO=56`, `FEATHER=16`):** `order_error_max_m = 2.27e-13 m`, raw overlap-strip agreement `0.107 m / 158.01 m` (**0.068%** relative RMS, 17.7× lower than v1), **`seam_ratio = 0.9997`**.
 
 ---
 
@@ -77,11 +77,10 @@ Clean-room Priority-Flood + D8 accumulation (`64×64` at `1.92 km`, stream thres
 
 ## Sample Data Pack & Sketch Degradations (`sketch.py`, `pack_data.py`)
 
-Verified locally on an 8-worker 256-window sample shard (`build/g2-sample-pack`, `cop240_global.tif` + ETOPO 2022 60s). Details: [`pack_sample_summary.json`](pack_sample_summary.json), [`packer_sketch_samples.jpg`](packer_sketch_samples.jpg).
+Verified locally on an 8-worker 256-window sample shard (`build/g2-sample-pack`, `PAD_WIN=320`, `cop240_global.tif` + ETOPO 2022 60s) and a 512-window Check #5 shard (`build/g2-check5-pack`). Details: [`pack_sample_summary.json`](pack_sample_summary.json), [`packer_sketch_samples.jpg`](packer_sketch_samples.jpg).
 
-- **Sketch suite (`sketch.py --selftest --render-samples`):** All 7 degradation modes (`clean`, `clean_soft`, `blur`, `quantise`, `elastic_warp`, `voronoi_morph`, `contrast_flatten`) passed `200`-trial selftest with strength `s` spanning `0.00 / 0.45 / 0.82` (min/med/max), leaving local `plan_spread` untouched so G2 learns relief amplitude from spread and fidelity from `s`.
-- **Sample shard (`n = 256`, 8 Mac CPU workers):**
-  - Packed **256 / 256** windows in **`9.22 s`** (**`27.76 windows/s`** → estimated **`~0.50 CPU hours`** for a full 50k pack on 8 Mac cores, or ~10–15 min on a multi-core Colab CPU VM; `46.3 MB` for 256 windows → **`~9.0 GB`** for 50k windows).
-  - **Bucket split:** `family=128` (50.0%, all **19/19** families covered), `global_le60=59` (23.0%), `gt60=38`, `ocean=31`; overall `land_coast_pct = 87.9%`, total `gt60_pct = 18.4%`, `ice_like_pct = 0.0%` (`0` high-flat arctic ice windows).
-  - **Accuracy & cleanliness:** `leaks = 0` (`excluded_from_training`), `uint16` quantization max error **`0.0474 m`**.
-  - **Live dataloader + `G2UNet` check:** Mmap decode + random D4 symmetry + `sketch.degrade_plan` + conditioning dropout (`B=8` on `mps`) ran 2 forward+backward training steps with finite MSE losses (`0.8090 → 0.4864`).
+- **Sketch suite (`sketch.py --selftest --render-samples`):** All 9 degradation modes (`clean`, `clean_soft`, `blur`, `quantise` relief-relative, `elastic_warp`, `voronoi_morph`, coastal-anchored `contrast_flatten`, `procedural_noise`, and `heavy_sketch`) passed 400-trial selftest (`s` min/med/max `0.00 / 0.64 / 0.96`, `17.8%` in `[0.80, 1.0]`, 100% `force_drop_spread` on `elastic_warp`).
+- **Upgraded `PAD_WIN=320` sample shard (`n = 256`, 8 Mac CPU workers, `cos(lat)` weighted + `sqrt(n_anchors)` family balance):**
+  - Packed **256 / 256** windows in `11.4 s` (`512` windows in `13.15 s` = **`38.93 windows/s`** → `~0.36` Mac hours for 50k windows, **`~11.1 GB`** total).
+  - **Bucket split (`n=256`):** `family=128` (all **19/19** families covered), `global_le60=59`, `gt60=38`, `ocean=31`; `land_coast_pct = 87.9%`, total `gt60_pct = 17.6%`, `ice_like_pct = 0.0%`.
+  - **Pad-first target statistics (`320 → 256` crop, linear-LP + exact metric residual `RES_SCALE=1.42`):** `leaks = 0`, `uint16` quant max err **`0.0408 m`**, clean land **`std(y_res) = 0.9737`**, `max(|y_res|) = 6.96`, **`std(y_base) = 0.1491`**, finite `G2UNet` MPS training steps (`0.2090 -> 0.4387`).

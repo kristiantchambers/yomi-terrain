@@ -1,8 +1,9 @@
 {
  "n_windows": 256,
- "elapsed_s": 9.22,
- "windows_per_s": 27.76,
- "est_50k_cpu_hours_8workers": 0.5,
+ "pad_win": 320,
+ "elapsed_s": 11.4,
+ "windows_per_s": 22.46,
+ "est_50k_cpu_hours_8workers": 0.62,
  "buckets": {
   "family": 128,
   "global_le60": 59,
@@ -10,10 +11,10 @@
   "ocean": 31
  },
  "land_coast_pct": 87.9,
- "gt60_pct": 18.4,
+ "gt60_pct": 17.6,
  "ice_like_count": 0,
  "ice_like_pct": 0.0,
- "max_quant_err_m": 0.0474,
+ "max_quant_err_m": 0.0408,
  "families_covered": 19,
- "disk_mb": 46.3
+ "disk_mb": 57.1
 }
