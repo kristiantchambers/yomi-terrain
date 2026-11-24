@@ -1,0 +1,283 @@
+{
+ "elapsed_s": 1.0,
+ "groups": {
+  "real_1920m": {
+   "straight_run4_pct_med": 10.6,
+   "straight_run4_pct_max": 31.1,
+   "drain_density_med": 0.1235,
+   "pit_fill_pct_med": 9.07,
+   "items": [
+    {
+     "straight_run4_pct": 12.4,
+     "drain_density_km_per_km2": 0.1242,
+     "pit_fill_pct": 8.99,
+     "log10_area_p90": 2.135,
+     "log10_area_mean": 1.097,
+     "name": "colorado",
+     "true_spread_m": 23.44
+    },
+    {
+     "straight_run4_pct": 10.7,
+     "drain_density_km_per_km2": 0.1053,
+     "pit_fill_pct": 6.63,
+     "log10_area_p90": 2.058,
+     "log10_area_mean": 0.999,
+     "name": "alps",
+     "true_spread_m": 98.17
+    },
+    {
+     "straight_run4_pct": 27.9,
+     "drain_density_km_per_km2": 0.1382,
+     "pit_fill_pct": 19.32,
+     "log10_area_p90": 2.044,
+     "log10_area_mean": 1.095,
+     "name": "himalaya",
+     "true_spread_m": 52.36
+    },
+    {
+     "straight_run4_pct": 10.6,
+     "drain_density_km_per_km2": 0.1227,
+     "pit_fill_pct": 16.58,
+     "log10_area_p90": 2.078,
+     "log10_area_mean": 1.049,
+     "name": "guilin",
+     "true_spread_m": 40.54
+    },
+    {
+     "straight_run4_pct": 31.1,
+     "drain_density_km_per_km2": 0.1337,
+     "pit_fill_pct": 11.73,
+     "log10_area_p90": 2.029,
+     "log10_area_mean": 1.126,
+     "name": "andes",
+     "true_spread_m": 19.72
+    },
+    {
+     "straight_run4_pct": 10.4,
+     "drain_density_km_per_km2": 0.1056,
+     "pit_fill_pct": 8.16,
+     "log10_area_p90": 2.044,
+     "log10_area_mean": 0.992,
+     "name": "cascades",
+     "true_spread_m": 87.6
+    },
+    {
+     "straight_run4_pct": 7.7,
+     "drain_density_km_per_km2": 0.1063,
+     "pit_fill_pct": 11.26,
+     "log10_area_p90": 2.029,
+     "log10_area_mean": 1.032,
+     "name": "zagros",
+     "true_spread_m": 59.51
+    },
+    {
+     "straight_run4_pct": 7.8,
+     "drain_density_km_per_km2": 0.104,
+     "pit_fill_pct": 9.15,
+     "log10_area_p90": 1.965,
+     "log10_area_mean": 0.977,
+     "name": "norway",
+     "true_spread_m": 75.4
+    },
+    {
+     "straight_run4_pct": 10.6,
+     "drain_density_km_per_km2": 0.1337,
+     "pit_fill_pct": 3.76,
+     "log10_area_p90": 2.036,
+     "log10_area_mean": 1.085,
+     "name": "sahara",
+     "true_spread_m": 13.84
+    },
+    {
+     "straight_run4_pct": 22.2,
+     "drain_density_km_per_km2": 0.14,
+     "pit_fill_pct": 0.45,
+     "log10_area_p90": 2.412,
+     "log10_area_mean": 1.162,
+     "name": "high_plains",
+     "true_spread_m": 3.37
+    }
+   ]
+  },
+  "blockouts": {
+   "straight_run4_pct_med": 78.4,
+   "straight_run4_pct_max": 93.6,
+   "drain_density_med": 0.3101,
+   "pit_fill_pct_med": 0.0,
+   "items": [
+    {
+     "straight_run4_pct": 85.7,
+     "drain_density_km_per_km2": 0.3906,
+     "pit_fill_pct": 0.0,
+     "log10_area_p90": 1.998,
+     "log10_area_mean": 1.623,
+     "name": "blockout_0"
+    },
+    {
+     "straight_run4_pct": 64.8,
+     "drain_density_km_per_km2": 0.2398,
+     "pit_fill_pct": 3.73,
+     "log10_area_p90": 1.845,
+     "log10_area_mean": 1.339,
+     "name": "blockout_1"
+    },
+    {
+     "straight_run4_pct": 46.9,
+     "drain_density_km_per_km2": 0.2225,
+     "pit_fill_pct": 7.02,
+     "log10_area_p90": 1.998,
+     "log10_area_mean": 1.264,
+     "name": "blockout_2"
+    },
+    {
+     "straight_run4_pct": 93.6,
+     "drain_density_km_per_km2": 0.3097,
+     "pit_fill_pct": 0.0,
+     "log10_area_p90": 1.889,
+     "log10_area_mean": 1.423,
+     "name": "blockout_3"
+    },
+    {
+     "straight_run4_pct": 80.0,
+     "drain_density_km_per_km2": 0.3127,
+     "pit_fill_pct": 0.0,
+     "log10_area_p90": 1.822,
+     "log10_area_mean": 1.42,
+     "name": "blockout_4"
+    },
+    {
+     "straight_run4_pct": 93.0,
+     "drain_density_km_per_km2": 0.3999,
+     "pit_fill_pct": 0.0,
+     "log10_area_p90": 1.965,
+     "log10_area_mean": 1.633,
+     "name": "blockout_5"
+    },
+    {
+     "straight_run4_pct": 74.8,
+     "drain_density_km_per_km2": 0.2481,
+     "pit_fill_pct": 2.1,
+     "log10_area_p90": 1.797,
+     "log10_area_mean": 1.333,
+     "name": "blockout_6"
+    },
+    {
+     "straight_run4_pct": 48.7,
+     "drain_density_km_per_km2": 0.2191,
+     "pit_fill_pct": 9.38,
+     "log10_area_p90": 2.072,
+     "log10_area_mean": 1.296,
+     "name": "blockout_7"
+    },
+    {
+     "straight_run4_pct": 92.2,
+     "drain_density_km_per_km2": 0.3106,
+     "pit_fill_pct": 0.0,
+     "log10_area_p90": 1.868,
+     "log10_area_mean": 1.418,
+     "name": "blockout_8"
+    },
+    {
+     "straight_run4_pct": 76.8,
+     "drain_density_km_per_km2": 0.3239,
+     "pit_fill_pct": 0.0,
+     "log10_area_p90": 1.822,
+     "log10_area_mean": 1.437,
+     "name": "blockout_9"
+    }
+   ]
+  },
+  "azgaar_style": {
+   "straight_run4_pct_med": 32.6,
+   "straight_run4_pct_max": 48.4,
+   "drain_density_med": 0.146,
+   "pit_fill_pct_med": 6.53,
+   "items": [
+    {
+     "straight_run4_pct": 43.4,
+     "drain_density_km_per_km2": 0.1536,
+     "pit_fill_pct": 7.72,
+     "log10_area_p90": 2.014,
+     "log10_area_mean": 1.114,
+     "name": "azgaar_0"
+    },
+    {
+     "straight_run4_pct": 21.3,
+     "drain_density_km_per_km2": 0.1467,
+     "pit_fill_pct": 3.95,
+     "log10_area_p90": 1.982,
+     "log10_area_mean": 1.181,
+     "name": "azgaar_1"
+    },
+    {
+     "straight_run4_pct": 36.3,
+     "drain_density_km_per_km2": 0.1398,
+     "pit_fill_pct": 5.33,
+     "log10_area_p90": 1.909,
+     "log10_area_mean": 1.083,
+     "name": "azgaar_2"
+    },
+    {
+     "straight_run4_pct": 29.0,
+     "drain_density_km_per_km2": 0.1453,
+     "pit_fill_pct": 8.48,
+     "log10_area_p90": 1.868,
+     "log10_area_mean": 1.174,
+     "name": "azgaar_3"
+    },
+    {
+     "straight_run4_pct": 43.1,
+     "drain_density_km_per_km2": 0.144,
+     "pit_fill_pct": 3.64,
+     "log10_area_p90": 1.965,
+     "log10_area_mean": 1.108,
+     "name": "azgaar_4"
+    },
+    {
+     "straight_run4_pct": 19.6,
+     "drain_density_km_per_km2": 0.1471,
+     "pit_fill_pct": 2.97,
+     "log10_area_p90": 1.965,
+     "log10_area_mean": 1.189,
+     "name": "azgaar_5"
+    },
+    {
+     "straight_run4_pct": 37.8,
+     "drain_density_km_per_km2": 0.1352,
+     "pit_fill_pct": 11.58,
+     "log10_area_p90": 1.973,
+     "log10_area_mean": 1.091,
+     "name": "azgaar_6"
+    },
+    {
+     "straight_run4_pct": 26.4,
+     "drain_density_km_per_km2": 0.1598,
+     "pit_fill_pct": 12.47,
+     "log10_area_p90": 1.928,
+     "log10_area_mean": 1.205,
+     "name": "azgaar_7"
+    },
+    {
+     "straight_run4_pct": 48.4,
+     "drain_density_km_per_km2": 0.1566,
+     "pit_fill_pct": 0.54,
+     "log10_area_p90": 1.982,
+     "log10_area_mean": 1.114,
+     "name": "azgaar_8"
+    },
+    {
+     "straight_run4_pct": 24.7,
+     "drain_density_km_per_km2": 0.1435,
+     "pit_fill_pct": 8.32,
+     "log10_area_p90": 1.947,
+     "log10_area_mean": 1.174,
+     "name": "azgaar_9"
+    }
+   ]
+  }
+ },
+ "roughness_leakage": {
+  "spearman_density_vs_spread": -0.839,
+  "spearman_logarea_p90_vs_spread": -0.28
+ }
+}

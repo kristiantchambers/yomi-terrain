@@ -503,26 +503,28 @@ def sample_laea_240(cop_ds, etopo_ds, lat: float, lon: float, n: int = PAD_WIN,
     # Definitive ocean seeds:
     #   (a) Open ocean nodata in cop240 where ETOPO <= 5 m
     #   (b) Flat -42 m coastal ocean artifact (cop near -42 m and locally flat, distinct from inland canyons)
-    #   (c) Flat 0 m sea-surface pixels in cop240 where ETOPO indicates offshore water (< -8 m)
+    #   (c) Sea-surface pixels (|cop| <= 0.5 m) where ETOPO indicates offshore water (<= -8 m)
     is_m42_flat = cop_valid & (np.abs(cop_clean + 42.0) <= 2.5) & (grad < 0.8) & (et64 <= 25.0)
     is_zero_sea = cop_valid & (np.abs(cop_clean) <= 0.5) & (grad < 0.8) & (et64 <= -8.0)
     ocean_seed = ((~cop_valid) & (et64 <= 5.0)) | is_m42_flat | is_zero_sea
 
-    # Flood-fill through connected flat sea-surface (|cop| <= 0.5, plus 2-px -42/0 tile seam) adjacent to ocean_seed
-    m42_seam = ndimage.binary_dilation(is_m42_flat, iterations=2) & (cop_clean >= -45.0) & (cop_clean <= 0.5) & (et64 <= 50.0)
-    sea_candidate = ocean_seed | m42_seam | (cop_valid & (np.abs(cop_clean) <= 0.5) & (grad < 0.5) & (et64 <= 250.0))
+    # Flood-fill through connected flat sea-surface (|cop| <= 0.5, plus 4-px -42/0 tile seam) adjacent to ocean_seed
+    m42_seam = ndimage.binary_dilation(is_m42_flat, iterations=4) & (cop_clean >= -45.0) & (cop_clean <= 0.5) & (et64 <= 50.0)
+    sea_candidate = ocean_seed | m42_seam | (cop_valid & (np.abs(cop_clean) <= 0.5) & (grad < 0.8) & (et64 <= 250.0))
     if ocean_seed.any():
         lbl, n_comp = ndimage.label(sea_candidate, structure=np.ones((3, 3)))
         seed_lbls = np.unique(lbl[ocean_seed])
         seed_lbls = seed_lbls[seed_lbls > 0]
         sea = np.isin(lbl, seed_lbls)
+        # Close tiny 1-2 px tile-seam strips where cop <= 0.5 and ETOPO is clearly underwater
+        sea |= ndimage.binary_closing(sea, structure=np.ones((5, 5))) & (cop_clean <= 0.5) & (et64 <= -5.0)
     else:
         sea = np.zeros((n, n), dtype=bool)
 
-    # Smooth coastal join: distance from land drives smoothstep from 0.0 m at shoreline to ETOPO offshore
+    # Smooth coastal join: shoreline pixels (dist=1) stay at 0.0 m and ramp smoothly into ETOPO offshore
     if sea.any():
         dist = ndimage.distance_transform_edt(sea)
-        w = np.clip(dist / max(float(coastal_blend_cells), 1.0), 0.0, 1.0)
+        w = np.clip((dist - 1.0) / max(float(coastal_blend_cells), 1.0), 0.0, 1.0)
         smooth_w = w * w * (3.0 - 2.0 * w)
         sea_elev = np.minimum(et64, 0.0) * smooth_w
         h_out = np.where(sea, sea_elev, cop_clean)

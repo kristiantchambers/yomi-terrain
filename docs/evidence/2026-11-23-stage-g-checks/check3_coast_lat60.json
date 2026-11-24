@@ -1,0 +1,94 @@
+{
+ "elapsed_s": 429.2,
+ "coast": {
+  "coastal_windows_tested": 1000,
+  "m42_artifact_windows": 27,
+  "m42_artifact_pct": 2.7,
+  "raw_shore_step_p50_m": 0.22,
+  "raw_shore_step_p90_m": 0.54,
+  "clean_shore_step_p50_m": 0.23,
+  "clean_shore_step_p90_m": 0.63,
+  "inland_depressions": {
+   "dead_sea": {
+    "sea_frac": 0.0,
+    "min_m": -430.0
+   },
+   "death_valley": {
+    "sea_frac": 0.0,
+    "min_m": -86.0
+   }
+  }
+ },
+ "le_60": {
+  "n_windows": 1500,
+  "elev_p50_m": 536.6,
+  "elev_p90_m": 1764.8,
+  "spread_p50_m": 9.53,
+  "spread_p90_m": 44.37,
+  "mean_minus_p5_over_spread_p50": 2.55,
+  "y_base_std_med": 0.046,
+  "y_res_std_med": 1.333,
+  "slope_p50_deg": 1.38,
+  "slope_p90_deg": 4.79,
+  "high_flat_ice_pct": 6.47,
+  "by_elev_bin": {
+   "lt200m": {
+    "n": 290,
+    "spread_med": 3.89,
+    "y_res_std_med": 1.302,
+    "y_base_std_med": 0.082
+   },
+   "200_1000m": {
+    "n": 817,
+    "spread_med": 9.23,
+    "y_res_std_med": 1.332,
+    "y_base_std_med": 0.045
+   },
+   "1000_2500m": {
+    "n": 320,
+    "spread_med": 20.39,
+    "y_res_std_med": 1.359,
+    "y_base_std_med": 0.037
+   },
+   "gt2500m": {
+    "n": 73,
+    "spread_med": 45.58,
+    "y_res_std_med": 1.433,
+    "y_base_std_med": 0.028
+   }
+  }
+ },
+ "gt_60": {
+  "n_windows": 500,
+  "elev_p50_m": 214.7,
+  "elev_p90_m": 801.0,
+  "spread_p50_m": 6.88,
+  "spread_p90_m": 41.77,
+  "mean_minus_p5_over_spread_p50": 2.51,
+  "y_base_std_med": 0.085,
+  "y_res_std_med": 1.411,
+  "slope_p50_deg": 1.14,
+  "slope_p90_deg": 3.19,
+  "high_flat_ice_pct": 0.0,
+  "by_elev_bin": {
+   "lt200m": {
+    "n": 235,
+    "spread_med": 3.96,
+    "y_res_std_med": 1.356,
+    "y_base_std_med": 0.069
+   },
+   "200_1000m": {
+    "n": 236,
+    "spread_med": 12.04,
+    "y_res_std_med": 1.463,
+    "y_base_std_med": 0.098
+   },
+   "1000_2500m": {
+    "n": 29,
+    "spread_med": 50.62,
+    "y_res_std_med": 1.549,
+    "y_base_std_med": 0.117
+   }
+  }
+ }
+}
