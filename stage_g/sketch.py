@@ -126,38 +126,44 @@ def _heavy_sketch(pm: np.ndarray, sea_mask: np.ndarray, rng: np.random.Generator
 
 
 def degrade_plan(plan_mean: np.ndarray, plan_spread: np.ndarray, sea_mask: np.ndarray,
-                 rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, float, str, bool]:
+                 rng: np.random.Generator, clean_share: float = 0.75) -> tuple[np.ndarray, np.ndarray, float, str, bool]:
     """Degrade 1.92 km `plan_mean` independently of `plan_spread`.
 
     Returns `(degraded_mean, degraded_sea_mask, s, kind, force_drop_spread)`.
+    Default `clean_share=0.75` keeps 75% pure clean `s=0`, ~8% `clean_soft`, and ~17% across all 7 sketch kinds.
     """
     pm = np.asarray(plan_mean, dtype=np.float64)
     sea_in = np.clip(np.asarray(sea_mask, dtype=np.float64), 0.0, 1.0)
     p = float(rng.random())
+    c_sh = float(np.clip(clean_share, 0.0, 1.0))
 
-    if p < 0.50:
+    if p < c_sh:
         return pm.astype(np.float32), sea_in.astype(np.float32), 0.0, "clean", False
-    if p < 0.65:
+    rem = max(1.0 - c_sh, 1e-6)
+    q = (p - c_sh) / rem   # uniform in [0, 1) over non-clean share
+
+    if q < 0.30:
         sig = float(rng.uniform(0.25, 0.55))
         out = ndimage.gaussian_filter(pm, sig, mode="nearest")
         return out.astype(np.float32), sea_in.astype(np.float32), round(float(rng.uniform(0.02, 0.08)), 4), "clean_soft", False
 
-    if p < 0.70:
+    u = (q - 0.30) / 0.70  # uniform in [0, 1) over 7 sketch kinds
+    if u < 1.0 / 7.0:
         out, s_op = _blur(pm, rng)
         kind = "blur"
-    elif p < 0.75:
+    elif u < 2.0 / 7.0:
         out, s_op = _quantise(pm, rng)
         kind = "quantise"
-    elif p < 0.80:
+    elif u < 3.0 / 7.0:
         out, s_op = _elastic_warp(pm, rng)
         kind = "elastic_warp"
-    elif p < 0.85:
+    elif u < 4.0 / 7.0:
         out, s_op = _voronoi_morph(pm, rng)
         kind = "voronoi_morph"
-    elif p < 0.89:
+    elif u < 5.0 / 7.0:
         out, s_op = _contrast_flatten(pm, sea_in, rng)
         kind = "contrast_flatten"
-    elif p < 0.94:
+    elif u < 6.0 / 7.0:
         out, s_op = _procedural_noise(pm, rng)
         kind = "procedural_noise"
     else:
@@ -209,8 +215,8 @@ def selftest():
     sea = (pm < 260.0).astype(np.float32)
 
     kinds, s_vals, drop_warp, n_warp, n_hi = {}, [], 0, 0, 0
-    for _ in range(400):
-        deg, dsea, s, kind, drop_sp = degrade_plan(pm, ps, sea, rng)
+    for _ in range(800):
+        deg, dsea, s, kind, drop_sp = degrade_plan(pm, ps, sea, rng, clean_share=0.75)
         assert deg.shape == pm.shape and dsea.shape == sea.shape
         assert np.isfinite(deg).all() and np.isfinite(dsea).all()
         assert 0.0 <= s <= 1.0
@@ -223,10 +229,10 @@ def selftest():
             n_hi += 1
     assert n_warp > 0 and drop_warp == n_warp, "elastic_warp must always force_drop_spread"
     assert len(kinds) == 9, f"Expected all 9 sketch kinds, got {kinds}"
-    assert 0.40 <= kinds.get("clean", 0) / 400.0 <= 0.60, f"Expected ~50% clean, got {kinds.get('clean', 0)}/400"
-    assert n_hi >= 16, f"Expected >=4% heavy s>=0.80 sketches, got {n_hi}/400"
+    assert 0.68 <= kinds.get("clean", 0) / 800.0 <= 0.82, f"Expected ~75% clean, got {kinds.get('clean', 0)}/800"
+    assert n_hi >= 10, f"Expected >=1.2% heavy s>=0.80 sketches, got {n_hi}/800"
     print(f"sketch selftest OK | kinds={kinds} | s min/med/max={min(s_vals):.2f}/{np.median(s_vals):.2f}/{max(s_vals):.2f} | "
-          f"hi_s_pct={100*n_hi/400:.1f}%")
+          f"hi_s_pct={100*n_hi/800:.1f}%")
 
 
 def render_samples(out_path: Path | None = None):

@@ -169,7 +169,13 @@ def _hydro_and_pits(h: np.ndarray, sea_mask: np.ndarray) -> dict:
     sl = slice(16, -16)
     land_i = land[sl, sl]
     if land_i.sum() < 200:
-        return {"strict_sink_pct": 0.0, "flood_pit_gt1m_pct": 0.0, "drain_density_km_per_km2": 0.0}
+        return {
+            "strict_sink_pct": 0.0,
+            "flood_pit_gt1m_pct": 0.0,
+            "flood_pit_gt10m_pct": 0.0,
+            "mean_fill_m": 0.0,
+            "drain_density_km_per_km2": 0.0,
+        }
 
     # Strict 8-neighbor sinks on interior land
     strict_sink = np.ones_like(a, dtype=bool)
@@ -182,12 +188,17 @@ def _hydro_and_pits(h: np.ndarray, sea_mask: np.ndarray) -> dict:
     strict_pct = float(strict_sink[sl, sl][land_i].mean() * 100.0)
 
     filled, area_km2 = _priority_flood_d8(a)
-    flood_gt1 = ((filled - a) > 1.0)[sl, sl][land_i].mean() * 100.0
+    fill_depth = np.maximum(filled - a, 0.0)[sl, sl][land_i]
+    flood_gt1 = float((fill_depth > 1.0).mean() * 100.0)
+    flood_gt10 = float((fill_depth > 10.0).mean() * 100.0)
+    mean_fill = float(fill_depth.mean())
     streams = (area_km2[sl, sl] >= 10.0) & land_i
     drain_dens = float(streams.sum() / max(int(land_i.sum()), 1) / (G.DX / 1000.0))
     return {
         "strict_sink_pct": round(strict_pct, 3),
-        "flood_pit_gt1m_pct": round(float(flood_gt1), 2),
+        "flood_pit_gt1m_pct": round(flood_gt1, 2),
+        "flood_pit_gt10m_pct": round(flood_gt10, 2),
+        "mean_fill_m": round(mean_fill, 3),
         "drain_density_km_per_km2": round(drain_dens, 4),
     }
 
@@ -210,15 +221,112 @@ def _soft_sink_m(h: np.ndarray, sea_mask: np.ndarray) -> float:
     return round(float(depth[sl, sl][land_i].mean()), 5)
 
 
-def _coherence_map(h: np.ndarray) -> np.ndarray:
+def _coherence_map(h: np.ndarray, sigma: float = 2.0) -> np.ndarray:
     """Structure-tensor directional coherence in [0, 1] measuring ridge/valley lineation."""
     gy, gx = np.gradient(np.asarray(h, dtype=np.float64), G.DX)
-    jxx = ndimage.gaussian_filter(gx * gx, 2.0, mode="mirror")
-    jyy = ndimage.gaussian_filter(gy * gy, 2.0, mode="mirror")
-    jxy = ndimage.gaussian_filter(gx * gy, 2.0, mode="mirror")
+    jxx = ndimage.gaussian_filter(gx * gx, sigma, mode="mirror")
+    jyy = ndimage.gaussian_filter(gy * gy, sigma, mode="mirror")
+    jxy = ndimage.gaussian_filter(gx * gy, sigma, mode="mirror")
     tr = jxx + jyy
     disc = np.sqrt(np.maximum((jxx - jyy) ** 2 + 4.0 * jxy * jxy, 0.0))
     return disc / np.maximum(tr, 1e-10)
+
+
+def _radial_psd_and_fft_corr(drawn: np.ndarray, truth: np.ndarray, dx_km: float = 0.24) -> dict:
+    """Fine-band radial PSD amplitude ratios (0.48-0.70 & 0.70-1.00 km) and 1.5-3.5 km FFT phase correlation."""
+    ad = np.asarray(drawn, dtype=np.float64)[16:-16, 16:-16]
+    at = np.asarray(truth, dtype=np.float64)[16:-16, 16:-16]
+    ad = ad - ad.mean()
+    at = at - at.mean()
+    n = ad.shape[0]
+    w1 = np.hanning(n)
+    win = w1[:, None] * w1[None, :]
+    win /= np.sqrt(np.mean(win ** 2))
+    Fd = np.fft.rfft2(ad * win)
+    Ft = np.fft.rfft2(at * win)
+    Pd = Fd.real ** 2 + Fd.imag ** 2
+    Pt = Ft.real ** 2 + Ft.imag ** 2
+    ky = np.fft.fftfreq(n, d=dx_km)
+    kx = np.fft.rfftfreq(n, d=dx_km)
+    k = np.hypot(ky[:, None], kx[None, :])
+
+    def _amp_ratio(lam_lo: float, lam_hi: float) -> float:
+        m = (k > 1.0 / lam_hi) & (k <= 1.0 / lam_lo)
+        if m.sum() < 4:
+            return 1.0
+        return float(math.sqrt(max(float(Pd[m].mean()), 0.0) / max(float(Pt[m].mean()), 1e-12)))
+
+    def _fft_corr(lam_lo: float, lam_hi: float) -> float:
+        m = (k > 1.0 / lam_hi) & (k <= 1.0 / lam_lo)
+        if m.sum() < 4:
+            return 0.0
+        num = float(np.real(np.sum(Fd[m] * np.conj(Ft[m]))))
+        den = math.sqrt(max(float(np.sum(Pd[m])) * float(np.sum(Pt[m])), 1e-18))
+        return float(num / den)
+
+    return {
+        "psd_048_070_ratio": round(_amp_ratio(0.48, 0.70), 4),
+        "psd_070_100_ratio": round(_amp_ratio(0.70, 1.00), 4),
+        "fft_corr_15_22": round(_fft_corr(1.50, 2.20), 4),
+        "fft_corr_22_35": round(_fft_corr(2.20, 3.50), 4),
+    }
+
+
+def _plan_mean_drift_m(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray) -> float:
+    """RMS drift (metres) of 1.92 km (8x8) block means on interior land."""
+    sl = slice(16, -16)
+    d = np.asarray(drawn, dtype=np.float64)[sl, sl]
+    t = np.asarray(truth, dtype=np.float64)[sl, sl]
+    s = np.asarray(sea_mask, dtype=np.float64)[sl, sl]
+    mh, mw = d.shape[0] // 8, d.shape[1] // 8
+    d_b = d[:mh * 8, :mw * 8].reshape(mh, 8, mw, 8).mean(axis=(1, 3))
+    t_b = t[:mh * 8, :mw * 8].reshape(mh, 8, mw, 8).mean(axis=(1, 3))
+    s_b = s[:mh * 8, :mw * 8].reshape(mh, 8, mw, 8).mean(axis=(1, 3))
+    land = s_b < 0.25
+    if land.sum() < 4:
+        return 0.0
+    return round(float(np.sqrt(np.mean((d_b[land] - t_b[land]) ** 2))), 2)
+
+
+def _ridge_continuity_ge4km_pct(h: np.ndarray, sea_mask: np.ndarray) -> float:
+    """Percentage of interior ridge pixels (top-25% positive 2-cell TPI) in connected chains >= 4 km."""
+    a = np.asarray(h, dtype=np.float64)
+    sl = slice(16, -16)
+    land = (np.asarray(sea_mask)[sl, sl] < 0.5)
+    if land.sum() < 200:
+        return 0.0
+    tpi = (a - ndimage.gaussian_filter(a, 2.0, mode="mirror"))[sl, sl]
+    pos = tpi[land]
+    thr = max(float(np.percentile(pos, 75)), 0.5)
+    mask = land & (tpi > thr)
+    tot = int(mask.sum())
+    if tot < 10:
+        return 0.0
+    lbl, n_cc = ndimage.label(mask, structure=np.ones((3, 3), dtype=np.int32))
+    slices = ndimage.find_objects(lbl)
+    long_px = 0
+    for cid, slc in enumerate(slices, start=1):
+        if slc is None:
+            continue
+        dy = (slc[0].stop - slc[0].start) * (G.DX / 1000.0)
+        dx = (slc[1].stop - slc[1].start) * (G.DX / 1000.0)
+        if math.hypot(dy, dx) >= 4.0:
+            long_px += int((lbl[slc] == cid).sum())
+    return round(100.0 * long_px / tot, 1)
+
+
+def _hessian_p95(h: np.ndarray, sea_mask: np.ndarray) -> float:
+    """95th percentile 1-px Hessian Frobenius norm on interior land (measures sharp crest/valley creases)."""
+    a = np.asarray(h, dtype=np.float64)
+    hyy = ndimage.gaussian_filter(a, 0.8, order=(2, 0), mode="mirror")
+    hxx = ndimage.gaussian_filter(a, 0.8, order=(0, 2), mode="mirror")
+    hxy = ndimage.gaussian_filter(a, 0.8, order=(1, 1), mode="mirror")
+    frob = np.sqrt(hxx * hxx + hyy * hyy + 2.0 * hxy * hxy)
+    sl = slice(16, -16)
+    land = (np.asarray(sea_mask)[sl, sl] < 0.5)
+    if land.sum() < 200:
+        return 0.0
+    return float(np.percentile(frob[sl, sl][land], 95))
 
 
 def _struct_feats_240(h: np.ndarray, sea_mask: np.ndarray) -> np.ndarray:
@@ -358,17 +466,31 @@ def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray) -> 
 
     beta_d = _psd_slope(d)
     beta_t = _psd_slope(t)
+    psd_fft = _radial_psd_and_fft_corr(d, t)
+    drift_m = _plan_mean_drift_m(d, t, sea_mask)
     hydro_d = _hydro_and_pits(d, sea_mask)
     hydro_t = _hydro_and_pits(t, sea_mask)
-    coh_d = float(np.mean(_coherence_map(d)[sl, sl][land])) if land.sum() >= 100 else 0.0
-    coh_t = float(np.mean(_coherence_map(t)[sl, sl][land])) if land.sum() >= 100 else 0.0
+    coh_d = float(np.mean(_coherence_map(d, 2.0)[sl, sl][land])) if land.sum() >= 100 else 0.0
+    coh_t = float(np.mean(_coherence_map(t, 2.0)[sl, sl][land])) if land.sum() >= 100 else 0.0
+    coh_s4_d = float(np.mean(_coherence_map(d, 4.0)[sl, sl][land])) if land.sum() >= 100 else 0.0
+    coh_s4_t = float(np.mean(_coherence_map(t, 4.0)[sl, sl][land])) if land.sum() >= 100 else 0.0
+    coh_s8_d = float(np.mean(_coherence_map(d, 8.0)[sl, sl][land])) if land.sum() >= 100 else 0.0
+    coh_s8_t = float(np.mean(_coherence_map(t, 8.0)[sl, sl][land])) if land.sum() >= 100 else 0.0
+    rdg_d = _ridge_continuity_ge4km_pct(d, sea_mask)
+    rdg_t = _ridge_continuity_ge4km_pct(t, sea_mask)
+    hess_d = _hessian_p95(d, sea_mask)
+    hess_t = _hessian_p95(t, sea_mask)
+    hess_ratio = round(hess_d / max(hess_t, 1e-3), 4) if hess_t > 1e-3 else 1.0
     ss_d = _soft_sink_m(d, sea_mask)
     ss_t = _soft_sink_m(t, sea_mask)
 
     return {
         "hypsometry_w1_m": round(hyp_w1, 2),
+        "plan_mean_drift_m": drift_m,
         "hp_ratio": round(hp_ratio, 4),
         "band0_ratio": b_ratios[0],
+        **psd_fft,
+        "hess_p95_ratio": hess_ratio,
         "relief_1920m_ratios": _block_rms_ratios(d, t, sea_mask, 8),
         "relief_7680m_ratios": _block_rms_ratios(d, t, sea_mask, 32),
         "relief_30720m_ratios": _block_rms_ratios(d, t, sea_mask, 128),
@@ -376,10 +498,14 @@ def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray) -> 
         "slope_p50_truth": round(float(np.percentile(slt, 50)), 2),
         "slope_p90_drawn": round(float(np.percentile(sld, 90)), 2),
         "slope_p90_truth": round(float(np.percentile(slt, 90)), 2),
+        "under5_drawn_pct": round(float((sld < 5.0).mean() * 100.0), 2),
+        "under5_truth_pct": round(float((slt < 5.0).mean() * 100.0), 2),
         "over15_drawn_pct": round(float((sld > 15.0).mean() * 100.0), 2),
         "over15_truth_pct": round(float((slt > 15.0).mean() * 100.0), 2),
         "over30_drawn_pct": round(float((sld > 30.0).mean() * 100.0), 2),
         "over30_truth_pct": round(float((slt > 30.0).mean() * 100.0), 2),
+        "over35_drawn_pct": round(float((sld > 35.0).mean() * 100.0), 2),
+        "over35_truth_pct": round(float((slt > 35.0).mean() * 100.0), 2),
         "band_ratios": b_ratios,
         "psd_beta_drawn": round(beta_d, 3),
         "psd_beta_truth": round(beta_t, 3),
@@ -387,6 +513,12 @@ def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray) -> 
         "ridge_valley_skew_truth": round(skew_t, 3),
         "coherence_drawn": round(coh_d, 4),
         "coherence_truth": round(coh_t, 4),
+        "coh_s4_drawn": round(coh_s4_d, 4),
+        "coh_s4_truth": round(coh_s4_t, 4),
+        "coh_s8_drawn": round(coh_s8_d, 4),
+        "coh_s8_truth": round(coh_s8_t, 4),
+        "rdg_ge4km_drawn_pct": rdg_d,
+        "rdg_ge4km_truth_pct": rdg_t,
         "soft_sink_m_drawn": ss_d,
         "soft_sink_m_truth": ss_t,
         "hydro_drawn": hydro_d,
@@ -404,15 +536,24 @@ def _aggregate_group(scores: list[dict], drawn_feats: list[np.ndarray], truth_fe
     r30720 = [v for s in scores for v in s["relief_30720m_ratios"]]
     hps = [s["hp_ratio"] for s in scores]
     b0s = [s["band0_ratio"] for s in scores]
+    p48 = [s["psd_048_070_ratio"] for s in scores]
+    p70 = [s["psd_070_100_ratio"] for s in scores]
     kid = round(_kid_poly(np.vstack(drawn_feats), np.vstack(truth_feats)), 5) if drawn_feats else None
     skid = round(_kid_poly(np.vstack(drawn_sfeats), np.vstack(truth_sfeats)), 5) if (drawn_sfeats and truth_sfeats) else None
     return {
         "n_windows": len(scores),
         "hypsometry_w1_med_m": round(float(np.median([s["hypsometry_w1_m"] for s in scores])), 2),
+        "plan_mean_drift_med_m": round(float(np.median([s["plan_mean_drift_m"] for s in scores])), 2),
         "hp_ratio_med": round(float(np.median(hps)), 4),
         "hp_within_20": f"{sum(0.8 <= v <= 1.2 for v in hps)}/{len(hps)}",
         "band0_ratio_med": round(float(np.median(b0s)), 4),
         "band0_within_10": f"{sum(0.9 <= v <= 1.1 for v in b0s)}/{len(b0s)}",
+        "psd_048_070_med": round(float(np.median(p48)), 4),
+        "psd_048_070_within_10": f"{sum(0.9 <= v <= 1.1 for v in p48)}/{len(p48)}",
+        "psd_070_100_med": round(float(np.median(p70)), 4),
+        "fft_corr_15_22_med": round(float(np.median([s["fft_corr_15_22"] for s in scores])), 4),
+        "fft_corr_22_35_med": round(float(np.median([s["fft_corr_22_35"] for s in scores])), 4),
+        "hess_p95_ratio_med": round(float(np.median([s["hess_p95_ratio"] for s in scores])), 4),
         "relief_1920m_med": round(float(np.median(r1920)), 4) if r1920 else None,
         "relief_1920m_within_20_pct": round(100.0 * sum(0.8 <= v <= 1.2 for v in r1920) / max(len(r1920), 1), 1),
         "relief_7680m_med": round(float(np.median(r7680)), 4) if r7680 else None,
@@ -425,6 +566,10 @@ def _aggregate_group(scores: list[dict], drawn_feats: list[np.ndarray], truth_fe
             round(float(np.median([s["slope_p90_drawn"] for s in scores])), 2),
             round(float(np.median([s["slope_p90_truth"] for s in scores])), 2),
         ],
+        "under5_drawn_vs_truth_pct": [
+            round(float(np.median([s["under5_drawn_pct"] for s in scores])), 2),
+            round(float(np.median([s["under5_truth_pct"] for s in scores])), 2),
+        ],
         "over15_drawn_vs_truth_pct": [
             round(float(np.median([s["over15_drawn_pct"] for s in scores])), 2),
             round(float(np.median([s["over15_truth_pct"] for s in scores])), 2),
@@ -432,6 +577,10 @@ def _aggregate_group(scores: list[dict], drawn_feats: list[np.ndarray], truth_fe
         "over30_drawn_vs_truth_pct": [
             round(float(np.median([s["over30_drawn_pct"] for s in scores])), 2),
             round(float(np.median([s["over30_truth_pct"] for s in scores])), 2),
+        ],
+        "over35_drawn_vs_truth_pct": [
+            round(float(np.median([s["over35_drawn_pct"] for s in scores])), 2),
+            round(float(np.median([s["over35_truth_pct"] for s in scores])), 2),
         ],
         "band_ratios_med": [round(float(np.median([s["band_ratios"][b] for s in scores])), 4) for b in range(6)],
         "psd_beta_drawn_vs_truth": [
@@ -446,6 +595,18 @@ def _aggregate_group(scores: list[dict], drawn_feats: list[np.ndarray], truth_fe
             round(float(np.median([s["coherence_drawn"] for s in scores])), 4),
             round(float(np.median([s["coherence_truth"] for s in scores])), 4),
         ],
+        "coh_s4_drawn_vs_truth": [
+            round(float(np.median([s["coh_s4_drawn"] for s in scores])), 4),
+            round(float(np.median([s["coh_s4_truth"] for s in scores])), 4),
+        ],
+        "coh_s8_drawn_vs_truth": [
+            round(float(np.median([s["coh_s8_drawn"] for s in scores])), 4),
+            round(float(np.median([s["coh_s8_truth"] for s in scores])), 4),
+        ],
+        "rdg_ge4km_drawn_vs_truth_pct": [
+            round(float(np.median([s["rdg_ge4km_drawn_pct"] for s in scores])), 1),
+            round(float(np.median([s["rdg_ge4km_truth_pct"] for s in scores])), 1),
+        ],
         "soft_sink_m_drawn_vs_truth": [
             round(float(np.median([s["soft_sink_m_drawn"] for s in scores])), 5),
             round(float(np.median([s["soft_sink_m_truth"] for s in scores])), 5),
@@ -457,6 +618,14 @@ def _aggregate_group(scores: list[dict], drawn_feats: list[np.ndarray], truth_fe
         "flood_pit_gt1m_pct_drawn_vs_truth": [
             round(float(np.median([s["hydro_drawn"]["flood_pit_gt1m_pct"] for s in scores])), 2),
             round(float(np.median([s["hydro_truth"]["flood_pit_gt1m_pct"] for s in scores])), 2),
+        ],
+        "flood_pit_gt10m_pct_drawn_vs_truth": [
+            round(float(np.median([s["hydro_drawn"]["flood_pit_gt10m_pct"] for s in scores])), 2),
+            round(float(np.median([s["hydro_truth"]["flood_pit_gt10m_pct"] for s in scores])), 2),
+        ],
+        "mean_fill_m_drawn_vs_truth": [
+            round(float(np.median([s["hydro_drawn"]["mean_fill_m"] for s in scores])), 3),
+            round(float(np.median([s["hydro_truth"]["mean_fill_m"] for s in scores])), 3),
         ],
         "drain_density_drawn_vs_truth": [
             round(float(np.median([s["hydro_drawn"]["drain_density_km_per_km2"] for s in scores])), 4),
@@ -638,7 +807,9 @@ def build_fixture():
 
 # ---- Downstream lv30-v2-karst check ----
 
-def _downstream_lv30_score(drawn_crops_64: list[np.ndarray], truth_crops_64: list[np.ndarray]) -> dict:
+def _downstream_lv30_score(drawn_crops_64: list[np.ndarray], truth_crops_64: list[np.ndarray],
+                           crop_names: list[str] | None = None,
+                           crop_fams: list[str | None] | None = None) -> dict:
     sys.path.insert(0, str(PILGRIM / "runtime/tdrt/tools/train"))
     sys.path.insert(0, str(PILGRIM / "build/onnx-probe"))
     import exam30 as E30
@@ -650,21 +821,40 @@ def _downstream_lv30_score(drawn_crops_64: list[np.ndarray], truth_crops_64: lis
     n30 = n30.to(dev).eval()
     m30 = {**m30, **{k: v for k, v in l30.items() if k not in m30}}
 
-    hp_ratios, f_drawn, f_truth = [], [], []
+    names = crop_names or [f"crop_{i}" for i in range(len(drawn_crops_64))]
+    fams = crop_fams or [None] * len(drawn_crops_64)
+
+    def _cliff_stats_30(h30: np.ndarray) -> dict:
+        sl = _slope_deg(h30, dx=30.0)[16:-16, 16:-16]
+        area_km2 = (sl.shape[0] * sl.shape[1]) * (0.03 ** 2)
+        _, n_cc = ndimage.label(sl > 35.0, structure=np.ones((3, 3), dtype=np.int32))
+        return {
+            "under5_pct": round(float((sl < 5.0).mean() * 100.0), 2),
+            "over35_pct": round(float((sl > 35.0).mean() * 100.0), 2),
+            "cliff_pcs_per_km2": round(float(n_cc / max(area_km2, 1e-6)), 2),
+        }
+
+    hp_ratios, f_drawn, f_truth, per_crop = [], [], [], {}
     with torch.no_grad():
-        for gd, gt in zip(drawn_crops_64, truth_crops_64):
+        for name, fam, gd, gt in zip(names, fams, drawn_crops_64, truth_crops_64):
             ad = np.log10(I30.area240_m2(gd)).astype(np.float32)
             at = np.log10(I30.area240_m2(gt)).astype(np.float32)
-            o_d = E30.draw_window(n30, m30, gd, ad, None, None, 1, dev, seed=11, blur_s=0.0, is_lidar=1.0)
-            o_t = E30.draw_window(n30, m30, gt, at, None, None, 1, dev, seed=11, blur_s=0.0, is_lidar=1.0)
+            o_d = E30.draw_window(n30, m30, gd, ad, fam, None, 1, dev, seed=11, blur_s=0.0, is_lidar=1.0)
+            o_t = E30.draw_window(n30, m30, gt, at, fam, None, 1, dev, seed=11, blur_s=0.0, is_lidar=1.0)
             r = float(E30.hp240(o_d)[16:-16, 16:-16].std() / max(E30.hp240(o_t)[16:-16, 16:-16].std(), 0.05))
             hp_ratios.append(r)
             f_drawn.append(E30.patch_feats(o_d))
             f_truth.append(E30.patch_feats(o_t))
+            per_crop[name] = {
+                "hp_ratio": round(r, 4),
+                "drawn": _cliff_stats_30(o_d),
+                "truth": _cliff_stats_30(o_t),
+            }
     return {
         "n_crops": len(drawn_crops_64),
         "lv30_hp_ratio_med": round(float(np.median(hp_ratios)), 4),
         "lv30_patch_kid_vs_truth": round(E30.kid_poly(np.vstack(f_drawn), np.vstack(f_truth)), 5),
+        "per_crop": per_crop,
     }
 
 
@@ -772,10 +962,10 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
             g2_net, g2_dev, steps=g2_steps, guide=g2_guide, guide_net=g2_guide_net, apg_eta=g2_apg_eta, amp=amp
         )
 
-    scores_le60, scores_gt60, scores_lid, scores_coast = [], [], [], []
+    scores_le60, scores_le60_nk, scores_gt60, scores_lid, scores_coast = [], [], [], [], []
     fd_le60, ft_le60, fd_gt60, ft_gt60, fd_lid, ft_lid, fd_c, ft_c = [], [], [], [], [], [], [], []
     sfd_le60, sft_le60, sfd_gt60, sft_gt60, sfd_lid, sft_lid, sfd_c, sft_c = [], [], [], [], [], [], [], []
-    drawn_crops_64, truth_crops_64 = [], []
+    drawn_crops_64, truth_crops_64, crop_names, crop_fams = [], [], [], []
     drawn_vis = {}
     per_window = {}
 
@@ -817,6 +1007,8 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
                 sfd_gt60.append(sdf); sft_gt60.append(stf)
         else:
             scores_le60.append(sc)
+            if "karst" not in m["block"]:
+                scores_le60_nk.append(sc)
             if len(df):
                 fd_le60.append(df); ft_le60.append(tf)
             if len(sdf):
@@ -824,6 +1016,8 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
             if m["name"] in LV30_PICK:
                 drawn_crops_64.append(drawn[96:160, 96:160].astype(np.float32))
                 truth_crops_64.append(truth[96:160, 96:160].astype(np.float32))
+                crop_names.append(m["name"])
+                crop_fams.append(fam or None)
 
         if m["is_coastal"]:
             scores_coast.append(sc)
@@ -852,8 +1046,13 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
             pm384 = G.up1920_np(spm).astype(np.float32)
             ps384 = G.upsample_spread_np(sps).astype(np.float32)
             oc384 = G.upsample_mask_np(ss).astype(np.float32)
-            fwd_f = N.tile_stitch_g2(g2_draw_tile, pm384, ps384, oc384, seed=77, fam_idx=G.FAMILIES.index("glacial"), reverse_order=False)
-            rev_f = N.tile_stitch_g2(g2_draw_tile, pm384, ps384, oc384, seed=77, fam_idx=G.FAMILIES.index("glacial"), reverse_order=True)
+            fi_alps = G.FAMILIES.index("glacial")
+            if g2_steps == 2 and g2_guide == 1.0 and g2_guide_net is None:
+                fwd_f = N.tile_stitch_g2_2step(g2_net, g2_dev, pm384, ps384, oc384, seed=77, fam_idx=fi_alps, reverse_order=False, amp=amp)
+                rev_f = N.tile_stitch_g2_2step(g2_net, g2_dev, pm384, ps384, oc384, seed=77, fam_idx=fi_alps, reverse_order=True, amp=amp)
+            else:
+                fwd_f = N.tile_stitch_g2(g2_draw_tile, pm384, ps384, oc384, seed=77, fam_idx=fi_alps, reverse_order=False)
+                rev_f = N.tile_stitch_g2(g2_draw_tile, pm384, ps384, oc384, seed=77, fam_idx=fi_alps, reverse_order=True)
             fwd = fwd_f[G.HALO:384 - G.HALO, G.HALO:384 - G.HALO]
             rev = rev_f[G.HALO:384 - G.HALO, G.HALO:384 - G.HALO]
         else:
@@ -916,21 +1115,54 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
             "plan_dev_rms_m": [round(float(np.median(dev_by_s[sv])), 2) for sv in (0.0, 0.4, 0.8)],
             "hp_ratio_med": [round(float(np.median(hp_by_s[sv])), 4) for sv in (0.0, 0.4, 0.8)],
         }
-        u_hps, u_b0s = [], []
+        u_hps, u_b0s, u_sfd, u_sft = [], [], [], []
         for pname in sorted(LV30_PICK):
             m = by_name[pname]
             idx = m["idx"]
             fi = G.FAMILIES.index(G.norm_family(m["family"]))
             out = g2_draw_pad(z[f"plan_mean56_{idx}"], z[f"plan_spread56_{idx}"], z[f"sea56_{idx}"],
                               out_n=256, crop_c0=12, seed=300 + idx, fam_idx=fi, strength_s=0.0, spread_told=False)
-            sc_u = score_window(out, z[f"truth240_{idx}"].astype(np.float64), z[f"sea240_{idx}"].astype(np.float64))
+            sea_u = z[f"sea240_{idx}"].astype(np.float64)
+            tr_u = z[f"truth240_{idx}"].astype(np.float64)
+            sc_u = score_window(out, tr_u, sea_u)
             u_hps.append(sc_u["hp_ratio"])
             u_b0s.append(sc_u["band0_ratio"])
+            sd_u, st_u = _struct_feats_240(out, sea_u), _struct_feats_240(tr_u, sea_u)
+            if len(sd_u) and len(st_u):
+                u_sfd.append(sd_u); u_sft.append(st_u)
         untold_res = {
             "n_windows": len(u_hps),
             "hp_ratio_med": round(float(np.median(u_hps)), 4),
             "band0_ratio_med": round(float(np.median(u_b0s)), 4),
+            "struct_kid": round(_kid_poly(np.vstack(u_sfd), np.vstack(u_sft)), 5) if u_sfd else None,
         }
+
+        # Family-swap probe on identical 1.92 km plan (spread_told=False, s=0.0) across 4 distinct landforms
+        swap_fams = ("canyon", "glacial", "karst", "plains")
+        m_sw = by_name["co_grand_canyon"]
+        idx_sw = m_sw["idx"]
+        sw_outs, sw_spreads = {}, {}
+        for fn in swap_fams:
+            fi = G.FAMILIES.index(fn)
+            sw_h = g2_draw_pad(z[f"plan_mean56_{idx_sw}"], z[f"plan_spread56_{idx_sw}"], z[f"sea56_{idx_sw}"],
+                               out_n=256, crop_c0=12, seed=555, fam_idx=fi, strength_s=0.0, spread_told=False)
+            sw_outs[fn] = sw_h.astype(np.float32)
+            _, sp_sw = G.detrended_spread_240_to_1920(sw_h)
+            sw_spreads[fn] = round(float(np.median(sp_sw[2:-2, 2:-2])), 2)
+        pair_rms = []
+        for a_i in range(len(swap_fams)):
+            for b_i in range(a_i + 1, len(swap_fams)):
+                da = sw_outs[swap_fams[a_i]][16:-16, 16:-16]
+                db = sw_outs[swap_fams[b_i]][16:-16, 16:-16]
+                pair_rms.append(float(np.sqrt(np.mean((da - db) ** 2))))
+        family_swap_res = {
+            "site": "co_grand_canyon_untold",
+            "families": list(swap_fams),
+            "pairwise_rms_med_m": round(float(np.median(pair_rms)), 2),
+            "spread_med_m": sw_spreads,
+        }
+    else:
+        family_swap_res, sw_outs = {}, {}
 
     # Buyer-style map probe (blockout, noise, azgaar, sketch)
     buyer_res, buyer_vis = {}, {}
@@ -949,13 +1181,30 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
             bd = g2_draw_pad(bpm, bps, bsea, out_n=256, crop_c0=12, seed=400, fam_idx=-1, strength_s=sv, spread_told=True)
         buyer_res[bname] = _score_buyer_single(bd)
         buyer_vis[bname] = bd.astype(np.float32)
+    for fn, arr in sw_outs.items():
+        buyer_vis[f"swap_{fn}"] = arr
 
     can_lv30 = (not skip_lv30) and (PILGRIM / "build/onnx-probe").is_dir() and bool(drawn_crops_64)
-    ds_lv30 = _downstream_lv30_score(drawn_crops_64, truth_crops_64) if can_lv30 else {}
+    ds_lv30 = _downstream_lv30_score(drawn_crops_64, truth_crops_64, crop_names, crop_fams) if can_lv30 else {}
+
+    nk_hydro = {}
+    if scores_le60_nk:
+        nk_hydro = {
+            "n_windows": len(scores_le60_nk),
+            "flood_pit_gt10m_pct_drawn_vs_truth": [
+                round(float(np.median([s["hydro_drawn"]["flood_pit_gt10m_pct"] for s in scores_le60_nk])), 2),
+                round(float(np.median([s["hydro_truth"]["flood_pit_gt10m_pct"] for s in scores_le60_nk])), 2),
+            ],
+            "mean_fill_m_drawn_vs_truth": [
+                round(float(np.median([s["hydro_drawn"]["mean_fill_m"] for s in scores_le60_nk])), 3),
+                round(float(np.median([s["hydro_truth"]["mean_fill_m"] for s in scores_le60_nk])), 3),
+            ],
+        }
 
     report = {
         "mode": mode,
         "below_60": _aggregate_group(scores_le60, fd_le60, ft_le60, sfd_le60, sft_le60),
+        "below_60_nonkarst_hydro": nk_hydro,
         "above_60": _aggregate_group(scores_gt60, fd_gt60, ft_gt60, sfd_gt60, sft_gt60),
         "lidar_240": _aggregate_group(scores_lid, fd_lid, ft_lid, sfd_lid, sft_lid),
         "coastal": _aggregate_group(scores_coast, fd_c, ft_c, sfd_c, sft_c),
@@ -963,6 +1212,7 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
         "dial_probe": dial_res,
         "sketch_probe": sketch_res,
         "untold_spread_probe": untold_res,
+        "family_swap_probe": family_swap_res,
         "buyer_maps": buyer_res,
         "downstream_lv30": ds_lv30,
         "per_window": per_window,
@@ -1060,6 +1310,12 @@ def render_g2_sheet(fixture_path: Path | str, drawn_vis: dict[str, np.ndarray],
             row.paste(_panel(inp, f"{bn}: input", px=px), (j * 2 * px, 0))
             row.paste(_panel(buyer_vis[bn], f"{bn}: {title}", px=px), ((j * 2 + 1) * px, 0))
         rows.append(row)
+    swap_fams = ("canyon", "glacial", "karst", "plains")
+    if all(f"swap_{fn}" in buyer_vis for fn in swap_fams):
+        row = Image.new("RGB", (px * 4, px), (20, 20, 20))
+        for k, fn in enumerate(swap_fams):
+            row.paste(_panel(buyer_vis[f"swap_{fn}"], f"swap({fn}) untold", px=px), (k * px, 0))
+        rows.append(row)
     sheet = Image.new("RGB", (px * 4, px * len(rows)), (20, 20, 20))
     for k, r in enumerate(rows):
         sheet.paste(r, (0, k * px))
@@ -1092,25 +1348,8 @@ def main():
         assert a.g2_ckpt, "--g2-ckpt required for --run g2"
         dev = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
 
-        def _load_net(p_str: str):
-            sd = torch.load(p_str, map_location="cpu", weights_only=False)
-            meta_k = sd.get("meta", {}) if isinstance(sd, dict) else {}
-            w = sd["ema"] if (isinstance(sd, dict) and "ema" in sd and isinstance(sd["ema"], dict) and "inp.weight" in sd["ema"]) else (
-                sd["net"] if (isinstance(sd, dict) and "net" in sd) else sd
-            )
-            m = N.G2UNet(
-                ch=tuple(meta_k.get("ch", (48, 96, 192, 256, 384))),
-                blocks=tuple(meta_k.get("blocks", (2, 2, 2, 3, 3))),
-                td=int(meta_k.get("td", 192)),
-                dilations=tuple(meta_k.get("dilations", (2,))),
-                l3_attn=bool(meta_k.get("l3_attn", True)),
-                l4_dilations=tuple(meta_k.get("l4_dilations", (1,))),
-            ).to(dev).eval()
-            m.load_state_dict(w)
-            return m
-
-        net = _load_net(a.g2_ckpt)
-        guide_net = _load_net(a.g2_guide_ckpt) if a.g2_guide_ckpt else None
+        net, _ = N.load_g2_from_ckpt(a.g2_ckpt, dev)
+        guide_net = N.load_g2_from_ckpt(a.g2_guide_ckpt, dev)[0] if a.g2_guide_ckpt else None
         rep, vis, bvis = evaluate_model(
             "g2", g2_net=net, g2_dev=dev, g2_steps=a.g2_steps, g2_guide=a.g2_guide,
             g2_guide_net=guide_net, g2_apg_eta=a.g2_apg_eta, amp=a.amp,
@@ -1121,7 +1360,7 @@ def main():
         out_p.write_text(json.dumps(rep, indent=1) + "\n")
         if a.sheet:
             render_g2_sheet(a.fixture, vis, bvis, a.sheet, title=f"G2 s={a.g2_steps}")
-        print(json.dumps({k: rep[k] for k in ("mode", "below_60", "above_60", "lidar_240", "coastal", "seam", "dial_probe", "sketch_probe", "untold_spread_probe", "downstream_lv30")}, indent=1))
+        print(json.dumps({k: rep[k] for k in ("mode", "below_60", "below_60_nonkarst_hydro", "above_60", "lidar_240", "coastal", "seam", "dial_probe", "sketch_probe", "untold_spread_probe", "family_swap_probe", "downstream_lv30")}, indent=1))
     elif a.run:
         OUT_EVIDENCE.mkdir(parents=True, exist_ok=True)
         rep, _ = evaluate_model(a.run, fixture_path=a.fixture, skip_lv30=a.skip_lv30)

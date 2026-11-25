@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
 """Production Stage G 240 m Teacher Trainer (`g2_train.py`).
 
-Clean-room two-stage progressive EDM trainer (41.00M `G2UNet`):
-  - Stage 1 (128x128, bs=64, shifted P_MEAN = log(1.2) - log(2)): rapid global geomorphology convergence.
-  - Stage 2 (256x256, bs=32 or 64, P_MEAN = log(1.2)): full 61.44 km structure + early `ema-guide.pt` snapshot.
-  - Batched `CMuon` (Chunked Muon) + `PerChannelUncertainty(3)` + `dispersive_loss(0.25)` + dual `PowerEma(0.05, 0.10)`.
-  - Pad-first 320x320 -> crop assembly (`assemble_g2_batch`), multi-worker Linux DataLoader with `gc.disable()`.
-  - Atomic checkpoints (`ckpt.pt`, `ema-0.05.pt`, `ema-0.10.pt`, `ema-guide.pt`), `--resume`, `--max-minutes`,
-    async `--sync-dir` (e.g. Google Drive mount), periodic `exam240` evaluation, and post-training `--eval-sweep`.
+Clean-room EDM trainer supporting clean-Earth A/B (`--arch level_v2` vs `--arch g2_fixed`):
+  - Default `level_v2`: Pilgrim `LevelUNet-v2` (GroupNorm(8, c) + global L3/L4 self-attention, bounded O(1)
+    activations, full 61.44 km watershed ERF, zero FP16 ANE overflow) with `AdamW(2e-4)` and `P_MEAN = log(2.0)`.
+  - Balanced 19-family sampling from step 0 (`--family-share 0.65`), high clean-plan share (`--clean-share 0.75`,
+    or `1.0` for clean-Earth A/B), `PerChannelUncertainty(3)`, dual `PowerEma(0.05, 0.10)`, and matched-distribution
+    `ema-guide.pt` snapshot at 25% of Stage 2.
+  - Monitors `h_mid_rms` and `cemb_fam_ratio` continuously to guard against activation blowup or weak family conditioning.
 
 Usage:
   # Mac MPS dry-run:
   ~/Code/Pilgrim/build/td-venv/bin/python stage_g/g2_train.py \
-      --pack build/g2-check5-pack --fixture build/exam240_fixture.npz --out build/g2_train_dry --dry-run
+      --pack build/g2-check5-pack --fixture build/exam240_fixture.npz --out build/g2_train_dry --arch level_v2 --dry-run
 
-  # Colab H100/G4 production run:
+  # Colab clean-Earth 15k A/B run:
   python3 -u stage_g/g2_train.py \
-      --pack /content/shards --fixture /content/work/exam240_fixture.npz \
-      --out /content/teacher_out --sync-dir /content/drive/MyDrive/yomi-terrain/g2/teacher \
-      --amp --speed compile --resume
+      --arch level_v2 --pack /content/shards --fixture /content/work/exam240_fixture.npz \
+      --out /content/ab_level_v2 --steps-128 0 --steps-256 15000 --clean-share 1.0 --exam-every 5000 --amp --speed compile
 """
 from __future__ import annotations
 
@@ -27,9 +26,7 @@ import gc
 import json
 import math
 import os
-import shutil
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -45,14 +42,6 @@ import hf_sync as HFS  # noqa: E402
 import pack_data as P  # noqa: E402
 
 P_STD = 1.5
-ARCH_META = {
-    "ch": [48, 96, 192, 256, 384],
-    "blocks": [2, 2, 2, 3, 3],
-    "td": 192,
-    "dilations": [2],
-    "l3_attn": True,
-    "l4_dilations": [1],
-}
 
 
 def _worker_init(_):
@@ -60,11 +49,13 @@ def _worker_init(_):
 
 
 class _RawPrefetchDS(torch.utils.data.IterableDataset):
-    def __init__(self, ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int, family_share: float = 0.65):
+    def __init__(self, ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int,
+                 family_share: float = 0.65, clean_share: float = 0.75):
         self.ds = ds
         self.train_idx = train_idx
         self.fam_pools, self.other_pool = ds.build_sampler_pools(train_idx)
         self.family_share = float(family_share)
+        self.clean_share = float(clean_share)
         self.bs = int(bs)
         self.seed = int(seed)
 
@@ -76,18 +67,19 @@ class _RawPrefetchDS(torch.utils.data.IterableDataset):
             sel = P.G2ShardDataset.sample_balanced_indices(
                 self.train_idx, self.fam_pools, self.other_pool, self.bs, rng, self.family_share
             )
-            yield self.ds.make_cpu_raw(sel, rng)
+            yield self.ds.make_cpu_raw(sel, rng, clean_share=self.clean_share)
 
 
-def _make_raw_stream(ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int, workers: int, family_share: float = 0.65):
+def _make_raw_stream(ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int, workers: int,
+                     family_share: float = 0.65, clean_share: float = 0.75):
     if workers <= 0:
         rng = np.random.default_rng(seed)
         fam_pools, other_pool = ds.build_sampler_pools(train_idx)
         while True:
             sel = P.G2ShardDataset.sample_balanced_indices(train_idx, fam_pools, other_pool, bs, rng, family_share)
-            yield ds.make_cpu_raw(sel, rng)
+            yield ds.make_cpu_raw(sel, rng, clean_share=clean_share)
     loader = torch.utils.data.DataLoader(
-        _RawPrefetchDS(ds, train_idx, bs, seed, family_share=family_share),
+        _RawPrefetchDS(ds, train_idx, bs, seed, family_share=family_share, clean_share=clean_share),
         batch_size=None,
         num_workers=workers,
         prefetch_factor=4,
@@ -109,33 +101,52 @@ def sync_async(out_dir: Path, sync_dir: str | Path | None, names: tuple[str, ...
     HFS.sync_files_target(out_dir, str(sync_dir) if sync_dir else None, names, wait=wait)
 
 
-def _set_opt_lr(opt: torch.optim.Optimizer, muon_lr: float, adam_lr: float):
+def _set_opt_lr(opt: torch.optim.Optimizer, lr: float):
     for g in opt.param_groups:
-        g["lr"] = muon_lr if g.get("mode") == "muon" else adam_lr
+        g["lr"] = lr
 
 
 @torch.no_grad()
-def _eval_val_edm(net: torch.nn.Module, val_batches: list[dict], dev: torch.device, amp: bool) -> dict:
+def _cemb_family_ratio(net: torch.nn.Module, dev: torch.device) -> float:
+    """Measure ||cemb(karst) - cemb(glacial)|| / ||temb(t=0)|| (Pilgrim lv30 healthy reference: ~0.82)."""
+    cv_k = torch.from_numpy(G.build_cond_vec_np(G.FAMILIES.index("karst"), True, 0.0, False))[None].to(dev)
+    cv_g = torch.from_numpy(G.build_cond_vec_np(G.FAMILIES.index("glacial"), True, 0.0, False))[None].to(dev)
+    t0 = torch.zeros(1, device=dev)
+    h2 = net.td // 2
+    f = torch.exp(-torch.arange(h2, device=dev, dtype=torch.float32) * (9.2 / h2))
+    ang = t0[:, None] * f[None, :] * 100.0
+    te = net.temb(torch.cat([torch.sin(ang), torch.cos(ang)], dim=1))
+    ck, cg = net.cemb(cv_k), net.cemb(cv_g)
+    return round(float((ck - cg).norm() / te.norm().clamp(min=1e-6)), 4)
+
+
+@torch.no_grad()
+def _eval_val_edm(net: torch.nn.Module, val_batches: list[dict], dev: torch.device, amp: bool, p_mean: float) -> dict:
     net.eval()
     gen = torch.Generator(device="cpu").manual_seed(999)
     ch_err = torch.zeros(G.OUT_CH, dtype=torch.float64)
     ch_w = torch.zeros(G.OUT_CH, dtype=torch.float64)
+    hmid_rms = []
     for b in val_batches:
         y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
         B = y.shape[0]
-        sigma = torch.exp(torch.randn(B, generator=gen) * P_STD + math.log(1.2)).clamp(N.SMIN, N.SMAX).to(dev)
+        sigma = torch.exp(torch.randn(B, generator=gen) * P_STD + p_mean).clamp(N.SMIN, N.SMAX).to(dev)
         z = torch.randn(y.shape, generator=gen).to(dev)
         noisy = y + sigma.view(B, 1, 1, 1) * z
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
-            pred = N.denoise_g2(net, noisy, sigma, csp, cv).float()
+            pred, feats = N.denoise_g2(net, noisy, sigma, csp, cv, return_feats=True)
+        hmid_rms.append(float(feats[-1].float().pow(2).mean().sqrt()))
         w_edm = ((sigma ** 2 + 1.0) / (sigma ** 2)).view(B, 1, 1, 1)
-        sq = (pred - y).pow(2) * w_edm * mask
+        sq = (pred.float() - y).pow(2) * w_edm * mask
         ch_err += sq.sum(dim=(0, 2, 3)).cpu().double()
         ch_w += (w_edm * mask).sum(dim=(0, 2, 3)).cpu().double()
-    per_ch = (ch_err / ch_w.clamp(min=1.0)).tolist()
+    per_ch = [float(ch_err[c] / ch_w[c]) if float(ch_w[c]) > 0.0 else 0.0 for c in range(G.OUT_CH)]
+    active_ch = [v for c, v in enumerate(per_ch) if float(ch_w[c]) > 0.0]
     return {
-        "val_mse_total": round(float(np.mean(per_ch)), 5),
+        "val_mse_total": round(float(np.mean(active_ch)) if active_ch else 0.0, 5),
         "val_mse_ch": [round(float(v), 5) for v in per_ch],
+        "h_mid_rms": round(float(np.mean(hmid_rms)), 2),
+        "cemb_fam_ratio": _cemb_family_ratio(net, dev),
     }
 
 
@@ -173,15 +184,22 @@ def _compact_exam(rep: dict) -> dict:
                 "hp_in20": g.get("hp_within_20"),
                 "b0": g.get("band0_ratio_med"),
                 "b0_in10": g.get("band0_within_10"),
+                "psd48": g.get("psd_048_070_med"),
+                "drift_m": g.get("plan_mean_drift_med_m"),
+                "rdg4km": g.get("rdg_ge4km_drawn_vs_truth_pct"),
+                "pit10": g.get("flood_pit_gt10m_pct_drawn_vs_truth"),
+                "fill_m": g.get("mean_fill_m_drawn_vs_truth"),
                 "amp_kid": g.get("patch_kid"),
                 "struct_kid": g.get("struct_kid"),
                 "coh": g.get("coherence_drawn_vs_truth"),
                 "ssink": g.get("soft_sink_m_drawn_vs_truth"),
             }
+    out["nk_hydro"] = rep.get("below_60_nonkarst_hydro")
     out["seam"] = rep.get("seam")
     out["dial"] = rep.get("dial_probe")
     out["sketch"] = rep.get("sketch_probe")
     out["untold"] = rep.get("untold_spread_probe")
+    out["family_swap"] = rep.get("family_swap_probe")
     return out
 
 
@@ -190,26 +208,14 @@ def _eval_sweep(args, dev: torch.device):
     fixture_path = Path(args.fixture)
     assert fixture_path.is_file(), f"Fixture not found: {fixture_path}"
 
-    def _load(p: Path) -> torch.nn.Module:
-        sd = torch.load(p, map_location="cpu", weights_only=False)
-        meta = sd.get("meta", ARCH_META) if isinstance(sd, dict) else ARCH_META
-        w = sd["ema"] if (isinstance(sd, dict) and "ema" in sd) else (sd["net"] if (isinstance(sd, dict) and "net" in sd) else sd)
-        m = N.G2UNet(
-            ch=tuple(meta["ch"]), blocks=tuple(meta["blocks"]), td=int(meta["td"]),
-            dilations=tuple(meta["dilations"]), l3_attn=bool(meta["l3_attn"]),
-            l4_dilations=tuple(meta["l4_dilations"]),
-        ).to(dev).eval()
-        m.load_state_dict(w)
-        return m
-
     guide_p = out_dir / "ema-guide.pt"
-    guide_net = _load(guide_p) if guide_p.is_file() else None
+    guide_net = N.load_g2_from_ckpt(guide_p, dev)[0] if guide_p.is_file() else None
     results = []
     for ema_name in ("ema-0.05.pt", "ema-0.10.pt"):
         ep = out_dir / ema_name
         if not ep.is_file():
             continue
-        net = _load(ep)
+        net, _ = N.load_g2_from_ckpt(ep, dev)
         configs = [(1.0, 1.0, False)]
         if guide_net is not None:
             configs += [(1.25, 1.0, True), (1.25, 0.25, True), (1.5, 0.25, True), (1.5, 0.0, True)]
@@ -262,26 +268,18 @@ def train(args):
     val_idx = np.arange(0, n_val)
     train_idx = np.arange(n_val, ds.n)
 
-    # Fixed 256x256 validation slice
     rng_v = np.random.default_rng(999)
     val_batches = []
     vbs = min(8, len(val_idx))
     for i in range(0, len(val_idx), vbs):
-        raw_v = ds.make_cpu_raw(val_idx[i:i + vbs], rng_v)
+        raw_v = ds.make_cpu_raw(val_idx[i:i + vbs], rng_v, clean_share=args.clean_share)
         val_batches.append(P.assemble_g2_batch(raw_v, dev, crop_sz=256, center_crop=True))
 
-    meta = (
-        {"ch": [16, 32, 64, 96, 128], "blocks": [2, 2, 2, 2, 2], "td": 64, "dilations": [2], "l3_attn": True, "l4_dilations": [1]}
-        if args.dry_run else dict(ARCH_META)
-    )
+    meta = N.default_arch_meta(args.arch, dry_run=args.dry_run)
     torch.manual_seed(args.seed)
-    net = N.G2UNet(
-        ch=tuple(meta["ch"]), blocks=tuple(meta["blocks"]), td=int(meta["td"]),
-        dilations=tuple(meta["dilations"]), l3_attn=bool(meta["l3_attn"]),
-        l4_dilations=tuple(meta["l4_dilations"]),
-    ).to(dev)
+    net = N.build_g2_net(meta).to(dev)
     unc = O.PerChannelUncertainty(G.OUT_CH).to(dev)
-    opt = O.build_g2_optimizer(net, unc, use_cmuon=True, adam_lr=args.adam_lr, muon_lr=args.muon_lr, wd=args.wd)
+    opt = O.build_g2_optimizer(net, unc, adam_lr=args.adam_lr, wd=args.wd)
     ema05 = O.PowerEma(net, sigma_rel=0.05)
     ema10 = O.PowerEma(net, sigma_rel=0.10)
 
@@ -290,7 +288,6 @@ def train(args):
     done_256 = 0
     guide_saved = (out_dir / "ema-guide.pt").is_file()
 
-    # Auto-pull checkpoint from sync_dir (local/Drive or hf:<repo>/<subpath>) on fresh VM if --resume and local ckpt missing
     ckpt_path = out_dir / "ckpt.pt"
     if args.resume and not ckpt_path.is_file() and sync_dir:
         n_pulled = HFS.pull_resume_target(sync_dir, out_dir, ("ckpt.pt", "ema-0.05.pt", "ema-0.10.pt", "ema-guide.pt", "train.jsonl", "eval.jsonl"))
@@ -315,6 +312,7 @@ def train(args):
     workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(2, min(8, (os.cpu_count() or 4) - 2)))
     print(
         json.dumps({
+            "arch": meta["arch"],
             "device": str(dev),
             "gpu": torch.cuda.get_device_name(0) if dev.type == "cuda" else str(dev),
             "params_m": params_m,
@@ -325,10 +323,11 @@ def train(args):
             "bs_128": args.bs_128,
             "steps_256": args.steps_256,
             "bs_256": args.bs_256,
-            "disp_w": args.disp_w,
+            "p_mean_256": round(args.p_mean_256, 4),
             "family_share": args.family_share,
-            "muon_lr": args.muon_lr,
+            "clean_share": args.clean_share,
             "adam_lr": args.adam_lr,
+            "wd": args.wd,
         }),
         flush=True,
     )
@@ -353,15 +352,16 @@ def train(args):
         sync_async(out_dir, sync_dir, sync_files, wait=wait_sync)
 
     stages = [
-        ("res128", 128, args.steps_128, args.bs_128, math.log(1.2) - math.log(2.0), 1.0, 1000, 4000),
-        ("res256", 256, args.steps_256, args.bs_256, math.log(1.2), 0.65, 500, 4000),
+        ("res128", 128, args.steps_128, args.bs_128, args.p_mean_256 - math.log(2.0), 1.0, 500, 4000),
+        ("res256", 256, args.steps_256, args.bs_256, args.p_mean_256, 1.0 if args.steps_128 == 0 else 0.85, 500, 8000),
     ]
 
     stop_for_time = False
     for st_name, res_hw, st_target, bs, p_mean, lr_mult, warm_s, ref_s in stages:
         st_done = done_128 if res_hw == 128 else done_256
-        if st_done >= st_target:
-            print(f"Stage {st_name} already complete ({st_done}/{st_target}).", flush=True)
+        if st_target <= 0 or st_done >= st_target:
+            if st_target > 0:
+                print(f"Stage {st_name} already complete ({st_done}/{st_target}).", flush=True)
             continue
 
         if dev.type == "cuda":
@@ -372,11 +372,13 @@ def train(args):
 
         rng = np.random.default_rng(args.seed + res_hw * 17 + st_done)
         gen = torch.Generator(device="cpu").manual_seed(args.seed + res_hw * 31 + st_done)
-        stream = _make_raw_stream(ds, train_idx, bs, seed=args.seed + res_hw * 53 + st_done, workers=workers, family_share=args.family_share)
+        stream = _make_raw_stream(
+            ds, train_idx, bs, seed=args.seed + res_hw * 53 + st_done,
+            workers=workers, family_share=args.family_share, clean_share=args.clean_share,
+        )
 
-        loss_acc, disp_acc, dt_acc = [], [], []
-        t_log = time.time()
-        print(f"\n=== Stage {st_name}: {st_done} -> {st_target} (bs={bs}, lr_mult={lr_mult}) ===", flush=True)
+        loss_acc, rms_acc, dt_acc = [], [], []
+        print(f"\n=== Stage {st_name} ({meta['arch']}): {st_done} -> {st_target} (bs={bs}, clean_share={args.clean_share}) ===", flush=True)
 
         while st_done < st_target:
             if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
@@ -384,9 +386,8 @@ def train(args):
                 stop_for_time = True
                 break
 
-            mu_lr = O.sqrt_lr(args.muon_lr * lr_mult, st_done, warmup_steps=warm_s, ref_steps=ref_s)
-            ad_lr = O.sqrt_lr(args.adam_lr * lr_mult, st_done, warmup_steps=warm_s, ref_steps=ref_s)
-            _set_opt_lr(opt, mu_lr, ad_lr)
+            cur_lr = O.sqrt_lr(args.adam_lr * lr_mult, st_done, warmup_steps=warm_s, ref_steps=ref_s)
+            _set_opt_lr(opt, cur_lr)
 
             t0 = time.perf_counter()
             raw = next(stream)
@@ -401,14 +402,15 @@ def train(args):
                 pred, feats = N.denoise_g2(run_net, noisy, sigma, csp, cv, return_feats=True)
             pred_f = pred.float()
             w_edm = ((sigma ** 2 + 1.0) / (sigma ** 2)).view(bs, 1, 1, 1)
-            per_ch = ((pred_f - y).pow(2) * w_edm * mask).sum(dim=(2, 3)) / mask.sum(dim=(2, 3)).clamp(min=1.0)
+            m_sum = mask.sum(dim=(2, 3))
+            active = (m_sum > 0.5).float()
+            per_ch = ((pred_f - y).pow(2) * w_edm * mask).sum(dim=(2, 3)) / m_sum.clamp(min=1.0)
             uw = unc(sigma)
-            loss_edm = (per_ch / torch.exp(uw) + uw).mean()
-            loss_disp = O.dispersive_loss(feats[-1]) if args.disp_w > 0.0 else pred_f.new_zeros(())
-            loss = loss_edm + args.disp_w * loss_disp
+            ch_loss = (per_ch / torch.exp(uw) + uw) * active
+            loss = ch_loss.sum() / active.sum().clamp(min=1.0)
 
             if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite loss at {st_name} step {st_done}: edm={loss_edm} disp={loss_disp}")
+                raise RuntimeError(f"Non-finite loss at {st_name} step {st_done}: loss={loss}")
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -424,12 +426,12 @@ def train(args):
             ema05.update(net, step_total)
             ema10.update(net, step_total)
 
-            loss_acc.append(float(loss_edm.detach()))
-            disp_acc.append(float(loss_disp.detach()))
+            loss_acc.append(float(loss.detach()))
+            rms_acc.append(float(feats[-1].detach().float().pow(2).mean().sqrt()))
             dt_acc.append((time.perf_counter() - t0) * 1e3)
 
-            # Save early autoguidance snapshot at ~20% of Stage 2 (256x256)
-            if res_hw == 256 and not guide_saved and st_done >= max(1, int(0.20 * st_target)):
+            # Save matched-distribution autoguidance snapshot at 25% of Stage 2 (256x256)
+            if res_hw == 256 and not guide_saved and st_done >= max(1, int(0.25 * st_target)):
                 _atomic_save({"ema": ema10.net.state_dict(), "step": step_total, "done_256": st_done, "meta": meta}, out_dir / "ema-guide.pt")
                 guide_saved = True
                 print(f"  [GUIDE SNAPSHOT] saved ema-guide.pt at done_256={st_done}", flush=True)
@@ -439,19 +441,19 @@ def train(args):
                 rec = {
                     "stage": st_name, "st_step": st_done, "step": step_total,
                     "loss_edm": round(float(np.mean(loss_acc)), 4),
-                    "loss_disp": round(float(np.mean(disp_acc)), 4),
-                    "mu_lr": round(mu_lr, 6), "ms_step": round(float(np.median(dt_acc)), 1),
+                    "h_mid_rms": round(float(np.mean(rms_acc)), 2),
+                    "lr": round(cur_lr, 6), "ms_step": round(float(np.median(dt_acc)), 1),
                     "img_s": round(bs / max(float(np.median(dt_acc)) / 1000.0, 1e-6), 1),
                     "vram_gb": vram, "elapsed_min": round((time.time() - t_global) / 60.0, 2),
                 }
                 with open(out_dir / "train.jsonl", "a") as f:
                     f.write(json.dumps(rec) + "\n")
                 print(json.dumps(rec), flush=True)
-                loss_acc.clear(); disp_acc.clear(); dt_acc.clear()
+                loss_acc.clear(); rms_acc.clear(); dt_acc.clear()
 
             if args.val_every > 0 and (st_done % args.val_every == 0 or st_done == st_target):
-                v05 = _eval_val_edm(ema05.net, val_batches, dev, args.amp)
-                v10 = _eval_val_edm(ema10.net, val_batches, dev, args.amp)
+                v05 = _eval_val_edm(ema05.net, val_batches, dev, args.amp, args.p_mean_256)
+                v10 = _eval_val_edm(ema10.net, val_batches, dev, args.amp, args.p_mean_256)
                 vrec = {"stage": st_name, "st_step": st_done, "step": step_total, "ema05": v05, "ema10": v10}
                 with open(out_dir / "eval.jsonl", "a") as f:
                     f.write(json.dumps(vrec) + "\n")
@@ -493,23 +495,24 @@ def train(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--arch", choices=("level_v2", "g2_fixed"), default="level_v2")
     ap.add_argument("--pack", required=True)
     ap.add_argument("--fixture", default="")
     ap.add_argument("--out", required=True)
     ap.add_argument("--sync-dir", default="")
-    ap.add_argument("--steps-128", type=int, default=45000)
-    ap.add_argument("--steps-256", type=int, default=45000)
+    ap.add_argument("--steps-128", type=int, default=0)
+    ap.add_argument("--steps-256", type=int, default=80000)
     ap.add_argument("--bs-128", type=int, default=64)
     ap.add_argument("--bs-256", type=int, default=32)
-    ap.add_argument("--muon-lr", type=float, default=1.5e-3)
-    ap.add_argument("--adam-lr", type=float, default=3e-4)
+    ap.add_argument("--adam-lr", type=float, default=2e-4)
     ap.add_argument("--wd", type=float, default=0.0)
-    ap.add_argument("--disp-w", type=float, default=0.25)
+    ap.add_argument("--p-mean-256", type=float, default=math.log(2.0))
     ap.add_argument("--family-share", type=float, default=0.65)
+    ap.add_argument("--clean-share", type=float, default=0.75)
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--val-every", type=int, default=2000)
     ap.add_argument("--save-every", type=int, default=2000)
-    ap.add_argument("--exam-every", type=int, default=15000)
+    ap.add_argument("--exam-every", type=int, default=10000)
     ap.add_argument("--exam-steps", type=int, default=20)
     ap.add_argument("--workers", type=int, default=-1)
     ap.add_argument("--speed", choices=("eager", "compile"), default="compile")

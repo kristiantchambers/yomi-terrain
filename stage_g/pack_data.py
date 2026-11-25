@@ -475,7 +475,8 @@ class G2ShardDataset:
         rng.shuffle(out)
         return out
 
-    def make_cpu_raw(self, idx: np.ndarray, rng: np.random.Generator, clean_only: bool = False) -> dict[str, np.ndarray]:
+    def make_cpu_raw(self, idx: np.ndarray, rng: np.random.Generator, clean_only: bool = False,
+                     clean_share: float = 0.75) -> dict[str, np.ndarray]:
         B = len(idx)
         P = self.pad_win
         C = self.c_sz
@@ -487,6 +488,7 @@ class G2ShardDataset:
         cv = np.empty((B, G.COND_DIM), dtype=np.float32)
         s_arr = np.empty(B, dtype=np.float32)
         st_arr = np.empty(B, dtype=np.float32)
+        warped_arr = np.empty(B, dtype=np.float32)
 
         for b, gi in enumerate(idx):
             gi_int = int(gi)
@@ -515,7 +517,7 @@ class G2ShardDataset:
                     psc = np.fliplr(psc)
                     sc = np.fliplr(sc)
 
-                deg_pm, deg_sea, s_val, _, force_drop = SK.degrade_plan(pmc, psc, sc, rng)
+                deg_pm, deg_sea, s_val, _, force_drop = SK.degrade_plan(pmc, psc, sc, rng, clean_share=clean_share)
                 if force_drop:
                     spread_keep = False
                 elif s_val <= 0.08:
@@ -523,10 +525,10 @@ class G2ShardDataset:
                 else:
                     spread_keep = bool(rng.random() < 0.45)
             else:
-                deg_pm, deg_sea, s_val, spread_keep = pmc, sc, 0.0, True
+                deg_pm, deg_sea, s_val, spread_keep, force_drop = pmc, sc, 0.0, True, False
 
             fi = int(self.fam_idx[gi_int])
-            fam_keep = bool(fi >= 0 and (clean_only or rng.random() < 0.85))
+            fam_keep = bool(fi >= 0 and (clean_only or rng.random() < 0.80))
 
             h_pad[b] = h
             deep_pad[b] = dp
@@ -536,10 +538,11 @@ class G2ShardDataset:
             cv[b] = G.build_cond_vec_np(fi, fam_keep, s_val, spread_keep)
             s_arr[b] = s_val
             st_arr[b] = 1.0 if spread_keep else 0.0
+            warped_arr[b] = 1.0 if force_drop else 0.0
 
         return {
             "h_pad": h_pad, "deep_pad": deep_pad, "pm_c": pm_c, "ps_c": ps_c, "sea_c": sea_c,
-            "cv": cv, "s": s_arr, "st": st_arr,
+            "cv": cv, "s": s_arr, "st": st_arr, "warped": warped_arr,
         }
 
 
@@ -559,6 +562,7 @@ def assemble_g2_batch(raw: dict[str, np.ndarray | torch.Tensor], dev: torch.devi
     cv = _td(raw["cv"])
     s_t = _td(raw["s"])
     st_t = _td(raw["st"])
+    warped_t = _td(raw["warped"]) if "warped" in raw else torch.zeros_like(s_t)
 
     pm_pad = G.up1920_t(pm_c)
     ps_pad = G.upsample_spread_t(ps_c)
@@ -593,15 +597,19 @@ def assemble_g2_batch(raw: dict[str, np.ndarray | torch.Tensor], dev: torch.devi
     oc_crop = oc_pad[:, sl_r, sl_c].contiguous()
     deep_c = deep_pad[:, sl_r, sl_c].contiguous()
 
-    # Channel loss weights: y_base=1.0, y_res downweighted offshore, y_logS keeps 0.1 ocean/told floor
+    # Channel loss weights:
+    #   - y_base (ch 0): active only on s > 0.005 sketches (y_base === 0 at s=0)
+    #   - y_res  (ch 1): full weight on land & coastal shelves, downweighted offshore
+    #   - y_logS (ch 2): zeroed on spatially warped sketches so un-warped ps never corrupts warped plans
     mask = torch.ones_like(y)
+    mask[:, 0] = (s_t > 0.005).float().view(-1, 1, 1)
     mask[:, 1] = 1.0 - 0.9 * deep_c
-    mask[:, 2] = (0.1 + 0.9 * (1.0 - oc_crop)) * (0.1 + 0.9 * (1.0 - st_t.view(-1, 1, 1)))
+    mask[:, 2] = (0.1 + 0.9 * (1.0 - oc_crop)) * (0.1 + 0.9 * (1.0 - st_t.view(-1, 1, 1))) * (1.0 - warped_t.view(-1, 1, 1))
 
     return {
         "y": y, "cond_sp": csp, "cond_vec": cv, "mask": mask,
         "h": h_c, "pm": pm_crop, "ps": ps_crop, "sea": oc_crop, "deep": deep_c,
-        "s": s_t, "st": st_t,
+        "s": s_t, "st": st_t, "warped": warped_t,
         "y_pad": y_pad, "csp_pad": csp_pad, "pm_pad": pm_pad, "ps_pad": ps_pad, "oc_pad": oc_pad,
     }
 
@@ -625,7 +633,7 @@ def verify_pack_and_train_step(pack_dir: Path) -> dict:
     yr_land = bc["y"][:, 1][land_m]
     yb_land = bc["y"][:, 0][land_m]
 
-    net = N.G2UNet(ch=(24, 48, 96, 128, 192), blocks=2, td=96).to(dev)
+    net = N.build_g2_net(N.default_arch_meta("level_v2", dry_run=True)).to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=1e-4)
     losses = []
     for _ in range(2):

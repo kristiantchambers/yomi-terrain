@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Core ML (100% Apple Neural Engine) and dynamic ONNX exporter + verifier for Stage G `G2UNet`.
+"""Core ML (100% Apple Neural Engine) and dynamic ONNX exporter + real-Earth parity verifier for Stage G.
+
+Supports both `LevelG2UNet` (`level_v2`, GroupNorm + global L3/L4 attention) and `G2UNet` (`g2_fixed`),
+1-step or 2-step baked Core ML exports, and real-terrain Alps/Grand Canyon FP16 parity & overflow checks.
 
     ~/Code/Pilgrim/build/td-venv/bin/python stage_g/g2_export.py --selftest
 """
@@ -55,25 +58,23 @@ def plan_summary(mlmodel, compute_units=None, verbose: bool = False) -> dict:
 
 
 class BakedG2Step(torch.nn.Module):
-    """One EDM denoiser step of G2UNet at fixed sigma for Core ML Neural Engine inference.
+    """One EDM denoiser step at fixed `sigma` for Core ML Neural Engine inference.
 
-    Accepts unit-normal noise z ~ N(0, 1) directly in channels 0..2 (absorbing sigma into
-    c_in_z and c_skip_z so float16 input/skip quantization error drops ~33%).
-
-    Inputs:
-      - x_raw: [1, SPATIAL_IN=10, H, W] (channels 0..2 are unit-normal z; channels 3..9 are cond_sp)
-      - cond_vec: [1, COND_DIM=22]
-    Output:
-      - [1, OUT_CH=3, H, W]: c_skip_z * z + c_out * net([c_in_z * z, cond_sp], log(sigma)/4, cond_vec)
+    When `unit_noise_input=True` (step 1 at SMAX=80): channels 0..2 are unit-normal `z ~ N(0, 1)`.
+    When `unit_noise_input=False` (step 2 at sigma_mid): channels 0..2 are pre-noised `x_mid = x0_1 + sigma_mid * z2`.
     """
 
-    def __init__(self, net: N.G2UNet, sigma: float = N.SMAX, sd: float = 1.0):
+    def __init__(self, net: torch.nn.Module, sigma: float = N.SMAX, sd: float = 1.0, unit_noise_input: bool = True):
         super().__init__()
         self.net = net
         sig = float(sigma)
-        self.c_skip_z = float(sig * (sd ** 2) / (sig ** 2 + sd ** 2))
+        if unit_noise_input:
+            self.c_skip = float(sig * (sd ** 2) / (sig ** 2 + sd ** 2))
+            self.c_in = float(sig / math.sqrt(sig ** 2 + sd ** 2))
+        else:
+            self.c_skip = float((sd ** 2) / (sig ** 2 + sd ** 2))
+            self.c_in = float(1.0 / math.sqrt(sig ** 2 + sd ** 2))
         self.c_out = float(sig * sd / math.sqrt(sig ** 2 + sd ** 2))
-        self.c_in_z = float(sig / math.sqrt(sig ** 2 + sd ** 2))
         with torch.no_grad():
             label = math.log(sig) / 4.0
             h2 = net.td // 2
@@ -83,15 +84,49 @@ class BakedG2Step(torch.nn.Module):
             self.register_buffer("te_fixed", te)
 
     def forward(self, x_raw: torch.Tensor, cond_vec: torch.Tensor) -> torch.Tensor:
-        z0 = x_raw[:, 0:G.OUT_CH]
+        x0 = x_raw[:, 0:G.OUT_CH]
         cond_sp = x_raw[:, G.OUT_CH:]
         te = self.te_fixed + self.net.cemb(cond_vec)
-        out = self.net.forward_with_emb(torch.cat([z0 * self.c_in_z, cond_sp], dim=1), te)
-        return self.c_skip_z * z0 + self.c_out * out
+        out = self.net.forward_with_emb(torch.cat([x0 * self.c_in, cond_sp], dim=1), te)
+        return self.c_skip * x0 + self.c_out * out
 
 
-def export_coreml_ane(net: N.G2UNet, hw: int, out_dir: Path, stem: str = "g2_ane_s1",
-                    sigma: float = N.SMAX, quant: str = "none", check_extreme: bool = True) -> dict:
+def _real_earth_parity_check(mod: BakedG2Step, ml, oname: str, fixture_path: Path) -> dict:
+    """Measure Core ML FP16 vs PyTorch FP32 parity on real held-out Alps and Grand Canyon terrain."""
+    z = np.load(fixture_path, allow_pickle=True)
+    metas = {m["name"]: m for m in json.loads(str(z["meta"].item()))}
+    out = {}
+    for name in ("alps_bernese", "co_grand_canyon"):
+        m = metas[name]
+        i = m["idx"]
+        pm_f = G.up1920_np(z[f"plan_mean56_{i}"]).astype(np.float32)
+        ps_f = G.upsample_spread_np(z[f"plan_spread56_{i}"]).astype(np.float32)
+        oc_f = G.upsample_mask_np(z[f"sea56_{i}"]).astype(np.float32)
+        csp_f = G.build_cond_sp_np(pm_f, ps_f, oc_f, strength_s=0.0, spread_told=1.0)
+        i0 = 96
+        csp = csp_f[:, i0:i0 + 256, i0:i0 + 256]
+        fi = G.FAMILIES.index(G.norm_family(m["family"]))
+        cv = G.build_cond_vec_np(fi, True, 0.0, True)[None].astype(np.float32)
+        noise = G.world_noise(100 + i, i0, i0, 256, 256, G.OUT_CH)
+        x_np = np.concatenate([noise, csp], axis=0)[None].astype(np.float32)
+        with torch.no_grad():
+            ref = mod(torch.from_numpy(x_np), torch.from_numpy(cv)).numpy()[0]
+        got = np.asarray(ml.predict({"x": x_np.astype(np.float16), "cond_vec": cv.astype(np.float16)})[oname], np.float32)[0]
+        rel = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
+        h_ref = G.decode_targets_np(ref, pm_f[i0:i0 + 256, i0:i0 + 256], ps_f[i0:i0 + 256, i0:i0 + 256], True, 1.0, 0.0)
+        h_got = G.decode_targets_np(got, pm_f[i0:i0 + 256, i0:i0 + 256], ps_f[i0:i0 + 256, i0:i0 + 256], True, 1.0, 0.0)
+        diff = np.abs(h_got - h_ref)
+        out[name] = {
+            "y_rel_rms": round(rel, 5),
+            "elev_rms_m": round(float(np.sqrt(np.mean((h_got - h_ref) ** 2))), 3),
+            "max_elev_diff_m": round(float(diff.max()), 3),
+        }
+    return out
+
+
+def export_coreml_ane(net: torch.nn.Module, hw: int, out_dir: Path, stem: str = "g2_ane_s1",
+                      sigma: float = N.SMAX, unit_noise_input: bool = True, quant: str = "none",
+                      fixture_path: Path | None = None) -> dict:
     """Export BakedG2Step to Core ML float16 mlprogram, verify 100% ANE placement, parity & latency."""
     import coremltools as ct
 
@@ -99,10 +134,9 @@ def export_coreml_ane(net: N.G2UNet, hw: int, out_dir: Path, stem: str = "g2_ane
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    prev_ane = any(getattr(m, "ane_mode", False) for m in net.modules() if isinstance(m, N.LocalNeighborhoodAttn))
     net.set_ane_mode(True)
     try:
-        mod = BakedG2Step(net.eval(), sigma=sigma).eval()
+        mod = BakedG2Step(net.eval(), sigma=sigma, unit_noise_input=unit_noise_input).eval()
         rng = np.random.default_rng(7)
         x_np = rng.standard_normal((1, net.cin, hw, hw)).astype(np.float32)
         cv_np = rng.standard_normal((1, net.cond_dim)).astype(np.float32)
@@ -154,15 +188,9 @@ def export_coreml_ane(net: N.G2UNet, hw: int, out_dir: Path, stem: str = "g2_ane
             ts.append((time.perf_counter() - t1) * 1e3)
         rel_rms = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
 
-        extreme_rel_rms = None
-        if check_extreme:
-            x_ext = x_np.copy()
-            x_ext[:, G.OUT_CH:] *= 8.0
-            cv_ext = cv_np * 8.0
-            with torch.no_grad():
-                ref_ext = mod(torch.from_numpy(x_ext), torch.from_numpy(cv_ext)).numpy()
-            got_ext = np.asarray(ml.predict({"x": x_ext.astype(np.float16), "cond_vec": cv_ext.astype(np.float16)})[oname], np.float32)
-            extreme_rel_rms = round(float(np.sqrt(np.mean((got_ext - ref_ext) ** 2)) / max(np.sqrt(np.mean(ref_ext ** 2)), 1e-6)), 5)
+        real_earth = {}
+        if fixture_path is not None and fixture_path.is_file() and hw == 256 and unit_noise_input:
+            real_earth = _real_earth_parity_check(mod, ml, oname, fixture_path)
 
         dst = out_dir / f"{stem}.mlmodelc"
         if dst.exists():
@@ -170,10 +198,11 @@ def export_coreml_ane(net: N.G2UNet, hw: int, out_dir: Path, stem: str = "g2_ane
         shutil.copytree(ml.get_compiled_model_path(), dst)
         shutil.rmtree(pkg)
     finally:
-        net.set_ane_mode(prev_ane)
+        net.set_ane_mode(False)
 
     return {
         "stem": stem,
+        "arch": getattr(net, "arch", "unknown"),
         "sigma": float(sigma),
         "hw": hw,
         "quant": quant,
@@ -184,7 +213,7 @@ def export_coreml_ane(net: N.G2UNet, hw: int, out_dir: Path, stem: str = "g2_ane
         "off_ane": len(off),
         "off_ane_details": off[:12],
         "fp16_rel_rms": round(rel_rms, 5),
-        "fp16_extreme_std8_rel_rms": extreme_rel_rms,
+        "real_earth_fp16": real_earth,
         "ms_median": round(float(np.median(ts)), 2),
         "ms_p10": round(float(np.percentile(ts, 10)), 2),
         "ms_p90": round(float(np.percentile(ts, 90)), 2),
@@ -193,7 +222,7 @@ def export_coreml_ane(net: N.G2UNet, hw: int, out_dir: Path, stem: str = "g2_ane
 
 
 class _OnnxWrapper(torch.nn.Module):
-    def __init__(self, net: N.G2UNet):
+    def __init__(self, net: torch.nn.Module):
         super().__init__()
         self.net = net
 
@@ -201,15 +230,14 @@ class _OnnxWrapper(torch.nn.Module):
         return self.net(x, t, cond_vec)
 
 
-def export_onnx(net: N.G2UNet, out_path: Path, opset: int = 18) -> dict:
-    """Export G2UNet to ONNX with dynamic (B, H, W) and verify ORT CPU parity at 256x256 and 128x128."""
+def export_onnx(net: torch.nn.Module, out_path: Path, opset: int = 18) -> dict:
+    """Export Stage G net to ONNX with dynamic (B, H, W) and verify ORT CPU parity at 256x256 and 128x128."""
     import onnxruntime as ort
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     net = net.eval()
-    prev_ane = any(getattr(m, "ane_mode", False) for m in net.modules() if isinstance(m, N.LocalNeighborhoodAttn))
-    net.set_ane_mode(True)
+    net.set_onnx_mode(True)
     try:
         x = torch.randn(2, net.cin, 256, 256)
         t = torch.full((2,), float(math.log(N.SMAX) / 4.0))
@@ -266,7 +294,7 @@ def export_onnx(net: N.G2UNet, out_path: Path, opset: int = 18) -> dict:
         d128 = got128 - ref128
         rel128 = float(np.sqrt(np.mean(d128 ** 2)) / max(np.sqrt(np.mean(ref128 ** 2)), 1e-8))
     finally:
-        net.set_ane_mode(prev_ane)
+        net.set_onnx_mode(False)
 
     return {
         "exporter": how,
@@ -280,64 +308,75 @@ def export_onnx(net: N.G2UNet, out_path: Path, opset: int = 18) -> dict:
     }
 
 
-def selftest():
+def selftest(full: bool = False):
     torch.manual_seed(0)
-    net = N.G2UNet(ch=(16, 32, 64, 96, 128), blocks=2, td=64).eval()
-    with torch.no_grad():
-        for m in net.modules():
-            if isinstance(m, (torch.nn.Conv2d, torch.nn.Linear)):
-                torch.nn.init.normal_(m.weight, std=0.04)
+    fix = G.REPO / "build/exam240_fixture.npz"
     out_dir = G.REPO / "build/g2_export_selftest"
-    ane = export_coreml_ane(net, hw=256, out_dir=out_dir, stem="test_ane")
-    onnx = export_onnx(net, out_dir / "test.onnx")
-    print("ANE:", json.dumps(ane))
-    print("ONNX:", json.dumps(onnx))
+    for arch in ("level_v2", "g2_fixed"):
+        net = N.build_g2_net(N.default_arch_meta(arch, dry_run=(not full))).eval()
+        # Keep proper Kaiming + 0.1 residual init; only populate zero-init output head for meaningful parity check
+        with torch.no_grad():
+            torch.nn.init.normal_(net.out.weight, std=0.05)
+        ane = export_coreml_ane(net, hw=256, out_dir=out_dir, stem=f"{arch}_ane", fixture_path=(fix if fix.is_file() else None))
+        onnx = export_onnx(net, out_dir / f"{arch}.onnx")
+        print(f"ANE [{arch}]:", json.dumps(ane), flush=True)
+        print(f"ONNX [{arch}]:", json.dumps(onnx), flush=True)
+        assert ane["off_ane"] == 0, f"[{arch}] Ops fell off ANE: {ane['off_ane_details']}"
+        assert onnx["b4_256_rel_rms"] < 1e-4 and onnx["b3_128_rel_rms"] < 1e-4, f"[{arch}] ONNX parity failed"
+        for sname, srep in (ane.get("real_earth_fp16") or {}).items():
+            assert srep["y_rel_rms"] < 0.015 and srep["elev_rms_m"] < 2.0 and srep["max_elev_diff_m"] < 10.0, (
+                f"[{arch}] Real Earth ANE FP16 drift on {sname}: {srep}"
+            )
     shutil.rmtree(out_dir)
-    assert ane["off_ane"] == 0, f"Ops fell off ANE: {ane['off_ane_details']}"
-    assert onnx["b4_256_rel_rms"] < 1e-4 and onnx["b3_128_rel_rms"] < 1e-4, "ONNX parity failed"
     print("g2_export selftest OK!")
 
 
-def load_g2_from_ckpt(ckpt_path: Path | str) -> tuple[N.G2UNet, dict]:
-    sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    meta = sd.get("meta", {}) if isinstance(sd, dict) else {}
-    ch = tuple(meta.get("ch", (48, 96, 192, 256, 384)))
-    blocks = tuple(meta.get("blocks", (2, 2, 2, 3, 3)))
-    td = int(meta.get("td", 192))
-    dilations = tuple(meta.get("dilations", (2,)))
-    l3_attn = bool(meta.get("l3_attn", True))
-    l4_dilations = tuple(meta.get("l4_dilations", (1,)))
-    w = sd["ema"] if (isinstance(sd, dict) and "ema" in sd) else (sd["net"] if (isinstance(sd, dict) and "net" in sd) else sd)
-    net = N.G2UNet(ch=ch, blocks=blocks, td=td, dilations=dilations, l3_attn=l3_attn, l4_dilations=l4_dilations).eval()
-    net.load_state_dict(w)
-    return net, {k: v for k, v in sd.items() if k not in ("ema", "net", "opt", "student", "student_ema", "target_ema", "anchor_net", "fake_net")}
-
-
-def export_checkpoint(ckpt_path: Path, out_dir: Path, stem: str = "g2_s1", hw: int = G.WIN, quant: str = "none") -> dict:
+def export_checkpoint(ckpt_path: Path, out_dir: Path, stem: str = "g2", hw: int = G.WIN,
+                      quant: str = "none", fixture_path: Path | None = None) -> dict:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    net, ck_info = load_g2_from_ckpt(ckpt_path)
-    ane = export_coreml_ane(net, hw=hw, out_dir=out_dir, stem=f"{stem}_ane", quant=quant)
+    net, ck_info = N.load_g2_from_ckpt(ckpt_path, "cpu")
+    meta = ck_info["meta"]
+    steps = int(meta.get("student_steps", 1))
+    sigma_mid = float(meta.get("sigma_mid", N.SIGMA_MID_2STEP))
+
+    ane_s1 = export_coreml_ane(net, hw=hw, out_dir=out_dir, stem=f"{stem}_s1_ane", sigma=N.SMAX,
+                               unit_noise_input=True, quant=quant, fixture_path=fixture_path)
+    ane_s2 = None
+    if steps >= 2:
+        ane_s2 = export_coreml_ane(net, hw=hw, out_dir=out_dir, stem=f"{stem}_s2_ane", sigma=sigma_mid,
+                                   unit_noise_input=False, quant=quant, fixture_path=None)
     onnx = export_onnx(net, out_dir / f"{stem}.onnx")
-    rep = {"ckpt": str(ckpt_path), "ckpt_info": ck_info, "ane": ane, "onnx": onnx}
+    rep = {"ckpt": str(ckpt_path), "ckpt_info": ck_info, "ane_s1": ane_s1, "ane_s2": ane_s2, "onnx": onnx}
     (out_dir / f"{stem}_export_report.json").write_text(json.dumps(rep, indent=1) + "\n")
-    print("ANE:", json.dumps(ane), flush=True)
+    print("ANE_S1:", json.dumps(ane_s1), flush=True)
+    if ane_s2 is not None:
+        print("ANE_S2:", json.dumps(ane_s2), flush=True)
     print("ONNX:", json.dumps(onnx), flush=True)
-    assert ane["off_ane"] == 0, f"Ops fell off ANE: {ane['off_ane_details']}"
+    assert ane_s1["off_ane"] == 0, f"S1 ops fell off ANE: {ane_s1['off_ane_details']}"
+    if ane_s2 is not None:
+        assert ane_s2["off_ane"] == 0, f"S2 ops fell off ANE: {ane_s2['off_ane_details']}"
     assert onnx["b4_256_rel_rms"] < 1e-4 and onnx["b3_128_rel_rms"] < 1e-4, "ONNX parity failed"
+    for sname, srep in (ane_s1.get("real_earth_fp16") or {}).items():
+        assert srep["y_rel_rms"] < 0.015 and srep["elev_rms_m"] < 2.0 and srep["max_elev_diff_m"] < 10.0, (
+            f"Real Earth ANE FP16 overflow on {sname}: {srep}"
+        )
     return rep
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--full-bench", action="store_true")
     ap.add_argument("--ckpt", default="")
+    ap.add_argument("--fixture", default=str(G.REPO / "build/exam240_fixture.npz"))
     ap.add_argument("--out", default=str(G.REPO / "build/g2_export"))
-    ap.add_argument("--stem", default="g2_s1")
+    ap.add_argument("--stem", default="g2")
     ap.add_argument("--hw", type=int, default=G.WIN)
     ap.add_argument("--quant", choices=("none", "w8"), default="none")
     a = ap.parse_args()
-    if a.selftest:
-        selftest()
+    if a.selftest or a.full_bench:
+        selftest(full=a.full_bench)
     elif a.ckpt:
-        export_checkpoint(Path(a.ckpt), Path(a.out), stem=a.stem, hw=a.hw, quant=a.quant)
+        fix = Path(a.fixture) if a.fixture else None
+        export_checkpoint(Path(a.ckpt), Path(a.out), stem=a.stem, hw=a.hw, quant=a.quant, fixture_path=fix)
