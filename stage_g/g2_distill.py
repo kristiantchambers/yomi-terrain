@@ -527,7 +527,7 @@ def distill(args):
         save_ckpt(wait_sync=True)
         return
 
-    hist: dict[str, list[float]] = {k: [] for k in ("dmd", "gan", "anc", "sp", "spec", "sink", "ov", "wjs_std", "f_loss", "d_r3", "d_bce", "ms")}
+    hist: dict[str, list[float]] = {k: [] for k in ("dmd", "gan", "anc", "sp", "spec", "sink", "coh", "ov", "wjs_std", "f_loss", "d_r3", "d_bce", "ms")}
     while g_done < args.g_steps:
         if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
             stop_for_time = True
@@ -581,7 +581,7 @@ def distill(args):
         lf_g = disc_head([f.float() for f in fg_g])
         h_gen = G.decode_targets_t(x_gen, b["pm"], b["ps"], spread_told=b["st"], strength_s=b["s"])
         lf_dem = dem_disc(dem_disc.dem_features(h_gen))
-        loss_gan = O.r3gan_g_loss(lr_g, lf_g) + 0.5 * O.r3gan_g_loss([lr_dem], [lf_dem])
+        loss_gan = O.r3gan_g_loss(lr_g, lf_g) + 0.75 * O.r3gan_g_loss([lr_dem], [lf_dem])
 
         # 3) Frozen ECT anchor tether
         with torch.no_grad():
@@ -589,10 +589,11 @@ def distill(args):
                 x_anc = N.denoise_g2(run_anc, z_g * N.SMAX, s_max, csp, cv).float()
         loss_anc = (torch.sqrt((x_gen - x_anc).pow(2) + 0.03 ** 2) - 0.03).mean()
 
-        # 4) Four differentiable physical DEM regularizers (stop-grad overlap every 4th G-step)
+        # 4) Differentiable physical DEM regularizers (spread, 6-band spectral, log soft-sink, ridge coherence, stop-grad overlap)
         l_sp = O.spread_consistency_loss(h_gen, b["ps"], b["sea"])
         l_spec = O.spectral_6band_loss(h_gen, b["h"], b["sea"])
         l_sink = O.soft_sink_match_loss(h_gen, b["h"], b["sea"])
+        l_coh = O.coherence_match_loss(h_gen, b["h"], b["sea"])
         l_ov = h_gen.new_zeros(())
         if g_done % 4 == 0:
             dy_s, dx_s = 24, 24
@@ -612,7 +613,7 @@ def distill(args):
             l_ov = O.overlap_consistency_loss(ha, hb, dy_s, dx_s) / 50.0
 
         gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
-        loss_phys = 0.08 * l_sp + 0.08 * l_spec + 0.04 * l_sink + 0.05 * l_ov
+        loss_phys = 0.08 * l_sp + 0.10 * l_spec + 0.10 * l_sink + 0.08 * l_coh + 0.05 * l_ov
         loss_g = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + loss_phys
         assert torch.isfinite(loss_g), f"Non-finite Phase B G-loss at g={g_done}: dmd={loss_dmd} gan={loss_gan}"
 
@@ -633,6 +634,7 @@ def distill(args):
         hist["sp"].append(float(l_sp.detach()))
         hist["spec"].append(float(l_spec.detach()))
         hist["sink"].append(float(l_sink.detach()))
+        hist["coh"].append(float(l_coh.detach()))
         hist["ov"].append(float(l_ov.detach()))
         hist["wjs_std"].append(float(w_js.std()))
         hist["f_loss"].append(last_d["f_loss"])

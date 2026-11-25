@@ -418,7 +418,7 @@ def spectral_6band_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: tor
 
 
 def soft_sink_match_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: torch.Tensor) -> torch.Tensor:
-    """Per-window differentiable 8-neighbor soft-sink matching (kills noisy pits, keeps real karst dolines)."""
+    """Scale-invariant log-ratio 8-neighbor soft-sink match (crushes 3-7x excess valley pits, keeps real karst)."""
     def _mean_soft_sink(h: torch.Tensor, land_i: torch.Tensor) -> torch.Tensor:
         p = F.pad(h.float()[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
         H, W = h.shape[-2], h.shape[-1]
@@ -433,7 +433,27 @@ def soft_sink_match_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: to
         return (depth * land_i).sum(dim=(1, 2)) / land_i.sum(dim=(1, 2)).clamp(min=16.0)
 
     land_i = (sea_mask[:, 16:-16, 16:-16] < 0.5).float()
-    return (_mean_soft_sink(h_gen, land_i) - _mean_soft_sink(h_real.detach(), land_i)).abs().mean()
+    sg = _mean_soft_sink(h_gen, land_i)
+    sr = _mean_soft_sink(h_real.detach(), land_i)
+    return (torch.log(sg + 0.01) - torch.log(sr + 0.01)).abs().mean()
+
+
+def coherence_match_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: torch.Tensor) -> torch.Tensor:
+    """Match per-window 2x2 structure-tensor ridge coherence (rewards continuous ridges/valleys over choppy pebbles)."""
+    def _mean_coh(h: torch.Tensor, land_i: torch.Tensor) -> torch.Tensor:
+        p = F.pad(h.float()[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+        gx = 0.5 * (p[:, 1:-1, 2:] - p[:, 1:-1, :-2]) / G.DX
+        gy = 0.5 * (p[:, 2:, 1:-1] - p[:, :-2, 1:-1]) / G.DX
+        jxx = G.gauss_t(gx * gx, 2.0)
+        jyy = G.gauss_t(gy * gy, 2.0)
+        jxy = G.gauss_t(gx * gy, 2.0)
+        tr = jxx + jyy
+        disc = torch.sqrt(((jxx - jyy).pow(2) + 4.0 * jxy.pow(2)).clamp(min=1e-12))
+        coh = (disc / (tr + 1e-6))[:, 16:-16, 16:-16]
+        return (coh * land_i).sum(dim=(1, 2)) / land_i.sum(dim=(1, 2)).clamp(min=16.0)
+
+    land_i = (sea_mask[:, 16:-16, 16:-16] < 0.5).float()
+    return (_mean_coh(h_gen, land_i) - _mean_coh(h_real.detach(), land_i)).abs().mean()
 
 
 def overlap_consistency_loss(h_a: torch.Tensor, h_b: torch.Tensor, dy: int, dx: int) -> torch.Tensor:
@@ -495,6 +515,7 @@ def selftest():
         spread_consistency_loss(hg, ps, sea)
         + spectral_6band_loss(hg, hr, sea)
         + soft_sink_match_loss(hg, hr, sea)
+        + coherence_match_loss(hg, hr, sea)
         + overlap_consistency_loss(hg, hg.detach(), 16, 16)
         + dem_disc(dem_disc.dem_features(hg)).mean() * 0.01
     )
