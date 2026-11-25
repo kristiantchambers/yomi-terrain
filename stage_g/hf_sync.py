@@ -238,13 +238,49 @@ def pull_files_hf(repo_id: str, subpath: str, dest_dir: Path, token_file: str | 
     return len(want)
 
 
+def _is_rclone_target(sync_spec: str | None) -> bool:
+    return bool(sync_spec and ":" in sync_spec and not sync_spec.startswith("hf:") and not sync_spec.startswith("/"))
+
+
+def _rclone_env() -> dict:
+    env = os.environ.copy()
+    if "RCLONE_CONFIG" not in env and Path("/content/.rclone.conf").is_file():
+        env["RCLONE_CONFIG"] = "/content/.rclone.conf"
+    return env
+
+
 def sync_files_target(out_dir: Path, sync_spec: str | None, names: tuple[str, ...], wait: bool = False):
-    """Unified sync to either local/Drive directory or 'hf:<user>/<repo>/<subpath>'."""
+    """Unified sync to local dir, rclone remote ('gdrive:yomi-terrain/...'), or 'hf:<user>/<repo>/<subpath>'."""
     if not sync_spec:
         return
 
     def _run():
         try:
+            if _is_rclone_target(sync_spec):
+                import subprocess
+                stage = Path(out_dir).parent / f".rc_stage_{Path(out_dir).name}"
+                shutil.rmtree(stage, ignore_errors=True)
+                stage.mkdir(parents=True, exist_ok=True)
+                cnt = 0
+                for name in names:
+                    src = Path(out_dir) / name
+                    if src.is_file():
+                        try:
+                            os.link(src, stage / name)
+                        except OSError:
+                            shutil.copy2(src, stage / name)
+                        cnt += 1
+                if cnt:
+                    t0 = time.time()
+                    r = subprocess.run(
+                        ["rclone", "copy", str(stage), sync_spec.rstrip("/"), "--transfers", "4", "--drive-chunk-size", "64M"],
+                        env=_rclone_env(), capture_output=True, text=True,
+                    )
+                    if r.returncode != 0:
+                        raise RuntimeError(r.stderr.strip()[-200:])
+                    print(json.dumps({"drive_synced": sync_spec, "files": cnt, "s": round(time.time() - t0, 1)}), flush=True)
+                shutil.rmtree(stage, ignore_errors=True)
+                return
             hf = parse_hf_target(sync_spec)
             if hf is not None:
                 push_files_hf(out_dir, hf[0], hf[1], names)
@@ -279,6 +315,15 @@ def sync_files_target(out_dir: Path, sync_spec: str | None, names: tuple[str, ..
 def pull_resume_target(sync_spec: str | None, dest_dir: Path, names: tuple[str, ...]) -> int:
     if not sync_spec:
         return 0
+    if _is_rclone_target(sync_spec):
+        import subprocess
+        dest_dir = Path(dest_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(
+            ["rclone", "copy", sync_spec.rstrip("/"), str(dest_dir), "--transfers", "4", "--drive-chunk-size", "64M"],
+            env=_rclone_env(), capture_output=True, text=True,
+        )
+        return sum(1 for fn in names if (dest_dir / fn).is_file()) if r.returncode == 0 else 0
     hf = parse_hf_target(sync_spec)
     if hf is not None:
         return pull_files_hf(hf[0], hf[1], dest_dir)
