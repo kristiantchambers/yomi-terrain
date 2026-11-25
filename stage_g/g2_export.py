@@ -298,8 +298,46 @@ def selftest():
     print("g2_export selftest OK!")
 
 
+def load_g2_from_ckpt(ckpt_path: Path | str) -> tuple[N.G2UNet, dict]:
+    sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    meta = sd.get("meta", {}) if isinstance(sd, dict) else {}
+    ch = tuple(meta.get("ch", (48, 96, 192, 256, 384)))
+    blocks = tuple(meta.get("blocks", (2, 2, 2, 3, 3)))
+    td = int(meta.get("td", 192))
+    dilations = tuple(meta.get("dilations", (2,)))
+    l3_attn = bool(meta.get("l3_attn", True))
+    l4_dilations = tuple(meta.get("l4_dilations", (1,)))
+    w = sd["ema"] if (isinstance(sd, dict) and "ema" in sd) else (sd["net"] if (isinstance(sd, dict) and "net" in sd) else sd)
+    net = N.G2UNet(ch=ch, blocks=blocks, td=td, dilations=dilations, l3_attn=l3_attn, l4_dilations=l4_dilations).eval()
+    net.load_state_dict(w)
+    return net, {k: v for k, v in sd.items() if k not in ("ema", "net", "opt", "student", "student_ema", "target_ema", "anchor_net", "fake_net")}
+
+
+def export_checkpoint(ckpt_path: Path, out_dir: Path, stem: str = "g2_s1", hw: int = G.WIN, quant: str = "none") -> dict:
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    net, ck_info = load_g2_from_ckpt(ckpt_path)
+    ane = export_coreml_ane(net, hw=hw, out_dir=out_dir, stem=f"{stem}_ane", quant=quant)
+    onnx = export_onnx(net, out_dir / f"{stem}.onnx")
+    rep = {"ckpt": str(ckpt_path), "ckpt_info": ck_info, "ane": ane, "onnx": onnx}
+    (out_dir / f"{stem}_export_report.json").write_text(json.dumps(rep, indent=1) + "\n")
+    print("ANE:", json.dumps(ane), flush=True)
+    print("ONNX:", json.dumps(onnx), flush=True)
+    assert ane["off_ane"] == 0, f"Ops fell off ANE: {ane['off_ane_details']}"
+    assert onnx["b4_256_rel_rms"] < 1e-4 and onnx["b3_128_rel_rms"] < 1e-4, "ONNX parity failed"
+    return rep
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true")
-    if ap.parse_args().selftest:
+    ap.add_argument("--ckpt", default="")
+    ap.add_argument("--out", default=str(G.REPO / "build/g2_export"))
+    ap.add_argument("--stem", default="g2_s1")
+    ap.add_argument("--hw", type=int, default=G.WIN)
+    ap.add_argument("--quant", choices=("none", "w8"), default="none")
+    a = ap.parse_args()
+    if a.selftest:
         selftest()
+    elif a.ckpt:
+        export_checkpoint(Path(a.ckpt), Path(a.out), stem=a.stem, hw=a.hw, quant=a.quant)

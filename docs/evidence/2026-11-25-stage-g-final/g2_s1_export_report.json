@@ -1,0 +1,61 @@
+{
+ "ckpt": "build/preview/distill_g0500.pt",
+ "ckpt_info": {
+  "g_step": 500,
+  "score": 0.52199,
+  "meta": {
+   "ch": [
+    48,
+    96,
+    192,
+    256,
+    384
+   ],
+   "blocks": [
+    2,
+    2,
+    2,
+    3,
+    3
+   ],
+   "td": 192,
+   "dilations": [
+    2
+   ],
+   "l3_attn": true,
+   "l4_dilations": [
+    1
+   ]
+  }
+ },
+ "ane": {
+  "stem": "g2_s1_ane",
+  "sigma": 80.0,
+  "hw": 256,
+  "quant": "none",
+  "output": "out",
+  "ops": {
+   "NeuralEngine": 2648
+  },
+  "ops_ane_pct": 100.0,
+  "cost_ane_pct": 100.0,
+  "off_ane": 0,
+  "off_ane_details": [],
+  "fp16_rel_rms": 0.02818,
+  "fp16_extreme_std8_rel_rms": 0.01026,
+  "ms_median": 45.5,
+  "ms_p10": 45.36,
+  "ms_p90": 45.67,
+  "convert_s": 76.1
+ },
+ "onnx": {
+  "exporter": "torchscript",
+  "export_s": 7.9,
+  "onnx_mb": 157.4,
+  "b4_256_max_abs": 4.7206878662109375e-05,
+  "b4_256_rel_rms": 2.1605917481792858e-06,
+  "b3_128_max_abs": 6.67572021484375e-06,
+  "b3_128_rel_rms": 7.370426260422391e-07,
+  "ort_cpu_ms_per_tile": 1086.1
+ }
+}
