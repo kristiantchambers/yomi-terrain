@@ -60,9 +60,11 @@ def _worker_init(_):
 
 
 class _RawPrefetchDS(torch.utils.data.IterableDataset):
-    def __init__(self, ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int):
+    def __init__(self, ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int, family_share: float = 0.65):
         self.ds = ds
         self.train_idx = train_idx
+        self.fam_pools, self.other_pool = ds.build_sampler_pools(train_idx)
+        self.family_share = float(family_share)
         self.bs = int(bs)
         self.seed = int(seed)
 
@@ -70,21 +72,22 @@ class _RawPrefetchDS(torch.utils.data.IterableDataset):
         info = torch.utils.data.get_worker_info()
         wid = info.id if info is not None else 0
         rng = np.random.default_rng(self.seed + 1009 * (wid + 1))
-        n = len(self.train_idx)
         while True:
-            sel = self.train_idx[rng.integers(0, n, size=self.bs)]
+            sel = P.G2ShardDataset.sample_balanced_indices(
+                self.train_idx, self.fam_pools, self.other_pool, self.bs, rng, self.family_share
+            )
             yield self.ds.make_cpu_raw(sel, rng)
 
 
-def _make_raw_stream(ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int, workers: int):
+def _make_raw_stream(ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int, workers: int, family_share: float = 0.65):
     if workers <= 0:
         rng = np.random.default_rng(seed)
-        n = len(train_idx)
+        fam_pools, other_pool = ds.build_sampler_pools(train_idx)
         while True:
-            sel = train_idx[rng.integers(0, n, size=bs)]
+            sel = P.G2ShardDataset.sample_balanced_indices(train_idx, fam_pools, other_pool, bs, rng, family_share)
             yield ds.make_cpu_raw(sel, rng)
     loader = torch.utils.data.DataLoader(
-        _RawPrefetchDS(ds, train_idx, bs, seed),
+        _RawPrefetchDS(ds, train_idx, bs, seed, family_share=family_share),
         batch_size=None,
         num_workers=workers,
         prefetch_factor=4,
@@ -323,6 +326,7 @@ def train(args):
             "steps_256": args.steps_256,
             "bs_256": args.bs_256,
             "disp_w": args.disp_w,
+            "family_share": args.family_share,
             "muon_lr": args.muon_lr,
             "adam_lr": args.adam_lr,
         }),
@@ -368,7 +372,7 @@ def train(args):
 
         rng = np.random.default_rng(args.seed + res_hw * 17 + st_done)
         gen = torch.Generator(device="cpu").manual_seed(args.seed + res_hw * 31 + st_done)
-        stream = _make_raw_stream(ds, train_idx, bs, seed=args.seed + res_hw * 53 + st_done, workers=workers)
+        stream = _make_raw_stream(ds, train_idx, bs, seed=args.seed + res_hw * 53 + st_done, workers=workers, family_share=args.family_share)
 
         loss_acc, disp_acc, dt_acc = [], [], []
         t_log = time.time()
@@ -501,6 +505,7 @@ def main():
     ap.add_argument("--adam-lr", type=float, default=3e-4)
     ap.add_argument("--wd", type=float, default=0.0)
     ap.add_argument("--disp-w", type=float, default=0.25)
+    ap.add_argument("--family-share", type=float, default=0.65)
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--val-every", type=int, default=2000)
     ap.add_argument("--save-every", type=int, default=2000)

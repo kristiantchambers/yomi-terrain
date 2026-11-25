@@ -441,6 +441,40 @@ class G2ShardDataset:
         si = int(np.searchsorted(self._offsets_np, global_i, side="right")) - 1
         return si, int(global_i - self._offsets_np[si])
 
+    def build_sampler_pools(self, train_idx: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
+        """Partition `train_idx` into non-empty per-family pools (uniform across families) and non-family pool."""
+        tr = np.asarray(train_idx, dtype=np.int64)
+        f_tr = self.fam_idx[tr]
+        fam_pools = [tr[f_tr == fi] for fi in range(len(G.FAMILIES))]
+        fam_pools = [p for p in fam_pools if len(p) > 0]
+        other_pool = tr[f_tr < 0]
+        return fam_pools, other_pool
+
+    @staticmethod
+    def sample_balanced_indices(
+        train_idx: np.ndarray,
+        fam_pools: list[np.ndarray],
+        other_pool: np.ndarray,
+        bs: int,
+        rng: np.random.Generator,
+        family_share: float = 0.65,
+    ) -> np.ndarray:
+        """Draw `bs` indices with `family_share` balanced uniformly across named families and remainder global/ocean."""
+        if not fam_pools or family_share <= 0.0:
+            return train_idx[rng.integers(0, len(train_idx), size=bs)]
+        n_fam = bs if len(other_pool) == 0 else int(round(bs * float(family_share)))
+        n_other = bs - n_fam
+        out = np.empty(bs, dtype=np.int64)
+        if n_fam > 0:
+            f_picks = rng.integers(0, len(fam_pools), size=n_fam)
+            for k, fp in enumerate(f_picks):
+                pool = fam_pools[int(fp)]
+                out[k] = pool[int(rng.integers(0, len(pool)))]
+        if n_other > 0:
+            out[n_fam:] = other_pool[rng.integers(0, len(other_pool), size=n_other)]
+        rng.shuffle(out)
+        return out
+
     def make_cpu_raw(self, idx: np.ndarray, rng: np.random.Generator, clean_only: bool = False) -> dict[str, np.ndarray]:
         B = len(idx)
         P = self.pad_win
@@ -482,12 +516,17 @@ class G2ShardDataset:
                     sc = np.fliplr(sc)
 
                 deg_pm, deg_sea, s_val, _, force_drop = SK.degrade_plan(pmc, psc, sc, rng)
-                spread_keep = False if force_drop else bool(rng.random() < 0.55)
+                if force_drop:
+                    spread_keep = False
+                elif s_val <= 0.08:
+                    spread_keep = bool(rng.random() < 0.75)
+                else:
+                    spread_keep = bool(rng.random() < 0.45)
             else:
                 deg_pm, deg_sea, s_val, spread_keep = pmc, sc, 0.0, True
 
             fi = int(self.fam_idx[gi_int])
-            fam_keep = bool(fi >= 0 and (clean_only or rng.random() < 0.75))
+            fam_keep = bool(fi >= 0 and (clean_only or rng.random() < 0.85))
 
             h_pad[b] = h
             deep_pad[b] = dp

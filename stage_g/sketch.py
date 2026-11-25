@@ -135,29 +135,29 @@ def degrade_plan(plan_mean: np.ndarray, plan_spread: np.ndarray, sea_mask: np.nd
     sea_in = np.clip(np.asarray(sea_mask, dtype=np.float64), 0.0, 1.0)
     p = float(rng.random())
 
-    if p < 0.14:
+    if p < 0.50:
         return pm.astype(np.float32), sea_in.astype(np.float32), 0.0, "clean", False
-    if p < 0.22:
+    if p < 0.65:
         sig = float(rng.uniform(0.25, 0.55))
         out = ndimage.gaussian_filter(pm, sig, mode="nearest")
         return out.astype(np.float32), sea_in.astype(np.float32), round(float(rng.uniform(0.02, 0.08)), 4), "clean_soft", False
 
-    if p < 0.34:
+    if p < 0.70:
         out, s_op = _blur(pm, rng)
         kind = "blur"
-    elif p < 0.46:
+    elif p < 0.75:
         out, s_op = _quantise(pm, rng)
         kind = "quantise"
-    elif p < 0.59:
+    elif p < 0.80:
         out, s_op = _elastic_warp(pm, rng)
         kind = "elastic_warp"
-    elif p < 0.71:
+    elif p < 0.85:
         out, s_op = _voronoi_morph(pm, rng)
         kind = "voronoi_morph"
-    elif p < 0.79:
+    elif p < 0.89:
         out, s_op = _contrast_flatten(pm, sea_in, rng)
         kind = "contrast_flatten"
-    elif p < 0.88:
+    elif p < 0.94:
         out, s_op = _procedural_noise(pm, rng)
         kind = "procedural_noise"
     else:
@@ -223,7 +223,8 @@ def selftest():
             n_hi += 1
     assert n_warp > 0 and drop_warp == n_warp, "elastic_warp must always force_drop_spread"
     assert len(kinds) == 9, f"Expected all 9 sketch kinds, got {kinds}"
-    assert n_hi >= 35, f"Expected >=10% heavy s>=0.80 sketches, got {n_hi}/400"
+    assert 0.40 <= kinds.get("clean", 0) / 400.0 <= 0.60, f"Expected ~50% clean, got {kinds.get('clean', 0)}/400"
+    assert n_hi >= 16, f"Expected >=4% heavy s>=0.80 sketches, got {n_hi}/400"
     print(f"sketch selftest OK | kinds={kinds} | s min/med/max={min(s_vals):.2f}/{np.median(s_vals):.2f}/{max(s_vals):.2f} | "
           f"hi_s_pct={100*n_hi/400:.1f}%")
 

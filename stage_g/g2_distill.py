@@ -60,9 +60,11 @@ def _worker_init(_):
 
 
 class _RawPrefetchDS(torch.utils.data.IterableDataset):
-    def __init__(self, ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int):
+    def __init__(self, ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int, family_share: float = 0.65):
         self.ds = ds
         self.train_idx = train_idx
+        self.fam_pools, self.other_pool = ds.build_sampler_pools(train_idx)
+        self.family_share = float(family_share)
         self.bs = int(bs)
         self.seed = int(seed)
 
@@ -70,21 +72,22 @@ class _RawPrefetchDS(torch.utils.data.IterableDataset):
         info = torch.utils.data.get_worker_info()
         wid = info.id if info is not None else 0
         rng = np.random.default_rng(self.seed + 1009 * (wid + 1))
-        n = len(self.train_idx)
         while True:
-            sel = self.train_idx[rng.integers(0, n, size=self.bs)]
+            sel = P.G2ShardDataset.sample_balanced_indices(
+                self.train_idx, self.fam_pools, self.other_pool, self.bs, rng, self.family_share
+            )
             yield self.ds.make_cpu_raw(sel, rng)
 
 
-def _make_raw_stream(ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int, workers: int):
+def _make_raw_stream(ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int, workers: int, family_share: float = 0.65):
     if workers <= 0:
         rng = np.random.default_rng(seed)
-        n = len(train_idx)
+        fam_pools, other_pool = ds.build_sampler_pools(train_idx)
         while True:
-            sel = train_idx[rng.integers(0, n, size=bs)]
+            sel = P.G2ShardDataset.sample_balanced_indices(train_idx, fam_pools, other_pool, bs, rng, family_share)
             yield ds.make_cpu_raw(sel, rng)
     loader = torch.utils.data.DataLoader(
-        _RawPrefetchDS(ds, train_idx, bs, seed),
+        _RawPrefetchDS(ds, train_idx, bs, seed, family_share=family_share),
         batch_size=None,
         num_workers=workers,
         prefetch_factor=4,
@@ -145,7 +148,7 @@ def _teacher_denoise(
     active = ((sigma >= 0.4) & (sigma <= 25.0)).view(-1, 1, 1, 1)
     if not active.any():
         return d_c
-    d_guided = N.apply_apg(d_c, d_u, guide, eta=apg_eta)
+    d_guided = N.apply_apg(d_c, d_u, guide, apg_eta=apg_eta)
     return torch.where(active, d_guided, d_c)
 
 
@@ -337,6 +340,7 @@ def distill(args):
             "g_steps": args.g_steps,
             "ttur": args.ttur,
             "bs_b": args.bs_b,
+            "family_share": args.family_share,
         }),
         flush=True,
     )
@@ -348,7 +352,7 @@ def distill(args):
         print(f"\n=== Phase A (ECT): {ect_done} -> {args.ect_steps} (bs={args.bs_ect}) ===", flush=True)
         rng = np.random.default_rng(args.seed + 101 + ect_done)
         gen = torch.Generator(device="cpu").manual_seed(args.seed + 202 + ect_done)
-        stream = _make_raw_stream(ds, train_idx, args.bs_ect, seed=args.seed + 303 + ect_done, workers=workers)
+        stream = _make_raw_stream(ds, train_idx, args.bs_ect, seed=args.seed + 303 + ect_done, workers=workers, family_share=args.family_share)
         losses = []
 
         while ect_done < args.ect_steps:
@@ -442,7 +446,7 @@ def distill(args):
     print(f"\n=== Phase B (5:1 TTUR): d_warm={d_warm_done}/{args.d_warmup}, g={g_done}/{args.g_steps} (bs={args.bs_b}) ===", flush=True)
     rng_b = np.random.default_rng(args.seed + 701 + g_done)
     gen_b = torch.Generator(device="cpu").manual_seed(args.seed + 809 + g_done)
-    stream_b = _make_raw_stream(ds, train_idx, args.bs_b, seed=args.seed + 907 + g_done, workers=workers)
+    stream_b = _make_raw_stream(ds, train_idx, args.bs_b, seed=args.seed + 907 + g_done, workers=workers, family_share=args.family_share)
     bs = args.bs_b
 
     def _d_step() -> dict[str, float]:
@@ -694,6 +698,7 @@ def main():
     ap.add_argument("--g-steps", type=int, default=3000)
     ap.add_argument("--ttur", type=int, default=5)
     ap.add_argument("--bs-b", type=int, default=16)
+    ap.add_argument("--family-share", type=float, default=0.65)
     ap.add_argument("--ect-lr", type=float, default=1e-4)
     ap.add_argument("--g-lr", type=float, default=5e-5)
     ap.add_argument("--d-lr", type=float, default=2e-4)
