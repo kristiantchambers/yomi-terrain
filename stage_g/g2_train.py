@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
-"""Production Stage G 240 m Teacher Trainer (`g2_train.py`).
+"""Production Stage G 960 m -> 240 m Teacher Trainer (`g2_train.py`).
 
-Clean-room EDM trainer supporting clean-Earth A/B (`--arch level_v2` vs `--arch g2_fixed`):
-  - Default `level_v2`: Pilgrim `LevelUNet-v2` (GroupNorm(8, c) + global L3/L4 self-attention, bounded O(1)
-    activations, full 61.44 km watershed ERF, zero FP16 ANE overflow) with `AdamW(2e-4)` and `P_MEAN = log(2.0)`.
-  - Balanced 19-family sampling from step 0 (`--family-share 0.65`), high clean-plan share (`--clean-share 0.75`,
-    or `1.0` for clean-Earth A/B), `PerChannelUncertainty(3)`, dual `PowerEma(0.05, 0.10)`, and matched-distribution
-    `ema-guide.pt` snapshot at 25% of Stage 2.
+Clean-room EDM trainer for `LevelG2UNet` (Pilgrim `LevelUNet-v2` adapted for 5-level 960 m -> 240 m terrain):
+  - `GroupNorm(8, c)` + global L3/L4 self-attention (bounded O(1) activations, full 61.44 km watershed ERF,
+    zero FP16 ANE overflow) with bounded `AdamW(2e-4)` and `P_MEAN = log(2.0)`.
+  - Balanced 19-family sampling from step 0 (`--family-share 0.65`), configurable clean-plan share (`--clean-share`),
+    `PerChannelUncertainty(3)`, dual `PowerEma(0.05, 0.10)`, and matched `ema-guide.pt` at 25% of Stage 2.
   - Monitors `h_mid_rms` and `cemb_fam_ratio` continuously to guard against activation blowup or weak family conditioning.
 
 Usage:
-  # Mac MPS dry-run:
   ~/Code/Pilgrim/build/td-venv/bin/python stage_g/g2_train.py \
-      --pack build/g2-check5-pack --fixture build/exam240_fixture.npz --out build/g2_train_dry --arch level_v2 --dry-run
-
-  # Colab clean-Earth 15k A/B run:
-  python3 -u stage_g/g2_train.py \
-      --arch level_v2 --pack /content/shards --fixture /content/work/exam240_fixture.npz \
-      --out /content/ab_level_v2 --steps-128 0 --steps-256 15000 --clean-share 1.0 --exam-every 5000 --amp --speed compile
+      --pack build/g2-check5-pack --fixture build/exam240_fixture.npz --out build/g2_train_dry --dry-run
 """
 from __future__ import annotations
 
@@ -186,6 +179,8 @@ def _compact_exam(rep: dict) -> dict:
                 "b0_in10": g.get("band0_within_10"),
                 "psd48": g.get("psd_048_070_med"),
                 "drift_m": g.get("plan_mean_drift_med_m"),
+                "hs": g.get("hs_corr_med"),
+                "hs7km": g.get("hs_corr_7km_med"),
                 "rdg4km": g.get("rdg_ge4km_drawn_vs_truth_pct"),
                 "pit10": g.get("flood_pit_gt10m_pct_drawn_vs_truth"),
                 "fill_m": g.get("mean_fill_m_drawn_vs_truth"),
@@ -275,7 +270,7 @@ def train(args):
         raw_v = ds.make_cpu_raw(val_idx[i:i + vbs], rng_v, clean_share=args.clean_share)
         val_batches.append(P.assemble_g2_batch(raw_v, dev, crop_sz=256, center_crop=True))
 
-    meta = N.default_arch_meta(args.arch, dry_run=args.dry_run)
+    meta = N.default_arch_meta(dry_run=args.dry_run)
     torch.manual_seed(args.seed)
     net = N.build_g2_net(meta).to(dev)
     unc = O.PerChannelUncertainty(G.OUT_CH).to(dev)
@@ -495,7 +490,6 @@ def train(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--arch", choices=("level_v2", "g2_fixed"), default="level_v2")
     ap.add_argument("--pack", required=True)
     ap.add_argument("--fixture", default="")
     ap.add_argument("--out", required=True)

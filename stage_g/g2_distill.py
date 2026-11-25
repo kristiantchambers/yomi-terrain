@@ -122,7 +122,7 @@ def _teacher_denoise(
 
 
 def _exam_composite_score(rep: dict) -> float:
-    """Hardened composite score (lower is better): Nyquist PSD, 1.92 km drift, non-karst pit>10m, ridges, seam, dial."""
+    """Hardened composite score (lower is better): Nyquist PSD, 960 m drift, non-karst pit>10m, ridges, seam, dial."""
     b60 = rep.get("below_60") or {}
     a60 = rep.get("above_60") or {}
     nk = rep.get("below_60_nonkarst_hydro") or {}
@@ -165,8 +165,9 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, a
         "elapsed_s": round(time.time() - t0, 1),
         "below_60": {k: b60.get(k) for k in (
             "hp_ratio_med", "hp_within_20", "band0_ratio_med", "band0_within_10",
-            "psd_048_070_med", "plan_mean_drift_med_m", "rdg_ge4km_drawn_vs_truth_pct",
-            "patch_kid", "struct_kid", "coherence_drawn_vs_truth", "flood_pit_gt10m_pct_drawn_vs_truth",
+            "psd_048_070_med", "plan_mean_drift_med_m", "hs_corr_med", "hs_corr_7km_med",
+            "rdg_ge4km_drawn_vs_truth_pct", "patch_kid", "struct_kid",
+            "coherence_drawn_vs_truth", "flood_pit_gt10m_pct_drawn_vs_truth",
         )},
         "nk_hydro": rep.get("below_60_nonkarst_hydro"),
         "above_60": {k: a60.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "struct_kid", "flood_pit_gt10m_pct_drawn_vs_truth")},

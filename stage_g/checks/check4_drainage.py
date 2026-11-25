@@ -203,7 +203,7 @@ def fetch_real_plans(n: int = 10) -> list[tuple[str, np.ndarray, float]]:
             res = G.sample_laea_240(cds, eds, la, lo, n=N_GRID * 8)
             assert res is not None, f"Missing real plan at {name}"
             h240 = res[0]
-            pm, ps = G.detrended_spread_240_to_1920(h240)
+            pm, ps = G.detrended_spread_240_to_plan(h240)
             out.append((name, pm, float(np.mean(ps[4:-4, 4:-4]))))
     return out
 

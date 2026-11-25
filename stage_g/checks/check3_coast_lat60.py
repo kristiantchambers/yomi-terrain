@@ -198,8 +198,8 @@ def _collect_lat_group(cds, eds, rng: np.random.Generator, lat_range: tuple[floa
         if land.mean() < 0.15:
             continue
 
-        pm_c, ps_c = G.detrended_spread_240_to_1920(h)
-        pm_240 = G.up1920_np(pm_c)
+        pm_c, ps_c = G.detrended_spread_240_to_plan(h)
+        pm_240 = G.up_plan_np(pm_c)
         sm_240 = G.upsample_spread_np(ps_c)
         y = G.encode_targets_np(h, pm_240, sm_240)
         y_base, y_res = y[0], y[1]

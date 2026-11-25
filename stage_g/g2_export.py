@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Core ML (100% Apple Neural Engine) and dynamic ONNX exporter + real-Earth parity verifier for Stage G.
+"""Core ML (100% Apple Neural Engine) and dynamic ONNX exporter + real-Earth parity verifier for Stage G (`LevelG2UNet`).
 
-Supports both `LevelG2UNet` (`level_v2`, GroupNorm + global L3/L4 attention) and `G2UNet` (`g2_fixed`),
-1-step or 2-step baked Core ML exports, and real-terrain Alps/Grand Canyon FP16 parity & overflow checks.
+Supports 1-step or 2-step baked Core ML exports and real-terrain Alps/Grand Canyon FP16 parity & overflow checks.
 
     ~/Code/Pilgrim/build/td-venv/bin/python stage_g/g2_export.py --selftest
 """
@@ -99,9 +98,12 @@ def _real_earth_parity_check(mod: BakedG2Step, ml, oname: str, fixture_path: Pat
     for name in ("alps_bernese", "co_grand_canyon"):
         m = metas[name]
         i = m["idx"]
-        pm_f = G.up1920_np(z[f"plan_mean56_{i}"]).astype(np.float32)
-        ps_f = G.upsample_spread_np(z[f"plan_spread56_{i}"]).astype(np.float32)
-        oc_f = G.upsample_mask_np(z[f"sea56_{i}"]).astype(np.float32)
+        h448 = z[f"h448_{i}"]
+        pm_c, ps_c = G.detrended_spread_240_to_plan(h448)
+        sea_c = G.reconstruct_sea_plan_np(h448, z[f"sea56_{i}"])
+        pm_f = G.up_plan_np(pm_c).astype(np.float32)
+        ps_f = G.upsample_spread_np(ps_c).astype(np.float32)
+        oc_f = G.upsample_mask_np(sea_c).astype(np.float32)
         csp_f = G.build_cond_sp_np(pm_f, ps_f, oc_f, strength_s=0.0, spread_told=1.0)
         i0 = 96
         csp = csp_f[:, i0:i0 + 256, i0:i0 + 256]
@@ -312,21 +314,20 @@ def selftest(full: bool = False):
     torch.manual_seed(0)
     fix = G.REPO / "build/exam240_fixture.npz"
     out_dir = G.REPO / "build/g2_export_selftest"
-    for arch in ("level_v2", "g2_fixed"):
-        net = N.build_g2_net(N.default_arch_meta(arch, dry_run=(not full))).eval()
-        # Keep proper Kaiming + 0.1 residual init; only populate zero-init output head for meaningful parity check
-        with torch.no_grad():
-            torch.nn.init.normal_(net.out.weight, std=0.05)
-        ane = export_coreml_ane(net, hw=256, out_dir=out_dir, stem=f"{arch}_ane", fixture_path=(fix if fix.is_file() else None))
-        onnx = export_onnx(net, out_dir / f"{arch}.onnx")
-        print(f"ANE [{arch}]:", json.dumps(ane), flush=True)
-        print(f"ONNX [{arch}]:", json.dumps(onnx), flush=True)
-        assert ane["off_ane"] == 0, f"[{arch}] Ops fell off ANE: {ane['off_ane_details']}"
-        assert onnx["b4_256_rel_rms"] < 1e-4 and onnx["b3_128_rel_rms"] < 1e-4, f"[{arch}] ONNX parity failed"
-        for sname, srep in (ane.get("real_earth_fp16") or {}).items():
-            assert srep["y_rel_rms"] < 0.015 and srep["elev_rms_m"] < 2.0 and srep["max_elev_diff_m"] < 10.0, (
-                f"[{arch}] Real Earth ANE FP16 drift on {sname}: {srep}"
-            )
+    net = N.build_g2_net(N.default_arch_meta(dry_run=(not full))).eval()
+    # Keep proper Kaiming + 0.1 residual init; only populate zero-init output head for meaningful parity check
+    with torch.no_grad():
+        torch.nn.init.normal_(net.out.weight, std=0.05)
+    ane = export_coreml_ane(net, hw=256, out_dir=out_dir, stem="level_v2_ane", fixture_path=(fix if fix.is_file() else None))
+    onnx = export_onnx(net, out_dir / "level_v2.onnx")
+    print("ANE [level_v2]:", json.dumps(ane), flush=True)
+    print("ONNX [level_v2]:", json.dumps(onnx), flush=True)
+    assert ane["off_ane"] == 0, f"Ops fell off ANE: {ane['off_ane_details']}"
+    assert onnx["b4_256_rel_rms"] < 1e-4 and onnx["b3_128_rel_rms"] < 1e-4, "ONNX parity failed"
+    for sname, srep in (ane.get("real_earth_fp16") or {}).items():
+        assert srep["y_rel_rms"] < 0.015 and srep["elev_rms_m"] < 2.0 and srep["max_elev_diff_m"] < 10.0, (
+            f"Real Earth ANE FP16 drift on {sname}: {srep}"
+        )
     shutil.rmtree(out_dir)
     print("g2_export selftest OK!")
 

@@ -65,8 +65,8 @@ def _extract_one(job: tuple) -> dict | None:
             return None
 
     c_sz = G.PAD_WIN // G.COARSE_FACTOR
-    pm_c, ps_c = G.detrended_spread_240_to_1920(h240)
-    sea_c = sea.reshape(c_sz, 8, c_sz, 8).mean(axis=(1, 3)).astype(np.float16)
+    pm_c, ps_c = G.detrended_spread_240_to_plan(h240)
+    sea_c = sea.reshape(c_sz, G.COARSE_FACTOR, c_sz, G.COARSE_FACTOR).mean(axis=(1, 3)).astype(np.float16)
 
     land = sea < 0.5
     if land.any():
@@ -434,7 +434,7 @@ class G2ShardDataset:
         self._offsets_np = np.array(self._offsets, dtype=np.int64)
         self.fam_idx = np.array(fam_idx_all, dtype=np.int16)
         self.pad_win = int(self._shards[0][0].shape[-1])
-        self.c_sz = int(self._shards[0][2].shape[-1])
+        self.c_sz = self.pad_win // G.COARSE_FACTOR
         self.n = int(self._offsets[-1])
 
     def _locate(self, global_i: int) -> tuple[int, int]:
@@ -497,9 +497,15 @@ class G2ShardDataset:
             base_m, step_m = float(hsc[li, 0]), float(hsc[li, 1])
             h = hq[li].astype(np.float32) * step_m + base_m
             dp = np.unpackbits(dbits[li])[:P * P].reshape(P, P).astype(np.float32)
-            pmc = pm[li].astype(np.float32)
-            psc = ps[li].astype(np.float32)
-            sc = sea[li].astype(np.float32)
+            if pm.shape[-1] == C and ps.shape[-1] == C and sea.shape[-1] == C:
+                pmc = pm[li].astype(np.float32)
+                psc = ps[li].astype(np.float32)
+                sc = sea[li].astype(np.float32)
+            else:
+                pmc_f, psc_f = G.detrended_spread_240_to_plan(h)
+                pmc = pmc_f.astype(np.float32)
+                psc = psc_f.astype(np.float32)
+                sc = G.reconstruct_sea_plan_np(h, sea[li])
 
             if not clean_only:
                 k_rot = int(rng.integers(0, 4))
@@ -564,7 +570,7 @@ def assemble_g2_batch(raw: dict[str, np.ndarray | torch.Tensor], dev: torch.devi
     st_t = _td(raw["st"])
     warped_t = _td(raw["warped"]) if "warped" in raw else torch.zeros_like(s_t)
 
-    pm_pad = G.up1920_t(pm_c)
+    pm_pad = G.up_plan_t(pm_c)
     ps_pad = G.upsample_spread_t(ps_c)
     oc_pad = G.gauss_t(
         torch.nn.functional.interpolate(sea_c[:, None], scale_factor=G.COARSE_FACTOR, mode="bilinear", align_corners=False),
@@ -580,10 +586,10 @@ def assemble_g2_batch(raw: dict[str, np.ndarray | torch.Tensor], dev: torch.devi
     if center_crop or rng is None or margin <= 16:
         r0 = c0 = margin
     else:
-        # Pick 8-px aligned offset keeping >= 16 px real ground margin on every side
+        # Pick COARSE_FACTOR-aligned offset keeping >= 16 px real ground margin on every side
         lo = max(16, margin - 16)
         hi = min(P - crop_sz - 16, margin + 16)
-        choices = list(range(lo, hi + 1, 8))
+        choices = list(range(lo, hi + 1, G.COARSE_FACTOR))
         r0 = int(rng.choice(choices))
         c0 = int(rng.choice(choices))
 
@@ -615,7 +621,7 @@ def assemble_g2_batch(raw: dict[str, np.ndarray | torch.Tensor], dev: torch.devi
 
 
 def verify_pack_and_train_step(pack_dir: Path) -> dict:
-    """Verify zero held-out leaks, PAD_WIN=320 pad-first encoding stats, and G2UNet forward+backward."""
+    """Verify zero held-out leaks, PAD_WIN=320 pad-first encoding stats, and LevelG2UNet forward+backward."""
     ds = G2ShardDataset(pack_dir)
     leaks = [m for m in ds.metas if G.excluded_from_training(m["lat"], m["lon"])]
     assert not leaks, f"Found held-out leakage in pack: {leaks[:3]}"
@@ -633,7 +639,7 @@ def verify_pack_and_train_step(pack_dir: Path) -> dict:
     yr_land = bc["y"][:, 1][land_m]
     yb_land = bc["y"][:, 0][land_m]
 
-    net = N.build_g2_net(N.default_arch_meta("level_v2", dry_run=True)).to(dev)
+    net = N.build_g2_net(N.default_arch_meta(dry_run=True)).to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=1e-4)
     losses = []
     for _ in range(2):
@@ -658,7 +664,7 @@ def verify_pack_and_train_step(pack_dir: Path) -> dict:
         "clean_land_y_res_max": round(float(yr_land.abs().max()), 2) if yr_land.numel() else None,
         "step_losses": losses,
     }
-    print("Verify batch & G2UNet step:", json.dumps(res), flush=True)
+    print("Verify batch & LevelG2UNet step:", json.dumps(res), flush=True)
     return res
 
 

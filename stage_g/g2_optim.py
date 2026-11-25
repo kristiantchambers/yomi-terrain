@@ -8,7 +8,7 @@
       * DemGradDiscHead on decoded DEM [h_hp, sobel_x, sobel_y, lap]
       * Decoupled non-relativistic BCE FDistillBCEHead (w_JS = sigmoid(+D_bce))
   - Differentiable physical DEM regularizers:
-      * Masked 8x8 plane-detrended spread consistency (strictly clean spread_told=1 samples)
+      * Masked 4x4 plane-detrended spread consistency (strictly clean spread_told=1 samples)
       * 6-band spectral RMS + explicit Nyquist 0.48-1.0 km radial PSD & 1-px Laplacian sharpness loss
       * Overlapping-crop shift consistency
 
@@ -221,7 +221,7 @@ _DETREND_PT: dict[str, tuple[torch.Tensor, torch.Tensor, float, float]] = {}
 
 
 def _detrend_spread_t(h: torch.Tensor) -> torch.Tensor:
-    """Differentiable 8x8 plane-detrended spread [B, H//8, W//8] matching geometry.detrended_spread_240_to_1920."""
+    """Differentiable 4x4 plane-detrended spread [B, H//4, W//4] matching geometry.detrended_spread_240_to_plan."""
     dev_key = str(h.device)
     if dev_key not in _DETREND_PT:
         coord = torch.arange(G.COARSE_FACTOR, device=h.device, dtype=torch.float32) - 0.5 * (G.COARSE_FACTOR - 1.0)
@@ -241,7 +241,7 @@ def _detrend_spread_t(h: torch.Tensor) -> torch.Tensor:
 
 def spread_consistency_loss(h_gen: torch.Tensor, ps_target_240: torch.Tensor, sea_mask: torch.Tensor,
                             valid_mask: torch.Tensor | None = None) -> torch.Tensor:
-    """Lock 8x8 plane-detrended spread of decoded `h_gen` to target `S_m` on clean spread-told land samples."""
+    """Lock 4x4 plane-detrended spread of decoded `h_gen` to target `S_m` on clean spread-told land samples."""
     sp_gen = _detrend_spread_t(h_gen)
     sp_tgt = F.avg_pool2d(ps_target_240.float()[:, None], G.COARSE_FACTOR)[:, 0]
     land = (F.avg_pool2d(sea_mask.float()[:, None], G.COARSE_FACTOR)[:, 0] < 0.25).float()
@@ -341,7 +341,7 @@ def selftest():
     import g2_net as N
 
     torch.manual_seed(0)
-    net = N.build_g2_net(N.default_arch_meta("level_v2", dry_run=True))
+    net = N.build_g2_net(N.default_arch_meta(dry_run=True))
     unc = PerChannelUncertainty(G.OUT_CH)
     opt = build_g2_optimizer(net, unc, adam_lr=2e-4, wd=0.01)
 

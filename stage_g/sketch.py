@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """On-the-fly sketch degradation suite paired with explicit fidelity/strength s in [0, 1].
 
-Transforms clean 1.92 km `plan_mean` (40x40 padded coarse cells) into sketch-like buyer inputs
+Transforms clean 960 m `plan_mean` (80x80 padded coarse cells) into sketch-like buyer inputs
 while leaving `plan_spread` untouched (and signalling `force_drop_spread=True` on warped/heavy
 sketches so G2 cannot cheat by reading original ridge locations off un-warped `plan_spread`).
 
@@ -22,8 +22,9 @@ import geometry as G  # noqa: E402
 
 
 def _blur(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, float]:
+    sc = pm.shape[0] / 40.0
     sig = float(rng.uniform(0.5, 3.5))
-    out = ndimage.gaussian_filter(pm, sig, mode="nearest")
+    out = ndimage.gaussian_filter(pm, sig * sc, mode="nearest")
     s_op = np.clip((sig - 0.3) / 3.2, 0.15, 0.85)
     return out, float(s_op)
 
@@ -44,12 +45,13 @@ def _quantise(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, flo
 
 def _elastic_warp(pm: np.ndarray, rng: np.random.Generator, amp_lo: float = 1.0, amp_hi: float = 3.2) -> tuple[np.ndarray, float]:
     H, W = pm.shape
-    amp_cells = float(rng.uniform(amp_lo, amp_hi))   # 1.92 km .. 6.14 km (or wider in heavy_sketch)
-    sig = float(rng.uniform(3.0, 7.0))
+    sc = H / 40.0
+    amp_cells = float(rng.uniform(amp_lo, amp_hi))
+    sig = float(rng.uniform(3.0, 7.0)) * sc
     dy = ndimage.gaussian_filter(rng.standard_normal((H, W)), sig, mode="mirror")
     dx = ndimage.gaussian_filter(rng.standard_normal((H, W)), sig, mode="mirror")
-    dy = dy / max(float(dy.std()), 1e-6) * amp_cells
-    dx = dx / max(float(dx.std()), 1e-6) * amp_cells
+    dy = dy / max(float(dy.std()), 1e-6) * (amp_cells * sc)
+    dx = dx / max(float(dx.std()), 1e-6) * (amp_cells * sc)
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
     out = ndimage.map_coordinates(pm, [yy + dy, xx + dx], order=1, mode="nearest")
     s_op = np.clip(0.35 + 0.55 * (amp_cells - 1.0) / 2.2, 0.35, 0.92)
@@ -58,6 +60,7 @@ def _elastic_warp(pm: np.ndarray, rng: np.random.Generator, amp_lo: float = 1.0,
 
 def _voronoi_morph(pm: np.ndarray, rng: np.random.Generator, k_lo: int = 12, k_hi: int = 49) -> tuple[np.ndarray, float]:
     H, W = pm.shape
+    sc = H / 40.0
     k_pts = int(rng.integers(k_lo, k_hi))
     py = rng.uniform(0, H, size=k_pts)
     px = rng.uniform(0, W, size=k_pts)
@@ -69,13 +72,13 @@ def _voronoi_morph(pm: np.ndarray, rng: np.random.Generator, k_lo: int = 12, k_h
     out = (sums / cnts)[lbl]
 
     morph_choice = int(rng.integers(0, 3))
-    msz = int(rng.choice([3, 5]))
+    msz = max(3, int(round(int(rng.choice([3, 5])) * sc)) | 1)
     if morph_choice == 1:
         out = ndimage.grey_opening(out, size=(msz, msz))
     elif morph_choice == 2:
         out = ndimage.grey_closing(out, size=(msz, msz))
     if rng.random() < 0.65:
-        out = ndimage.gaussian_filter(out, float(rng.uniform(0.4, 1.1)), mode="nearest")
+        out = ndimage.gaussian_filter(out, float(rng.uniform(0.4, 1.1)) * sc, mode="nearest")
     s_op = np.clip(0.45 + 0.50 * (k_hi - k_pts) / max(k_hi - k_lo, 1), 0.45, 0.95)
     return out, float(s_op)
 
@@ -95,15 +98,16 @@ def _contrast_flatten(pm: np.ndarray, sea_mask: np.ndarray, rng: np.random.Gener
 def _procedural_noise(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, float]:
     """Corrupt coarse plan with multi-octave fBm + ridged procedural noise (simulates `buyer_noise`)."""
     H, W = pm.shape
+    sc = H / 40.0
     z = np.zeros((H, W), dtype=np.float64)
     for k, sig in enumerate((5.5, 2.8, 1.4)):
-        f = ndimage.gaussian_filter(rng.standard_normal((H, W)), sig, mode="mirror")
+        f = ndimage.gaussian_filter(rng.standard_normal((H, W)), sig * sc, mode="mirror")
         f /= max(float(f.std()), 1e-6)
         if k < 2 and rng.random() < 0.6:
             f = 0.65 * f + 0.35 * (1.0 - np.abs(f))
         z += f * (0.55 ** k)
     z = (z - z.mean()) / max(float(z.std()), 1e-6)
-    pm_s = ndimage.gaussian_filter(pm, float(rng.uniform(1.0, 2.5)), mode="nearest")
+    pm_s = ndimage.gaussian_filter(pm, float(rng.uniform(1.0, 2.5)) * sc, mode="nearest")
     amp = max(float(pm.std()), 60.0) * float(rng.uniform(0.30, 0.75))
     w = float(rng.uniform(0.35, 0.85))
     out = (1.0 - w) * pm + w * (pm_s + amp * z)
@@ -113,14 +117,15 @@ def _procedural_noise(pm: np.ndarray, rng: np.random.Generator) -> tuple[np.ndar
 
 def _heavy_sketch(pm: np.ndarray, sea_mask: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, float]:
     """High-abstraction s in [0.80, 1.0] Azgaar / coarse blockout sketch."""
+    sc = pm.shape[0] / 40.0
     if rng.random() < 0.55:
         out, s1 = _voronoi_morph(pm, rng, k_lo=8, k_hi=22)
-        out = ndimage.gaussian_filter(out, float(rng.uniform(0.9, 2.2)), mode="nearest")
+        out = ndimage.gaussian_filter(out, float(rng.uniform(0.9, 2.2)) * sc, mode="nearest")
         s_op = max(s1, float(rng.uniform(0.82, 0.96)))
     else:
         out, s1 = _contrast_flatten(pm, sea_mask, rng)
         out, s2 = _elastic_warp(out, rng, amp_lo=2.0, amp_hi=4.0)
-        out = ndimage.gaussian_filter(out, float(rng.uniform(0.8, 1.8)), mode="nearest")
+        out = ndimage.gaussian_filter(out, float(rng.uniform(0.8, 1.8)) * sc, mode="nearest")
         s_op = max(0.84, 0.5 * (s1 + s2))
     return out, float(np.clip(s_op, 0.82, 0.98))
 
@@ -236,7 +241,7 @@ def selftest():
 
 
 def render_samples(out_path: Path | None = None):
-    """Render real 240 m targets beside degraded 1.92 km plans, detrended spread, and strength s."""
+    """Render real 240 m targets beside degraded 960 m plans, detrended spread, and strength s."""
     import rasterio
     from PIL import Image, ImageDraw
 
@@ -287,8 +292,8 @@ def render_samples(out_path: Path | None = None):
             res = G.sample_laea_240(cds, eds, la, lo, n=G.PAD_WIN)
             assert res is not None
             h_pad, sea_pad, _, _ = res
-            pm_c, ps_c = G.detrended_spread_240_to_1920(h_pad)
-            sea_c = sea_pad.reshape(c_sz, 8, c_sz, 8).mean(axis=(1, 3))
+            pm_c, ps_c = G.detrended_spread_240_to_plan(h_pad)
+            sea_c = sea_pad.reshape(c_sz, G.COARSE_FACTOR, c_sz, G.COARSE_FACTOR).mean(axis=(1, 3))
             cells = [
                 _shade_panel(h_pad[m_off:m_off + G.WIN, m_off:m_off + G.WIN], G.DX, f"{sname}: 240m target", px),
                 _spread_panel(ps_c[c_off:c_sz - c_off, c_off:c_sz - c_off], f"spread S_m (med={np.median(ps_c):.0f}m)", px),
@@ -302,7 +307,7 @@ def render_samples(out_path: Path | None = None):
                     s_val = float(np.clip(max(0.80, 0.70 * s_op + 0.30 * min(du / 0.8, 1.0)), 0.80, 1.0))
                 else:
                     s_val = float(np.clip(0.65 * s_op + 0.35 * min(du / 0.8, 1.0), 0.05, 1.0))
-                up = G.up1920_np(deg)[m_off:m_off + G.WIN, m_off:m_off + G.WIN]
+                up = G.up_plan_np(deg)[m_off:m_off + G.WIN, m_off:m_off + G.WIN]
                 cells.append(_shade_panel(up, G.DX, f"{op_name} s={s_val:.2f}", px))
             row = Image.new("RGB", (px * len(cells), px), (20, 20, 20))
             for k, im in enumerate(cells):

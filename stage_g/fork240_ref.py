@@ -272,8 +272,8 @@ def sanity_check():
         corr = float(np.corrcoef(d.ravel(), truth.ravel())[0, 1])
         bias = float((d - truth).mean())
         rms = float(np.sqrt(np.mean((d - truth) ** 2)))
-        pm_t, ps_t = G.detrended_spread_240_to_1920(truth)
-        pm_d, ps_d = G.detrended_spread_240_to_1920(d)
+        pm_t, ps_t = G.detrended_spread_240_to_plan(truth)
+        pm_d, ps_d = G.detrended_spread_240_to_plan(d)
         print(f"Grand Canyon fork240 ({tag:6s}): range={d.min():.0f}..{d.max():.0f}m (truth {truth.min():.0f}..{truth.max():.0f}m) | "
               f"bias={bias:+.1f}m rms={rms:.1f}m corr={corr:.3f} | spread_ratio={ps_d.mean()/ps_t.mean():.3f}")
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Shared Stage G geometry, targets, detrended spread, held-out blocks, and mosaic/ETOPO reader.
 
-Single source of truth for G2 (240 m level):
+Single source of truth for G2 (960 m -> 240 m level, 4x):
   - Window / tiling geometry: WIN=256 (61.44 km), HALO=56, FEATHER=16, STRIDE=128 (kept [56:200] = 144 px).
-  - Plane-detrended spread S_m over 8x8 (1.92 km) blocks.
-  - Two-band asinh target encoding / decoding (h0=75 m, band_sigma=4.0 cells = 960 m).
+  - Plane-detrended spread S_m over 4x4 (960 m) blocks.
+  - Metric pm-anchored target encoding / decoding (zero 960 m mean drift at s=0).
   - Strictly local spatial conditioning (no window-global mean/std statistics) + world-hashed noise.
   - 8 contiguous held-out macro-blocks (6 <= 60 deg, 2 > 60 deg) with 50 km exclusion buffer.
   - Local LAEA 240 m reader combining cop240_global.tif + ETOPO 2022 60s with coastal artifact cleanup.
@@ -28,27 +28,27 @@ COP240_DEFAULT = PILGRIM_REPO / "build/td-train/cop240_global.tif"
 ETOPO60_DEFAULT = REPO / "build/data/etopo_60s_surface.tif"
 
 DX = 240.0
-COARSE_FACTOR = 8
-PLAN_DX = DX * COARSE_FACTOR   # 1920.0 m
+COARSE_FACTOR = 4
+PLAN_DX = DX * COARSE_FACTOR   # 960.0 m
 
-WIN = 256                      # 61.44 km
+WIN = 256                      # 61.44 km (64 x 64 coarse 960 m cells)
 HALO = 56
 FEATHER = 16
 STRIDE = 128                   # WIN - 2*HALO = 144 = STRIDE + FEATHER; multiple of 2^4 = 16
-PAD_WIN = 320                  # 40 x 40 coarse cells = 76.80 km (gives 32 px = 4*sigma margin for PLAN_HP_SIGMA=8)
+PAD_WIN = 320                  # 80 x 80 coarse 960 m cells = 76.80 km (32 px margin >= 4*PLAN_HP_SIGMA=16)
 
 H0 = 75.0                      # asinh scale height (m) for altitude context & metric plan HP
 BAND_SIGMA = 4.0               # 960 m Gaussian (retained for multi-band exam diagnostics)
-PLAN_HP_SIGMA = 8.0            # 1.92 km local high-pass on upsampled plan (4*sigma=32 < HALO=56)
+PLAN_HP_SIGMA = 4.0            # 960 m local high-pass on upsampled plan (4*sigma=16 <= random-crop margin)
 SPREAD_SMOOTH_SIGMA = 1.0      # tight bilinear+Gaussian upsampling preserving sharp mesa/cliff transitions
 
 S_M_FLOOR = 1.0                # minimum detrended spread (m)
 S_U_FLOOR = 0.005              # retained for diagnostics (unused in linear metric residual)
-LOGS_MEAN = 3.0                # log(S_m) centering (~20 m)
-LOGS_STD = 1.5
-BASE_SCALE_A = 25.0            # elevation-invariant asinh(delta_m / (A + B*s)) scale for s>0 y_base
-BASE_SCALE_B = 180.0
-RES_SCALE = 1.42               # scale for metric y_res = (h - pm_clean) / (S_m * RES_SCALE) so std(y_res) ~ 1.0
+LOGS_MEAN = 2.2                # log(S_m) centering at 960 m (~9 m global land)
+LOGS_STD = 1.4
+BASE_SCALE_A = 20.0            # elevation-invariant asinh(delta_m / (A + B*s)) scale for s>0 y_base
+BASE_SCALE_B = 140.0
+RES_SCALE = 1.50               # scale for metric y_res = (h - pm_clean) / (S_m * RES_SCALE) so std(y_res) ~ 1.0
 
 OUT_CH = 3                     # [y_base, y_res, y_logS]
 COND_SP_CH = 7                 # [u_plan_norm, u_plan_hp, log_spread, spread_told, strength_s, ocean_mask, plan_slope_norm]
@@ -95,7 +95,7 @@ def excluded_from_training(lat: float, lon: float, buffer_km: float = 50.0) -> b
     return False
 
 
-# ---- Plane-detrended spread (240 m -> 1.92 km) ----
+# ---- Plane-detrended spread (240 m -> 960 m plan) ----
 
 _DETREND_COORD = np.arange(COARSE_FACTOR, dtype=np.float64) - 0.5 * (COARSE_FACTOR - 1.0)
 _DETREND_YY, _DETREND_XX = np.meshgrid(_DETREND_COORD, _DETREND_COORD, indexing="ij")
@@ -103,11 +103,11 @@ _DETREND_XX_NORM = float(np.sum(_DETREND_XX ** 2))
 _DETREND_YY_NORM = float(np.sum(_DETREND_YY ** 2))
 
 
-def detrended_spread_240_to_1920(h240: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Compute (plan_mean_m, plan_spread_m) on 8x8 (1.92 km) cells from 240 m heights.
+def detrended_spread_240_to_plan(h240: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute (plan_mean_m, plan_spread_m) on 4x4 (960 m) cells from 240 m heights.
 
     `plan_spread_m` is the exact RMS residual about the least-squares plane z = a + by*y + bx*x
-    fitted inside each 8x8 block (identically zero on any tilted linear ramp).
+    fitted inside each 4x4 block (identically zero on any tilted linear ramp).
     """
     h = np.asarray(h240, dtype=np.float64)
     H, W = h.shape
@@ -115,7 +115,7 @@ def detrended_spread_240_to_1920(h240: np.ndarray) -> tuple[np.ndarray, np.ndarr
     if H % c != 0 or W % c != 0:
         raise ValueError(f"Expected multiples of {c}, got {h.shape}")
     mh, mw = H // c, W // c
-    blocks = h.reshape(mh, c, mw, c).transpose(0, 2, 1, 3)  # (mh, mw, 8, 8)
+    blocks = h.reshape(mh, c, mw, c).transpose(0, 2, 1, 3)  # (mh, mw, 4, 4)
     mean = blocks.mean(axis=(-2, -1))
     bx = np.sum(blocks * _DETREND_XX, axis=(-2, -1)) / _DETREND_XX_NORM
     by = np.sum(blocks * _DETREND_YY, axis=(-2, -1)) / _DETREND_YY_NORM
@@ -125,7 +125,21 @@ def detrended_spread_240_to_1920(h240: np.ndarray) -> tuple[np.ndarray, np.ndarr
     return mean, spread
 
 
-# ---- Separable cubic B-spline & linear spread upsampling (1.92 km -> 240 m) ----
+def reconstruct_sea_plan_np(h240: np.ndarray, sea_coarse: np.ndarray) -> np.ndarray:
+    """Return sea mask at (H//COARSE_FACTOR, W//COARSE_FACTOR); refines legacy 1.92 km masks cleanly via h240 <= 0."""
+    H, W = h240.shape[-2], h240.shape[-1]
+    mh, mw = H // COARSE_FACTOR, W // COARSE_FACTOR
+    sc = np.asarray(sea_coarse, dtype=np.float32)
+    if sc.shape == (mh, mw):
+        return sc
+    r_h = H // sc.shape[0]
+    r_w = W // sc.shape[1]
+    near_sea = np.repeat(np.repeat(sc > 0.02, r_h, axis=0), r_w, axis=1)
+    sea240 = ((np.asarray(h240) <= 0.0) & near_sea).astype(np.float32)
+    return sea240.reshape(mh, COARSE_FACTOR, mw, COARSE_FACTOR).mean(axis=(1, 3)).astype(np.float32)
+
+
+# ---- Separable cubic B-spline & linear spread upsampling (960 m -> 240 m) ----
 
 _UP_CACHE: dict[tuple, np.ndarray | torch.Tensor] = {}
 
@@ -154,8 +168,8 @@ def _build_linear_up_matrix(m: int, c: int = COARSE_FACTOR) -> np.ndarray:
     return M
 
 
-def up1920_np(plan_mean: np.ndarray, c: int = COARSE_FACTOR) -> np.ndarray:
-    """Separable cubic B-spline upsampling (..., M, M) 1.92 km -> (..., 8M, 8M) 240 m."""
+def up_plan_np(plan_mean: np.ndarray, c: int = COARSE_FACTOR) -> np.ndarray:
+    """Separable cubic B-spline upsampling (..., M, M) 960 m -> (..., 4M, 4M) 240 m."""
     a = np.asarray(plan_mean, dtype=np.float64)
     mh, mw = a.shape[-2], a.shape[-1]
     for m in (mh, mw):
@@ -166,8 +180,8 @@ def up1920_np(plan_mean: np.ndarray, c: int = COARSE_FACTOR) -> np.ndarray:
     return np.matmul(np.matmul(Mh, a), Mw.T)
 
 
-def up1920_t(plan_mean: torch.Tensor, c: int = COARSE_FACTOR) -> torch.Tensor:
-    """Separable cubic B-spline upsampling in PyTorch: (..., M, M) -> (..., 8M, 8M) float32."""
+def up_plan_t(plan_mean: torch.Tensor, c: int = COARSE_FACTOR) -> torch.Tensor:
+    """Separable cubic B-spline upsampling in PyTorch: (..., M, M) -> (..., 4M, 4M) float32."""
     mh, mw = int(plan_mean.shape[-2]), int(plan_mean.shape[-1])
     dev_key = str(plan_mean.device)
     for m in (mh, mw):
@@ -265,26 +279,26 @@ def inv_asinh_h(u: np.ndarray | torch.Tensor):
 
 
 def _pm_clean_from_h_np(h: np.ndarray) -> np.ndarray:
-    """Exact 1.92 km cubic plan of `h` (..., H, W): box-average 8x8 -> cubic B-spline upsample."""
+    """Exact 960 m cubic plan of `h` (..., H, W): box-average 4x4 -> cubic B-spline upsample."""
     H, W = h.shape[-2], h.shape[-1]
     c = COARSE_FACTOR
     mh, mw = H // c, W // c
     coarse = h.reshape(*h.shape[:-2], mh, c, mw, c).mean(axis=(-3, -1))
-    return up1920_np(coarse, c=c)
+    return up_plan_np(coarse, c=c)
 
 
 def _pm_clean_from_h_t(h: torch.Tensor) -> torch.Tensor:
     """PyTorch version of `_pm_clean_from_h_np` for [B, H, W] -> [B, H, W] float32."""
     coarse = F.avg_pool2d(h.float()[:, None], COARSE_FACTOR)[:, 0]
-    return up1920_t(coarse, c=COARSE_FACTOR)
+    return up_plan_t(coarse, c=COARSE_FACTOR)
 
 
 def encode_targets_np(h240: np.ndarray, plan_mean_240: np.ndarray, S_m_240: np.ndarray,
                       strength_s: float | np.ndarray = 0.0) -> np.ndarray:
     """Encode 240 m heights (..., H, W) into [y_base, y_res, y_logS].
 
-    Anchors `y_res` directly to the exact 1.92 km cubic plan `pm_clean = up1920(box8(h))` so at `s=0`
-    `y_base == 0` identically (zero 2-5 km cancellation and zero 1.92 km mean drift), while at `s>0`
+    Anchors `y_res` directly to the exact 960 m cubic plan `pm_clean = up_plan(box4(h))` so at `s=0`
+    `y_base == 0` identically (zero 1-3 km cancellation and zero 960 m mean drift), while at `s>0`
     `y_base = asinh((pm_clean - pm_deg) / (25 + 180*s))` stays elevation-invariant and unit-std across
     all biomes and sketch strengths.
     """
@@ -574,29 +588,26 @@ def selftest():
     # 1. Plane-detrended spread must be 0 on arbitrary tilted linear ramps
     yy, xx = np.mgrid[0:64, 0:64].astype(np.float64)
     ramp = 350.0 + 18.0 * yy - 11.5 * xx
-    pm, ps = detrended_spread_240_to_1920(ramp)
+    pm, ps = detrended_spread_240_to_plan(ramp)
     assert float(ps.max()) < 1e-10, f"Ramp spread non-zero: {ps.max()}"
 
     # 2. Cubic B-spline and spread upsampling NumPy vs PyTorch parity
     rng = np.random.default_rng(42)
-    coarse_m = rng.normal(800.0, 400.0, size=(32, 32))
-    coarse_s = rng.uniform(5.0, 200.0, size=(32, 32))
-    up_np = up1920_np(coarse_m)
-    up_pt = up1920_t(torch.from_numpy(coarse_m.astype(np.float32))[None])[0].numpy()
-    assert np.abs(up_np - up_pt).max() < 2e-3, f"up1920 mismatch: {np.abs(up_np - up_pt).max()}"
+    coarse_m = rng.normal(800.0, 400.0, size=(64, 64))
+    coarse_s = rng.uniform(5.0, 200.0, size=(64, 64))
+    up_np = up_plan_np(coarse_m)
+    up_pt = up_plan_t(torch.from_numpy(coarse_m.astype(np.float32))[None])[0].numpy()
+    assert np.abs(up_np - up_pt).max() < 2e-3, f"up_plan mismatch: {np.abs(up_np - up_pt).max()}"
 
     sp_np = upsample_spread_np(coarse_s)
     sp_pt = upsample_spread_t(torch.from_numpy(coarse_s.astype(np.float32))[None])[0].numpy()
     assert np.abs(sp_np - sp_pt).max() < 2e-4, f"upsample_spread mismatch: {np.abs(sp_np - sp_pt).max()}"
 
-    # 3. Two-band asinh round-trip from -5000 m to +8500 m
-    h_test = np.linspace(-5000.0, 8500.0, 256 * 256).reshape(256, 256)
-    h_test += 80.0 * np.sin(xx[:1, :].repeat(256, 0)[:256, :1].repeat(256, 1) * 0.5)
-    # Create smooth test terrain spanning -5000 to +8500
+    # 3. Metric pm-anchored round-trip from -5000 m to +8500 m
     g256 = np.mgrid[0:256, 0:256].astype(np.float64)
     h_test = 1500.0 + 4000.0 * np.sin(g256[0] * 0.025) + 1200.0 * np.cos(g256[1] * 0.04) + 25.0 * rng.normal(size=(256, 256))
-    pm_c, ps_c = detrended_spread_240_to_1920(h_test)
-    pm_240 = up1920_np(pm_c)
+    pm_c, ps_c = detrended_spread_240_to_plan(h_test)
+    pm_240 = up_plan_np(pm_c)
     sm_240 = upsample_spread_np(ps_c)
     y_np = encode_targets_np(h_test, pm_240, sm_240, strength_s=0.0)
     rec_told = decode_targets_np(y_np, pm_240, sm_240, spread_told=True, strength_s=0.0)
