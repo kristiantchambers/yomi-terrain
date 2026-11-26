@@ -285,8 +285,10 @@ def train(args):
 
     ds = P.G2ShardDataset(args.pack)
     n_val = min(32, max(8, ds.n // 16))
-    val_idx = np.arange(0, n_val)
-    train_idx = np.arange(n_val, ds.n)
+    val_idx = np.unique(np.linspace(0, max(ds.n - 1, 0), n_val, dtype=np.int64))
+    val_mask = np.zeros(ds.n, dtype=bool)
+    val_mask[val_idx] = True
+    train_idx = np.flatnonzero(~val_mask)
 
     workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(4, min(16, (os.cpu_count() or 8) - 2)))
     ds.ensure_sharp_area_cache(workers=(max(1, min(os.cpu_count() or 4, 48)) if not args.dry_run else 1))

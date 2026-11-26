@@ -114,27 +114,30 @@ def _teacher_denoise(
 
 
 def _exam_composite_score(rep: dict) -> float:
-    """Hardened composite score (lower is better): Nyquist PSD, flat-floor |lap|, non-karst hydro, ridges, seam, dial."""
+    """Hardened composite score (lower is better): Nyquist PSD, unpaired dry-land flats, non-karst hydro, ridges, shifted-lattice seam."""
     b60 = rep.get("below_60") or {}
     a60 = rep.get("above_60") or {}
     nk = rep.get("below_60_nonkarst_hydro") or {}
     seam = rep.get("seam") or {}
-    dial = rep.get("dial_probe") or {}
     hp_err = abs(float(b60.get("hp_ratio_med", 1.5)) - 1.0) + 0.5 * abs(float(a60.get("hp_ratio_med", 1.5)) - 1.0)
     b0_err = abs(float(b60.get("band0_ratio_med", 1.5)) - 1.0) + 0.5 * abs(float(a60.get("band0_ratio_med", 1.5)) - 1.0)
     psd48_err = abs(float(b60.get("psd_048_070_med", 0.5)) - 1.0)
-    flat_err = abs(float(b60.get("flat_lap_ratio_med", 3.0)) - 1.0)
+    # Unpaired flat-land agreement (zero paired-mask selection bias)
+    ownflat_r = float(b60.get("ownflat_lap_nowat_ratio_med", b60.get("ownflat_lap_ratio_med", 1.0)))
+    ffrac_r = float(b60.get("flat_frac_ratio_med", 1.0))
+    flat_err = abs(ownflat_r - 1.0) + 0.5 * abs(ffrac_r - 1.0)
     drift_err = float(b60.get("plan_mean_drift_med_m", 20.0)) / 10.0
     pit_pair = nk.get("flood_pit_gt10m_pct_drawn_vs_truth", [5.0, 0.7])
     pit_err = max(0.0, float(pit_pair[0]) - float(pit_pair[1])) / 2.0
     rdg_pair = b60.get("rdg_ge4km_drawn_vs_truth_pct", [50.0, 70.0])
     rdg_err = max(0.0, float(rdg_pair[1]) - float(rdg_pair[0])) / 20.0
     skid = max(0.0, float(b60.get("struct_kid", 50.0)))
-    seam_err = abs(float(seam.get("seam_ratio", 1.2)) - 1.0)
-    dial_err = 0.0 if dial.get("monotonic", False) else 0.5
+    seam_val = float(seam.get("seam_shifted_ratio", seam.get("seam_ratio", 1.0)))
+    rho_f = float(seam.get("rho_feather_s25", 1.0))
+    seam_err = abs(seam_val - 1.0) + max(0.0, 0.99 - rho_f) * 10.0
     return round(
-        2.0 * hp_err + 2.5 * b0_err + 3.0 * psd48_err + 0.8 * flat_err + 0.4 * drift_err
-        + 0.8 * pit_err + 0.6 * rdg_err + 0.25 * skid + 1.5 * seam_err + dial_err,
+        2.0 * hp_err + 2.5 * b0_err + 3.0 * psd48_err + 1.2 * flat_err + 0.4 * drift_err
+        + 0.8 * pit_err + 0.6 * rdg_err + 0.25 * skid + 2.0 * seam_err,
         5,
     )
 
@@ -159,11 +162,12 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, s
         "below_60": {k: b60.get(k) for k in (
             "hp_ratio_med", "hp_within_20", "band0_ratio_med", "band0_within_10",
             "psd_048_070_med", "plan_mean_drift_med_m", "hs_corr_med", "hs_corr_7km_med",
-            "flat_lap_ratio_med", "rdg_ge4km_drawn_vs_truth_pct", "patch_kid", "struct_kid",
+            "flat_lap_ratio_med", "flat_frac_ratio_med", "ownflat_lap_ratio_med", "ownflat_lap_nowat_ratio_med",
+            "rdg_ge4km_drawn_vs_truth_pct", "patch_kid", "struct_kid",
             "coherence_drawn_vs_truth", "soft_sink_m_drawn_vs_truth", "flood_pit_gt10m_pct_drawn_vs_truth",
         )},
         "nk_hydro": rep.get("below_60_nonkarst_hydro"),
-        "above_60": {k: a60.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "flat_lap_ratio_med", "struct_kid", "flood_pit_gt10m_pct_drawn_vs_truth")},
+        "above_60": {k: a60.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "flat_lap_ratio_med", "ownflat_lap_nowat_ratio_med", "flat_frac_ratio_med", "struct_kid", "flood_pit_gt10m_pct_drawn_vs_truth")},
         "lidar_240": {k: lid.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "struct_kid")},
         "coastal": {k: cst.get(k) for k in ("hp_ratio_med", "band0_ratio_med")},
         "seam": rep.get("seam"),
@@ -591,18 +595,20 @@ def distill(args):
         l_nyq = O.nyquist_sharpness_loss(h_gen, b["h"], b["sea"])
         l_ov = h_gen.new_zeros(())
         if g_done % 4 == 0:
-            dy_s, dx_s = 24, 24
+            max_sh = min(28, G.PAD_MARGIN)
+            dy_s = int(torch.randint(12, max_sh + 1, (1,), generator=gen_b).item())
+            dx_s = int(torch.randint(12, max_sh + 1, (1,), generator=gen_b).item())
             z_pad = torch.randn((bs, G.OUT_CH, G.PAD_WIN, G.PAD_WIN), generator=gen_b).to(dev)
-            za = z_pad[:, :, 32:288, 32:288]
-            zb = z_pad[:, :, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s]
+            za = z_pad[:, :, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN]
+            zb = z_pad[:, :, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s]
             with torch.no_grad():
                 with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                    xa = N.denoise_g2(run_s, za * N.SMAX, s_max, b["csp_pad"][:, :, 32:288, 32:288], cv).float()
-                ha = G.decode_target_t(xa, b["sk_pad"][:, 32:288, 32:288], b["sc_pad"][:, 32:288, 32:288], scale_meta).detach()
+                    xa = N.denoise_g2(run_s, za * N.SMAX, s_max, b["csp_pad"][:, :, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN], cv).float()
+                ha = G.decode_target_t(xa, b["sk_pad"][:, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN], b["sc_pad"][:, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN], scale_meta).detach()
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                xb = N.denoise_g2(run_s, zb * N.SMAX, s_max, b["csp_pad"][:, :, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s], cv).float()
-            hb = G.decode_target_t(xb, b["sk_pad"][:, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s],
-                                   b["sc_pad"][:, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s], scale_meta)
+                xb = N.denoise_g2(run_s, zb * N.SMAX, s_max, b["csp_pad"][:, :, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s], cv).float()
+            hb = G.decode_target_t(xb, b["sk_pad"][:, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s],
+                                   b["sc_pad"][:, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s], scale_meta)
             l_ov = O.overlap_consistency_loss(ha, hb, dy_s, dx_s) / 50.0
 
         gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)

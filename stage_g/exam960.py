@@ -150,18 +150,27 @@ def _hp_rms_960(h: np.ndarray, sl: slice = slice(16, -16)) -> float:
     return float(np.std(hp[sl, sl]))
 
 
-def _flat_lap_ratio(drawn: np.ndarray, truth: np.ndarray, sea: np.ndarray) -> float:
+def _flat_stats_960(drawn: np.ndarray, truth: np.ndarray, sea: np.ndarray) -> tuple[float, float, float]:
+    """Return (paired_legacy, ownflat_lap_ratio, flat_frac_ratio) on 960 m land."""
     t = np.asarray(truth, dtype=np.float64)
     d = np.asarray(drawn, dtype=np.float64)
-    gy, gx = np.gradient(t, G1.DX)
-    sl_deg = np.degrees(np.arctan(np.hypot(gx, gy)))
-    flat = (sl_deg < 2.0) & (sea < 0.25)
-    flat[:16, :] = False; flat[-16:, :] = False; flat[:, :16] = False; flat[:, -16:] = False
-    if flat.sum() < 40:
-        return 1.0
-    lap_t = np.abs(ndimage.laplace(t))[flat]
-    lap_d = np.abs(ndimage.laplace(d))[flat]
-    return float(np.median(lap_d) / max(float(np.median(lap_t)), 0.25))
+    gyt, gxt = np.gradient(t, G1.DX)
+    gyd, gxd = np.gradient(d, G1.DX)
+    sl_t = np.degrees(np.arctan(np.hypot(gxt, gyt)))
+    sl_d = np.degrees(np.arctan(np.hypot(gxd, gyd)))
+    land = (sea < 0.25)
+    land[:16, :] = False; land[-16:, :] = False; land[:, :16] = False; land[:, -16:] = False
+    flat_t = land & (sl_t < 2.0)
+    flat_d = land & (sl_d < 2.0)
+    n_land = max(int(land.sum()), 1)
+    ff_t = float(flat_t.sum() / n_land)
+    ff_d = float(flat_d.sum() / n_land)
+    ff_ratio = (ff_d / ff_t) if ff_t >= 0.005 else 1.0
+    lap_t_all = np.abs(ndimage.laplace(t))
+    lap_d_all = np.abs(ndimage.laplace(d))
+    paired = float(np.median(lap_d_all[flat_t]) / max(float(np.median(lap_t_all[flat_t])), 0.25)) if flat_t.sum() >= 40 else 1.0
+    ownflat = float(np.median(lap_d_all[flat_d]) / max(float(np.median(lap_t_all[flat_t])), 0.25)) if (flat_t.sum() >= 40 and flat_d.sum() >= 40) else 1.0
+    return paired, ownflat, ff_ratio
 
 
 def _window_metrics(drawn: np.ndarray, truth: np.ndarray, c7680: np.ndarray, sea: np.ndarray) -> dict:
@@ -230,7 +239,7 @@ def _window_metrics(drawn: np.ndarray, truth: np.ndarray, c7680: np.ndarray, sea
     else:
         ss_d, ss_t = 0.0, 0.0
 
-    flat_lap = _flat_lap_ratio(d, t, sea)
+    flat_lap, ownflat_lap, flat_frac_r = _flat_stats_960(d, t, sea)
     return {
         "hp_ratio": round(hp_ratio, 4),
         "b0_ratio": round(b0_ratio, 4),
@@ -243,6 +252,8 @@ def _window_metrics(drawn: np.ndarray, truth: np.ndarray, c7680: np.ndarray, sea
         "drift_m": round(drift_m, 2),
         "hs_corr": round(hs_corr, 4),
         "flat_lap": round(flat_lap, 4),
+        "ownflat_lap_ratio": round(ownflat_lap, 4),
+        "flat_frac_ratio": round(flat_frac_r, 4),
         "ssink_d": round(ss_d, 4),
         "ssink_t": round(ss_t, 4),
     }
@@ -266,6 +277,8 @@ def _agg_group(recs: list[dict]) -> dict:
         "drift_m_med": round(float(np.median([r["drift_m"] for r in recs])), 2),
         "hs_corr_med": round(float(np.median([r["hs_corr"] for r in recs])), 4),
         "flat_lap_med": round(float(np.median([r["flat_lap"] for r in recs])), 4),
+        "ownflat_lap_ratio_med": round(float(np.median([r["ownflat_lap_ratio"] for r in recs])), 4),
+        "flat_frac_ratio_med": round(float(np.median([r["flat_frac_ratio"] for r in recs])), 4),
         "ssink_med": [round(float(np.median([r["ssink_d"] for r in recs])), 4),
                       round(float(np.median([r["ssink_t"] for r in recs])), 4)],
     }
@@ -284,15 +297,19 @@ def g1_composite_score(rep: dict) -> float:
     coh = b.get("coherence_med", [0.4, 0.55])
     coh_err = abs(float(coh[0]) - float(coh[1])) * 4.0
     hp60_err = abs(float(a.get("hp_ratio_med", 0.5)) - 1.0)
-    flat_err = max(0.0, float(b.get("flat_lap_med", 2.0)) - 1.15)
+    ownflat_r = float(b.get("ownflat_lap_ratio_med", 1.0))
+    ffrac_r = float(b.get("flat_frac_ratio_med", 1.0))
+    flat_err = abs(ownflat_r - 1.0) + 0.5 * abs(ffrac_r - 1.0)
     drift_pen = max(0.0, float(b.get("drift_m_med", 50.0)) - 35.0) / 50.0
     ss = b.get("ssink_med", [2.0, 0.5])
     ss_pen = max(0.0, float(ss[0]) - max(float(ss[1]) * 1.25, 0.12)) / 0.25
     sk_err = abs(float(sk.get("hp_ratio_med", 0.5)) - 1.0) if sk else 0.0
-    seam_pen = abs(float(seam.get("seam_ratio", 1.0)) - 1.0) if seam else 0.0
+    seam_val = float(seam.get("seam_shifted_ratio", seam.get("seam_ratio", 1.0))) if seam else 1.0
+    rho_f = float(seam.get("rho_feather_s25", 1.0)) if seam else 1.0
+    seam_pen = abs(seam_val - 1.0) + max(0.0, 0.985 - rho_f) * 10.0
     return round(
         3.0 * hp_err + 2.5 * b0_err + 2.5 * psd_err + 2.0 * hess_err + 1.5 * coh_err
-        + 1.5 * hp60_err + 1.5 * flat_err + 1.0 * drift_pen + 1.5 * ss_pen + 1.5 * sk_err + 1.0 * seam_pen,
+        + 1.5 * hp60_err + 1.2 * flat_err + 1.0 * drift_pen + 1.5 * ss_pen + 1.5 * sk_err + 1.5 * seam_pen,
         5,
     )
 
@@ -357,6 +374,31 @@ def evaluate_g1(
     seam_band = dy_s[120:136, :].mean()
     ref_band = 0.5 * (dy_s[80:110, :].mean() + dy_s[146:176, :].mean())
     seam_ratio = float(seam_band / max(ref_band, 1e-6))
+    # Self-normalising shifted-lattice seam probe (neutral=1.000) + overlap correlation rho
+    sk_sp, sc_sp, csp_sp = N1.prepare_canvas_cond_g1(sc7, sea_pad=ssea_c, scale_meta=scale_meta, sketch_s=0.0)
+    fam_gl = G1.FAMILIES.index("glacial")
+    cv_gl = torch.from_numpy(G.build_cond_vec_np(fam_idx=fam_gl, family_keep=True, amount=0.0, amount_keep=False))[None].to(dev)
+    pm = G1.PAD_MARGIN
+    def _draw_g1_tile(r0, c0):
+        pr0, pc0 = r0 + pm, c0 + pm
+        csp_t = torch.from_numpy(csp_sp[:, pr0:pr0 + G1.WIN, pc0:pc0 + G1.WIN])[None].to(dev)
+        z_t = torch.from_numpy(G.world_noise(5001, r0, c0, G1.WIN, G1.WIN, G1.OUT_CH))[None].to(dev)
+        y = N1.N.sample_g2(net, csp_t, cv_gl, steps=steps, noise=z_t, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)
+        return G1.decode_target_np(y[0].cpu().numpy(), sk_sp[pr0:pr0 + G1.WIN, pc0:pc0 + G1.WIN], sc_sp[pr0:pr0 + G1.WIN, pc0:pc0 + G1.WIN], scale_meta)
+    tb = _draw_g1_tile(64, 64)
+    a_sub = np.asarray(s_fwd[120:264, 120:264], dtype=np.float64)
+    b_sub = np.asarray(tb[56:200, 56:200], dtype=np.float64)
+    dy_a, dx_a = np.abs(np.diff(a_sub, axis=0)), np.abs(np.diff(a_sub, axis=1))
+    dy_b, dx_b = np.abs(np.diff(b_sub, axis=0)), np.abs(np.diff(b_sub, axis=1))
+    seam_shifted_ratio = float((0.5 * (dy_a[63:80, 16:-16].mean() + dx_a[16:-16, 63:80].mean())) / max(0.5 * (dy_b[63:80, 16:-16].mean() + dx_b[16:-16, 63:80].mean()), 1e-6))
+    t00, t10, t01 = _draw_g1_tile(0, 0), _draw_g1_tile(128, 0), _draw_g1_tile(0, 128)
+    def _hp25(arr):
+        return arr - ndimage.gaussian_filter(arr, 2.5, mode="mirror")
+    def _corr2(u, v):
+        u = u - u.mean(); v = v - v.mean()
+        return float((u * v).sum() / math.sqrt(max(float((u * u).sum() * (v * v).sum()), 1e-18)))
+    h00, h10, h01 = _hp25(t00), _hp25(t10), _hp25(t01)
+    rho_feather = 0.5 * (_corr2(h00[184:200, 56:200], h10[56:72, 56:200]) + _corr2(h00[56:200, 184:200], h01[56:200, 56:72]))
 
     # Buyer-sketch robustness probe (6 diverse windows degraded with Azgaar Voronoi & blockout at sketch_s=0.65)
     rng_sk = np.random.default_rng(777)
@@ -402,7 +444,12 @@ def evaluate_g1(
         "coastal": _agg_group(coast),
         "sketch_probe": _agg_group(sk_recs),
         "amount_map_probe": {"hp_left_neg075": round(hp_l, 2), "hp_right_pos075": round(hp_r, 2), "ratio_r_over_l": round(hp_r / max(hp_l, 1e-4), 3)},
-        "seam": {"seam_ratio": round(seam_ratio, 4), "order_error_max_m": order_err},
+        "seam": {
+            "seam_ratio": round(seam_ratio, 4),
+            "seam_shifted_ratio": round(seam_shifted_ratio, 4),
+            "rho_feather_s25": round(rho_feather, 4),
+            "order_error_max_m": order_err,
+        },
     }
     rep["score"] = g1_composite_score(rep)
     if sheet_path is not None:

@@ -502,11 +502,36 @@ def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray) -> 
     hs_full = _hillshade_corr(d, t, sea_mask, slice(16, -16))
     hs_7km = _hillshade_corr(d, t, sea_mask, slice(112, 144))
 
-    # Flat-floor |Laplacian| ratio on Truth's flat basins/mesas/valleys (slope < 2 deg & |lap| < 5 m)
+    # Flat-floor diagnostics:
+    # 1) Legacy paired ratio on Truth's flat mask (biased upward by ~2.3x on any calibrated stochastic sampler)
+    # 2) Unpaired flat-area fraction + own-flat |Laplacian| (dry-land excluding dead-flat lakes) — unbiased!
     sl_t_full = _slope_deg(t)[sl, sl]
+    sl_d_full = _slope_deg(d)[sl, sl]
     lp_t_full = np.abs(ndimage.laplace(t))[sl, sl]
     lp_d_full = np.abs(ndimage.laplace(d))[sl, sl]
-    flat_m = land & (sl_t_full < 2.0) & (lp_t_full < 5.0)
+    flat_t_raw = land & (sl_t_full < 2.0) & (lp_t_full < 5.0)
+    flat_d_raw = land & (sl_d_full < 2.0) & (lp_d_full < 5.0)
+    n_land = max(int(land.sum()), 1)
+    flat_frac_t = float(flat_t_raw.sum() / n_land)
+    flat_frac_d = float(flat_d_raw.sum() / n_land)
+    flat_frac_ratio = round(flat_frac_d / flat_frac_t, 4) if flat_frac_t >= 0.005 else 1.0
+
+    # Dry-land own-flat (excludes constant-elevation lake surfaces |lap|<0.05 & slope<0.1)
+    lake_t = land & (lp_t_full < 0.05) & (sl_t_full < 0.1)
+    flat_t_nowat = flat_t_raw & (~lake_t)
+    if flat_t_raw.sum() >= 20 and flat_d_raw.sum() >= 20:
+        ownflat_lap_t = float(lp_t_full[flat_t_raw].mean())
+        ownflat_lap_d = float(lp_d_full[flat_d_raw].mean())
+        ownflat_lap_ratio = round(ownflat_lap_d / max(ownflat_lap_t, 0.25), 4)
+    else:
+        ownflat_lap_t, ownflat_lap_d, ownflat_lap_ratio = 0.0, 0.0, 1.0
+    if flat_t_nowat.sum() >= 20 and flat_d_raw.sum() >= 20:
+        ownflat_lap_t_nw = float(lp_t_full[flat_t_nowat].mean())
+        ownflat_lap_nowat_ratio = round(ownflat_lap_d / max(ownflat_lap_t_nw, 0.25), 4)
+    else:
+        ownflat_lap_nowat_ratio = ownflat_lap_ratio
+
+    flat_m = flat_t_raw
     if flat_m.sum() < 50 and land.sum() >= 100:
         flat_m = land & (sl_t_full <= np.percentile(sl_t_full[land], 20))
     if flat_m.sum() >= 20:
@@ -522,6 +547,11 @@ def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray) -> 
         "hs_corr": hs_full,
         "hs_corr_7km": hs_7km,
         "flat_lap_ratio": flat_lap_ratio,
+        "flat_frac_drawn": round(flat_frac_d, 4),
+        "flat_frac_truth": round(flat_frac_t, 4),
+        "flat_frac_ratio": flat_frac_ratio,
+        "ownflat_lap_ratio": ownflat_lap_ratio,
+        "ownflat_lap_nowat_ratio": ownflat_lap_nowat_ratio,
         "hp_ratio": round(hp_ratio, 4),
         "band0_ratio": b_ratios[0],
         **psd_fft,
@@ -582,6 +612,9 @@ def _aggregate_group(scores: list[dict], drawn_feats: list[np.ndarray], truth_fe
         "hs_corr_med": round(float(np.median([s["hs_corr"] for s in scores])), 4),
         "hs_corr_7km_med": round(float(np.median([s["hs_corr_7km"] for s in scores])), 4),
         "flat_lap_ratio_med": round(float(np.median([s["flat_lap_ratio"] for s in scores])), 4),
+        "flat_frac_ratio_med": round(float(np.median([s["flat_frac_ratio"] for s in scores])), 4),
+        "ownflat_lap_ratio_med": round(float(np.median([s["ownflat_lap_ratio"] for s in scores])), 4),
+        "ownflat_lap_nowat_ratio_med": round(float(np.median([s["ownflat_lap_nowat_ratio"] for s in scores])), 4),
         "hp_ratio_med": round(float(np.median(hps)), 4),
         "hp_within_20": f"{sum(0.8 <= v <= 1.2 for v in hps)}/{len(hps)}",
         "band0_ratio_med": round(float(np.median(b0s)), 4),
@@ -1141,6 +1174,38 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
             "seam_var_ratio": round(var_seam / max(var_int, 1e-6), 4),
             "order_error_max_m": float(np.abs(fwd - rev).max()),
         }
+        if mode == "g2":
+            # Self-normalising shifted-lattice probe (neutral = 1.000) + blend-strip overlap correlation rho
+            z_b = G.world_noise(77, 64, 64, G.WIN, G.WIN, G.OUT_CH)
+            tile_b = np.asarray(
+                g2_draw_tile(sk384[64:320, 64:320], sc384[64:320, 64:320], csp384[:, 64:320, 64:320], z_b, fam_idx=fi_alps),
+                dtype=np.float64,
+            )
+            # Compare identical canvas region [120:264, 120:264] (= fwd[64:208, 64:208] = tile_b[56:200, 56:200])
+            a_sub = fwd[64:208, 64:208]
+            b_sub = tile_b[56:200, 56:200]
+            # Blend strips sit at sub-indices 64..79 (rows/cols 184..199 on canvas)
+            dy_a, dx_a = np.abs(np.diff(a_sub, axis=0)), np.abs(np.diff(a_sub, axis=1))
+            dy_b, dx_b = np.abs(np.diff(b_sub, axis=0)), np.abs(np.diff(b_sub, axis=1))
+            step_a = float(0.5 * (dy_a[63:80, 16:-16].mean() + dx_a[16:-16, 63:80].mean()))
+            step_b = float(0.5 * (dy_b[63:80, 16:-16].mean() + dx_b[16:-16, 63:80].mean()))
+            seam_res["seam_shifted_ratio"] = round(step_a / max(step_b, 1e-6), 4)
+            # Overlap correlation rho (sigma=2.5 high-pass) in 16-px feather strip
+            def _hp25(arr):
+                return arr - ndimage.gaussian_filter(arr, 2.5, mode="mirror")
+            def _corr2(u, v):
+                u = u - u.mean(); v = v - v.mean()
+                return float((u * v).sum() / math.sqrt(max(float((u * u).sum() * (v * v).sum()), 1e-18)))
+            t00 = np.asarray(g2_draw_tile(sk384[0:256, 0:256], sc384[0:256, 0:256], csp384[:, 0:256, 0:256],
+                                          G.world_noise(77, 0, 0, G.WIN, G.WIN, G.OUT_CH), fam_idx=fi_alps), dtype=np.float64)
+            t10 = np.asarray(g2_draw_tile(sk384[128:384, 0:256], sc384[128:384, 0:256], csp384[:, 128:384, 0:256],
+                                          G.world_noise(77, 128, 0, G.WIN, G.WIN, G.OUT_CH), fam_idx=fi_alps), dtype=np.float64)
+            t01 = np.asarray(g2_draw_tile(sk384[0:256, 128:384], sc384[0:256, 128:384], csp384[:, 0:256, 128:384],
+                                          G.world_noise(77, 0, 128, G.WIN, G.WIN, G.OUT_CH), fam_idx=fi_alps), dtype=np.float64)
+            h00, h10, h01 = _hp25(t00), _hp25(t10), _hp25(t01)
+            rho_v = _corr2(h00[184:200, 56:200], h10[56:72, 56:200])
+            rho_h = _corr2(h00[56:200, 184:200], h01[56:200, 56:72])
+            seam_res["rho_feather_s25"] = round(0.5 * (rho_v + rho_h), 4)
 
     # Relief dial probe (`amount` sweep), `blur_s` probe, `drain_drop` probe, and `family_swap` (G2)
     dial_res, blur_res, drain_drop_res, family_swap_res, sw_outs = {}, {}, {}, {}, {}

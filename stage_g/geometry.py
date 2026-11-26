@@ -105,6 +105,57 @@ def excluded_from_training(lat: float, lon: float, buffer_km: float = 50.0) -> b
     return False
 
 
+def _sat_poly_box_intersect(poly_xy: np.ndarray, x0: float, x1: float, y0: float, y1: float) -> bool:
+    """Exact 2D separating-axis test between a convex polygon (N,2) and an axis-aligned box [x0,x1]x[y0,y1]."""
+    box = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float64)
+    if poly_xy[:, 0].max() < x0 or poly_xy[:, 0].min() > x1 or poly_xy[:, 1].max() < y0 or poly_xy[:, 1].min() > y1:
+        return False
+    n = len(poly_xy)
+    for i in range(n):
+        edge = poly_xy[(i + 1) % n] - poly_xy[i]
+        ax = np.array([-edge[1], edge[0]], dtype=np.float64)
+        p1 = poly_xy @ ax
+        p2 = box @ ax
+        if p1.max() < p2.min() or p2.max() < p1.min():
+            return False
+    return True
+
+
+def footprint_excluded_from_training(
+    lat: float,
+    lon: float,
+    half_side_km: float,
+    azimuth_deg: float = 0.0,
+    margin_km: float = 10.0,
+    blocks: list | tuple = HELD_BLOCKS,
+) -> bool:
+    """Exact rotated-footprint exclusion: True if a rotated square window (+/-half_side_km at azimuth_deg)
+    expanded by margin_km intersects any held-out (name, la0, la1, lo0, lo1, ...) lat/lon block."""
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return True
+    th = math.radians(float(azimuth_deg))
+    ct, st = math.cos(th), math.sin(th)
+    hs = float(half_side_km) + float(margin_km)
+    # 4 rotated corners in local tangent-plane km (x=east, y=north)
+    corners_local = np.array([[-hs, -hs], [hs, -hs], [hs, hs], [-hs, hs]], dtype=np.float64)
+    rot = np.array([[ct, -st], [st, ct]], dtype=np.float64)
+    poly_km = corners_local @ rot.T
+    km_per_lat = 111.32
+    km_per_lon = max(111.32 * math.cos(math.radians(float(lat))), 10.0)
+    for blk in blocks:
+        _, la0, la1, lo0, lo1 = blk[:5]
+        # Wrap longitude difference cleanly to [-180, 180]
+        dlo0 = ((lo0 - lon + 180.0) % 360.0) - 180.0
+        dlo1 = ((lo1 - lon + 180.0) % 360.0) - 180.0
+        if dlo1 < dlo0:
+            dlo1 += 360.0
+        x0, x1 = dlo0 * km_per_lon, dlo1 * km_per_lon
+        y0, y1 = (la0 - lat) * km_per_lat, (la1 - lat) * km_per_lat
+        if _sat_poly_box_intersect(poly_km, x0, x1, y0, y1):
+            return True
+    return False
+
+
 # ---- Coarse 960 m mean & diagnostic plane-detrended spread ----
 
 _DETREND_COORD = np.arange(COARSE_FACTOR, dtype=np.float64) - 0.5 * (COARSE_FACTOR - 1.0)
@@ -379,13 +430,31 @@ def encode_target_t(h240: torch.Tensor, sk: torch.Tensor, sc_eff: torch.Tensor,
 
 
 def decode_target_np(y: np.ndarray, sk: np.ndarray, sc_eff: np.ndarray,
-                     scale_meta: dict | None = None) -> np.ndarray:
-    """Decode [1, H, W] or [H, W] normalized residual back into 240 m elevation metres."""
+                     scale_meta: dict | None = None,
+                     relief_mult: float | np.ndarray = 1.0) -> np.ndarray:
+    """Decode [1, H, W] or [H, W] normalized residual back into 240 m elevation metres.
+
+    `relief_mult` (scalar or 2D array) provides free, smooth artist relief scaling (recommended 0.65-1.40).
+    """
     sm = {**DEFAULT_SCALE_META, **(scale_meta or {})}
     y2 = np.asarray(y, dtype=np.float64)
     if y2.ndim == 3:
         y2 = y2[0]
-    return np.asarray(sk, dtype=np.float64) + y2 * np.asarray(sc_eff, dtype=np.float64) * float(sm["y_scale"])
+    return np.asarray(sk, dtype=np.float64) + y2 * np.asarray(sc_eff, dtype=np.float64) * float(sm["y_scale"]) * relief_mult
+
+
+def smooth_coarse_project_np(h: np.ndarray, c_target: np.ndarray,
+                             factor: int = COARSE_FACTOR, iters: int = 3) -> np.ndarray:
+    """Smooth bilinear coarse-cell mean projection (eliminates low-frequency LOD drift with zero block steps)."""
+    out = np.asarray(h, dtype=np.float64).copy()
+    ct = np.asarray(c_target, dtype=np.float64)
+    H, W = out.shape
+    mh, mw = H // factor, W // factor
+    for _ in range(max(1, int(iters))):
+        c_cur = out.reshape(mh, factor, mw, factor).mean(axis=(1, 3))
+        dc = c_cur - ct
+        out -= ndimage.zoom(dc, factor, order=1, mode="nearest", grid_mode=True)
+    return out
 
 
 def decode_target_t(y: torch.Tensor, sk: torch.Tensor, sc_eff: torch.Tensor,
@@ -624,14 +693,23 @@ def selftest():
     csp_diff = float(np.abs(csp_np - csp_pt).max())
     assert csp_diff < 5e-4, f"cond_sp mismatch: {csp_diff}"
 
-    # 6. World noise overlap & held-out exclusion
+    # 6. World noise overlap, decode projection, & exact rotated-footprint exclusion
     n0 = world_noise(1234, 100, 200, 256, 256, OUT_CH)
     n1 = world_noise(1234, 100 + STRIDE, 200 + STRIDE, 256, 256, OUT_CH)
     assert float(np.abs(n0[:, STRIDE:, STRIDE:] - n1[:, :WIN - STRIDE, :WIN - STRIDE]).max()) == 0.0
     assert excluded_from_training(36.10, -112.10) and not excluded_from_training(40.0, -75.0)
+    # Rotated 384x384 @ 960 m window (half-side 184.3 km) centered 200 km north of Colorado Plateau:
+    # north-up (az=0) clears cleanly, while 45-deg rotated corner (half-diag 260.7 km) penetrates and MUST be excluded!
+    test_lat = 40.0 + 200.0 / 111.32
+    assert not footprint_excluded_from_training(test_lat, -111.5, half_side_km=184.3, azimuth_deg=0.0, margin_km=5.0)
+    assert footprint_excluded_from_training(test_lat, -111.5, half_side_km=184.3, azimuth_deg=45.0, margin_km=5.0)
+    h_proj = smooth_coarse_project_np(h_test, c960, factor=COARSE_FACTOR, iters=3)
+    proj_drift = float(np.sqrt(np.mean((coarse_mean_960(h_proj) - c960) ** 2)))
+    raw_drift = float(np.sqrt(np.mean((coarse_mean_960(h_test) - c960) ** 2)))
+    assert proj_drift < 0.35 * max(raw_drift, 1e-6), f"Projection did not shrink drift: {proj_drift} vs {raw_drift}"
 
     print(f"geometry [lv30-mirror 1ch @ 960m] OK | reach={reach}<={PAD_MARGIN} | d8_80x80={d8_ms:.2f}ms | "
-          f"roundtrip_pt={err_pt:.1e}m | csp_diff={csp_diff:.1e}")
+          f"roundtrip_pt={err_pt:.1e}m | csp_diff={csp_diff:.1e} | proj_drift={raw_drift:.1f}->{proj_drift:.1f}m")
 
 
 if __name__ == "__main__":
