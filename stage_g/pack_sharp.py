@@ -430,11 +430,15 @@ def fetch_cop_tile_bare_earth(
             if chm_path is not None and chm_path.is_file():
                 chm_m = _read_chm_deg_from_file(chm_path, lat_i, lon_i, h, w)
                 dem = _apply_guarded_chm(dem, wbm, chm_m)
+            oc_src = (wbm == 1).astype(np.float32)
+            lk_src = (wbm == 2).astype(np.float32)
             return {
                 "dem": dem,
                 "wbm": wbm,
-                "oc_src": (wbm == 1).astype(np.float32),
-                "lk_src": (wbm == 2).astype(np.float32),
+                "oc_src": oc_src,
+                "lk_src": lk_src,
+                "has_oc": bool(oc_src.any()),
+                "has_lk": bool(lk_src.any()),
                 "transform": tf,
                 "crs": crs,
             }
@@ -520,26 +524,33 @@ def warp_tiles_to_laea_240(
         dem_cnt[ok] += 1.0
 
         # 2. WBM binary-split BEFORE Resampling.average (Carbon B2: ocean=1, lake=2, rivers=3 excluded!)
-        oc_src = td["oc_src"] if "oc_src" in td else (td["wbm"] == 1).astype(np.float32)
-        lk_src = td["lk_src"] if "lk_src" in td else (td["wbm"] == 2).astype(np.float32)
-        oc_buf = np.full((n, n), np.nan, dtype=np.float32)
-        lk_buf = np.full((n, n), np.nan, dtype=np.float32)
-        reproject(
-            source=oc_src, destination=oc_buf,
-            src_transform=td["transform"], src_crs=td["crs"], src_nodata=np.nan,
-            dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
-            resampling=Resampling.average,
-        )
-        reproject(
-            source=lk_src, destination=lk_buf,
-            src_transform=td["transform"], src_crs=td["crs"], src_nodata=np.nan,
-            dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
-            resampling=Resampling.average,
-        )
-        okw = np.isfinite(oc_buf) & np.isfinite(lk_buf)
-        oc_sum[okw] += np.clip(oc_buf[okw], 0.0, 1.0)
-        lk_sum[okw] += np.clip(lk_buf[okw], 0.0, 1.0)
-        wbm_cnt[okw] += 1.0
+        # Fast-path: if tile has zero ocean or zero lake pixels, skip that reproject (0.00e+00 bit-exact!)
+        has_oc = td.get("has_oc", True)
+        has_lk = td.get("has_lk", True)
+        if has_oc:
+            oc_src = td["oc_src"] if "oc_src" in td else (td["wbm"] == 1).astype(np.float32)
+            oc_buf = np.full((n, n), np.nan, dtype=np.float32)
+            reproject(
+                source=oc_src, destination=oc_buf,
+                src_transform=td["transform"], src_crs=td["crs"], src_nodata=np.nan,
+                dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
+                resampling=Resampling.average,
+            )
+            oko = np.isfinite(oc_buf)
+            oc_sum[oko] += np.clip(oc_buf[oko], 0.0, 1.0)
+        if has_lk:
+            lk_src = td["lk_src"] if "lk_src" in td else (td["wbm"] == 2).astype(np.float32)
+            lk_buf = np.full((n, n), np.nan, dtype=np.float32)
+            reproject(
+                source=lk_src, destination=lk_buf,
+                src_transform=td["transform"], src_crs=td["crs"], src_nodata=np.nan,
+                dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
+                resampling=Resampling.average,
+            )
+            okl = np.isfinite(lk_buf)
+            lk_sum[okl] += np.clip(lk_buf[okl], 0.0, 1.0)
+        # Everywhere DEM was valid on this tile, WBM is valid (0 where skipped)
+        wbm_cnt[ok] += 1.0
 
     cop_valid = dem_cnt > 0.0
     cop = np.where(cop_valid, dem_sum / np.maximum(dem_cnt, 1.0), np.nan)
@@ -1070,8 +1081,12 @@ def pack_g2_global(
     etopo_path: Path,
     cache_dir: Path,
     shard_size: int = 1024,
-    workers: int = 28,
+    workers: int = 48,
     seed: int = 202602,
+    block_start: int = 0,
+    block_end: int = 0,
+    shard_prefix: str = "shard_",
+    skip_ocean: bool = False,
 ) -> dict:
     t0 = time.time()
     out_dir = Path(out_dir)
@@ -1089,27 +1104,32 @@ def pack_g2_global(
         "family": 10**9,
         "global_le60": 10**9,
         "gt60": 10**9,
-        "ocean": int(round(n_target * 0.11)),
+        "ocean": 0 if skip_ocean else int(round(n_target * 0.11)),
     }
     ice_cap = max(1, int(math.floor(0.018 * n_target)))
 
     # Separate fast in-RAM ocean jobs from land 10x10 blocks (geographic row-major order maximizes CHM LRU hits!)
-    ocean_jobs = [j for j in jobs if j[3] == "ocean"]
+    ocean_jobs = [] if skip_ocean else [j for j in jobs if j[3] == "ocean"]
     land_jobs = [j for j in jobs if j[3] != "ocean"]
     blocks: dict[tuple[int, int], list[tuple[float, float, str, str]]] = {}
     for j in land_jobs:
         b10 = (int(math.floor(j[0] / 10.0)) * 10, int(math.floor(j[1] / 10.0)) * 10)
         blocks.setdefault(b10, []).append(j)
-    block_order = sorted(blocks.keys())
-    rng = np.random.default_rng(seed + 1)
+    all_blocks = sorted(blocks.keys())
+    b_lo = max(0, int(block_start))
+    b_hi = len(all_blocks) if int(block_end) <= 0 else min(len(all_blocks), int(block_end))
+    block_order = all_blocks[b_lo:b_hi]
+    rng = np.random.default_rng(seed + 1 + b_lo)
 
     # Check resume state
-    done_blocks_file = out_dir / ".done_global_blocks.json"
+    done_blocks_file = out_dir / f".done_global_blocks_{shard_prefix}{b_lo}_{b_hi}.json"
+    if not done_blocks_file.is_file() and (out_dir / ".done_global_blocks.json").is_file() and shard_prefix == "shard_" and b_lo == 0:
+        done_blocks_file = out_dir / ".done_global_blocks.json"
     done_blocks: set[tuple[int, int]] = set()
     if done_blocks_file.is_file():
         done_blocks = {tuple(x) for x in json.loads(done_blocks_file.read_text())}
 
-    existing_shards = sorted(out_dir.glob("shard_[0-9][0-9][0-9][0-9]"))
+    existing_shards = sorted(out_dir.glob(f"{shard_prefix}[0-9][0-9][0-9][0-9]"))
     shard_idx = len(existing_shards)
     counts = {b: 0 for b in quotas}
     ice_count = 0
@@ -1124,8 +1144,8 @@ def pack_g2_global(
                 ice_count += 1
             total_written += 1
 
-    print(f"pack_g2_global: target={n_target} | {len(land_jobs)} land ({len(block_order)} blocks) + {len(ocean_jobs)} ocean | "
-          f"resuming from {total_written} written ({shard_idx} shards)", flush=True)
+    print(f"pack_g2_global: target={n_target} | slice=[{b_lo}:{b_hi}]/{len(all_blocks)} blocks (prefix={shard_prefix}) | "
+          f"ocean={len(ocean_jobs)} | resuming from {total_written} written ({shard_idx} shards)", flush=True)
 
     buf: list[dict] = []
     tiles_fetched_total = 0
@@ -1157,7 +1177,7 @@ def pack_g2_global(
                 counts["ocean"] += 1
                 buf.append(item)
                 if len(buf) >= shard_size:
-                    _write_shard(out_dir / f"shard_{shard_idx:04d}", buf[:shard_size])
+                    _write_shard(out_dir / f"{shard_prefix}{shard_idx:04d}", buf[:shard_size])
                     total_written += shard_size
                     buf = buf[shard_size:]
                     shard_idx += 1
@@ -1225,7 +1245,7 @@ def pack_g2_global(
                 buf.append(item)
                 kept_b += 1
                 if len(buf) >= shard_size:
-                    _write_shard(out_dir / f"shard_{shard_idx:04d}", buf[:shard_size])
+                    _write_shard(out_dir / f"{shard_prefix}{shard_idx:04d}", buf[:shard_size])
                     total_written += shard_size
                     buf = buf[shard_size:]
                     shard_idx += 1
@@ -1239,7 +1259,7 @@ def pack_g2_global(
               f"tiles={tiles_fetched_total} counts={counts} ({time.time()-t0:.0f}s)", flush=True)
 
     if buf:
-        _write_shard(out_dir / f"shard_{shard_idx:04d}", buf)
+        _write_shard(out_dir / f"{shard_prefix}{shard_idx:04d}", buf)
         total_written += len(buf)
         shard_idx += 1
 
@@ -1363,76 +1383,86 @@ def pack_g2_paired_lidar(
     psd_ratios: list[float] = []
 
     with rasterio.open(etopo_path) as eds:
-        for bi, b10 in enumerate(sorted(blocks.keys())):
-            if pairs_written + len(buf) // 2 >= n_pairs:
-                break
-            bjobs = blocks[b10]
-            b_tiles: set[tuple[int, int]] = set()
-            b_chm10: set[tuple[int, int]] = set()
-            for la, lo, _ in bjobs:
-                for k in _needed_deg_tiles(la, lo, n=G.PAD_WIN, dx=G.DX):
-                    if k in usgs_tiles and k in cop_tiles:
-                        b_tiles.add(k)
-                        b_chm10.add(((k[0] // 10) * 10, (k[1] // 10) * 10))
+        etopo_mem = {"arr": eds.read(1).astype(np.float32), "transform": eds.transform, "crs": eds.crs, "nodata": eds.nodata}
+    warp_threads = min(12, max(4, os.cpu_count() or 8))
 
-            chm_paths = chm_cache.ensure_blocks(b_chm10, workers=4)
-            cop_mem: dict[tuple[int, int], dict] = {}
-            lid_mem: dict[tuple[int, int], dict] = {}
+    for bi, b10 in enumerate(sorted(blocks.keys())):
+        if pairs_written + len(buf) // 2 >= n_pairs:
+            break
+        bjobs = blocks[b10]
+        b_tiles: set[tuple[int, int]] = set()
+        b_chm10: set[tuple[int, int]] = set()
+        for la, lo, _ in bjobs:
+            for k in _needed_deg_tiles(la, lo, n=G.PAD_WIN, dx=G.DX):
+                if k in usgs_tiles and k in cop_tiles:
+                    b_tiles.add(k)
+                    b_chm10.add(((k[0] // 10) * 10, (k[1] // 10) * 10))
 
-            def _get_cop(k):
-                la_i, lo_i = k
-                c10 = ((la_i // 10) * 10, (lo_i // 10) * 10)
-                return k, fetch_cop_tile_bare_earth(cop_tiles[k], la_i, lo_i, res_mode="2s", chm_path=chm_paths.get(c10))
+        chm_paths = chm_cache.ensure_blocks(b_chm10, workers=2)
+        cop_mem: dict[tuple[int, int], dict] = {}
+        lid_mem: dict[tuple[int, int], dict] = {}
 
-            with ThreadPoolExecutor(max_workers=min(workers, max(len(b_tiles), 1))) as ex:
-                for k, res in ex.map(_get_cop, sorted(b_tiles)):
-                    if res is not None:
-                        cop_mem[k] = res
-            with ThreadPoolExecutor(max_workers=min(workers, max(len(b_tiles), 1))) as ex:
-                for k, res in ex.map(lambda kk: (kk, fetch_usgs_3dep_tile(kk[0], kk[1])), sorted(b_tiles)):
-                    if res is not None:
-                        lid_mem[k] = res
+        def _get_cop(k):
+            la_i, lo_i = k
+            c10 = ((la_i // 10) * 10, (lo_i // 10) * 10)
+            return k, fetch_cop_tile_bare_earth(cop_tiles[k], la_i, lo_i, res_mode="2s", chm_path=chm_paths.get(c10))
 
-            kept_b = 0
-            for la, lo, fam in bjobs:
+        with ThreadPoolExecutor(max_workers=min(workers, max(len(b_tiles), 1))) as ex:
+            for k, res in ex.map(_get_cop, sorted(b_tiles)):
+                if res is not None:
+                    cop_mem[k] = res
+        with ThreadPoolExecutor(max_workers=min(workers, max(len(b_tiles), 1))) as ex:
+            for k, res in ex.map(lambda kk: (kk, fetch_usgs_3dep_tile(kk[0], kk[1])), sorted(b_tiles)):
+                if res is not None:
+                    lid_mem[k] = res
+
+        def _warp_pair(job):
+            la, lo, fam = job
+            cres = warp_tiles_to_laea_240(cop_mem, etopo_mem, la, lo, n=G.PAD_WIN)
+            if cres is None:
+                return None
+            h_cop, sea, lake = cres
+            if float((sea >= 0.5).mean()) >= 0.85:
+                return None
+            h_lid = warp_lidar_to_laea_240(lid_mem, la, lo, n=G.PAD_WIN)
+            if h_lid is None:
+                return None
+            if (sea >= 0.5).any():
+                h_lid = np.where(sea >= 0.5, h_cop, h_lid)
+            diff_std = float(np.std((h_lid - h_cop)[sea < 0.5]))
+            if diff_std > 60.0:
+                return None
+            r_p = EX2._radial_psd_and_fft_corr(h_cop[32:288, 32:288], h_lid[32:288, 32:288])["psd_048_070_ratio"]
+            return (
+                _pack_one_window_dict(h_lid, sea, lake, la, lo, fam, "paired_lidar", source_is_lidar=1.0, is_paired=True),
+                _pack_one_window_dict(h_cop, sea, lake, la, lo, fam, "paired_cop", source_is_lidar=0.0, is_paired=True),
+                r_p,
+            )
+
+        kept_b = 0
+        with ThreadPoolExecutor(max_workers=warp_threads) as ex:
+            for out_p in ex.map(_warp_pair, bjobs):
+                if out_p is None:
+                    continue
                 if pairs_written + len(buf) // 2 >= n_pairs:
                     break
-                cres = warp_tiles_to_laea_240(cop_mem, eds, la, lo, n=G.PAD_WIN)
-                if cres is None:
-                    continue
-                h_cop, sea, lake = cres
-                if float((sea >= 0.5).mean()) >= 0.85:
-                    continue
-                h_lid = warp_lidar_to_laea_240(lid_mem, la, lo, n=G.PAD_WIN)
-                if h_lid is None:
-                    continue
-                # Match ocean bathymetry on coastal pixels so sea pixels are identical across the pair
-                if (sea >= 0.5).any():
-                    h_lid = np.where(sea >= 0.5, h_cop, h_lid)
-
-                # Sanity check: reject gross datum/tile corruption (std diff > 60 m)
-                diff_std = float(np.std((h_lid - h_cop)[sea < 0.5]))
-                if diff_std > 60.0:
-                    continue
+                it_l, it_c, r_p = out_p
                 if len(psd_ratios) < 200:
-                    r_p = EX2._radial_psd_and_fft_corr(h_cop[32:288, 32:288], h_lid[32:288, 32:288])["psd_048_070_ratio"]
                     psd_ratios.append(r_p)
-
-                buf.append(_pack_one_window_dict(h_lid, sea, lake, la, lo, fam, "paired_lidar", source_is_lidar=1.0, is_paired=True))
-                buf.append(_pack_one_window_dict(h_cop, sea, lake, la, lo, fam, "paired_cop", source_is_lidar=0.0, is_paired=True))
+                buf.append(it_l)
+                buf.append(it_c)
                 kept_b += 1
-
                 if len(buf) >= shard_size:
                     _write_shard(out_dir / f"shard_pair_{shard_idx:04d}", buf[:shard_size])
                     pairs_written += shard_size // 2
                     buf = buf[shard_size:]
                     shard_idx += 1
 
-            del cop_mem, lid_mem
-            chm_cache.release_except(set())
-            gc.collect()
-            print(f"  [pair block {bi+1:2d}/{len(blocks)} {b10}] kept_pairs={kept_b:3d} total_pairs={pairs_written+len(buf)//2}/{n_pairs} "
-                  f"({time.time()-t0:.0f}s)", flush=True)
+        del cop_mem, lid_mem
+        chm_cache.release_except(set())
+        gc.collect()
+        print(f"  [pair block {bi+1:2d}/{len(blocks)} {b10}] kept_pairs={kept_b:3d} total_pairs={pairs_written+len(buf)//2}/{n_pairs} "
+              f"({time.time()-t0:.0f}s)", flush=True)
 
     if buf:
         _write_shard(out_dir / f"shard_pair_{shard_idx:04d}", buf)
@@ -1738,8 +1768,12 @@ def main():
     ap.add_argument("--n", type=int, default=30000)
     ap.add_argument("--n-pairs", type=int, default=1600)
     ap.add_argument("--shard-size", type=int, default=1024)
-    ap.add_argument("--workers", type=int, default=28)
+    ap.add_argument("--workers", type=int, default=48)
     ap.add_argument("--seed", type=int, default=202602)
+    ap.add_argument("--block-start", type=int, default=0)
+    ap.add_argument("--block-end", type=int, default=0)
+    ap.add_argument("--shard-prefix", default="shard_")
+    ap.add_argument("--skip-ocean", action="store_true")
     a = ap.parse_args()
 
     if a.selftest:
@@ -1752,7 +1786,9 @@ def main():
         build_exam240_v2(out_dir / "exam240_v2_fixture.npz", etopo_p, cache_dir, workers=a.workers)
     if a.pack_g2_global:
         pack_g2_global(out_dir / "g2_pack_v2", n_target=a.n, etopo_path=etopo_p, cache_dir=cache_dir,
-                       shard_size=a.shard_size, workers=a.workers, seed=a.seed)
+                       shard_size=a.shard_size, workers=a.workers, seed=a.seed,
+                       block_start=a.block_start, block_end=a.block_end,
+                       shard_prefix=a.shard_prefix, skip_ocean=a.skip_ocean)
     if a.pack_g2_paired_lidar:
         pack_g2_paired_lidar(out_dir / "g2_pack_v2", n_pairs=a.n_pairs, etopo_path=etopo_p, cache_dir=cache_dir,
                              shard_size=a.shard_size, workers=a.workers, seed=a.seed + 100)
