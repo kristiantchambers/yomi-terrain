@@ -417,7 +417,8 @@ def distill(args):
                 xb = N.denoise_g2(run_s, zb * N.SMAX, s_max, b["csp_pad"][:, :, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s], cv).float()
             l_ov = (xa[:, :, dy_s:, dx_s:].detach() - xb[:, :, :-dy_s, :-dx_s]).pow(2).mean()
 
-        loss_g = loss_dmd + args.w_gan * loss_gan + args.w_anc * loss_anc + 0.06 * l_spec + 0.06 * l_nyq + 0.05 * l_ov
+        gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
+        loss_g = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + 0.06 * l_spec + 0.06 * l_nyq + 0.05 * l_ov
         assert torch.isfinite(loss_g), f"Non-finite G1 Phase B loss at g={g_done}"
 
         opt_g.zero_grad(set_to_none=True)
@@ -427,7 +428,7 @@ def distill(args):
 
         with torch.no_grad():
             for pe, ps in zip(student_ema.parameters(), student.parameters()):
-                pe.lerp_(ps, 0.01)
+                pe.lerp_(ps, 0.005)
 
         g_done += 1
         hist["dmd"].append(float(loss_dmd.detach()))
@@ -487,10 +488,10 @@ def main():
     ap.add_argument("--ttur", type=int, default=5)
     ap.add_argument("--bs-ect", type=int, default=32)
     ap.add_argument("--bs-b", type=int, default=16)
-    ap.add_argument("--lr-ect", type=float, default=5e-5)
-    ap.add_argument("--lr-g", type=float, default=1e-5)
-    ap.add_argument("--lr-fake", type=float, default=2e-5)
-    ap.add_argument("--lr-disc", type=float, default=2e-5)
+    ap.add_argument("--lr-ect", type=float, default=1e-4)
+    ap.add_argument("--lr-g", type=float, default=1e-4)
+    ap.add_argument("--lr-fake", type=float, default=2e-4)
+    ap.add_argument("--lr-disc", type=float, default=2e-4)
     ap.add_argument("--w-gan", type=float, default=0.025)
     ap.add_argument("--w-anc", type=float, default=0.05)
     ap.add_argument("--sketch-prob", type=float, default=0.50)
