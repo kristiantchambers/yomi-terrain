@@ -167,7 +167,7 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, a
             "hp_ratio_med", "hp_within_20", "band0_ratio_med", "band0_within_10",
             "psd_048_070_med", "plan_mean_drift_med_m", "hs_corr_med", "hs_corr_7km_med",
             "rdg_ge4km_drawn_vs_truth_pct", "patch_kid", "struct_kid",
-            "coherence_drawn_vs_truth", "flood_pit_gt10m_pct_drawn_vs_truth",
+            "coherence_drawn_vs_truth", "soft_sink_m_drawn_vs_truth", "flood_pit_gt10m_pct_drawn_vs_truth",
         )},
         "nk_hydro": rep.get("below_60_nonkarst_hydro"),
         "above_60": {k: a60.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "struct_kid", "flood_pit_gt10m_pct_drawn_vs_truth")},
@@ -530,15 +530,15 @@ def distill(args):
             fmid_r_dm = fr_dm[-1].detach().float()
             fmid_f_dm = f_dm_feats[-1].detach().float()
             h_gen_det = G.decode_targets_t(x_gen_det, b["pm"], b["ps"], spread_told=b["st"], strength_s=b["s"])
-            dg_r = dem_disc.dem_features(b["h"]).detach()
-            dg_f = dem_disc.dem_features(h_gen_det).detach()
+            dg_r = dem_disc.dem_features(b["h"], b["sea"]).detach()
+            dg_f = dem_disc.dem_features(h_gen_det, b["sea"]).detach()
 
         l_r3 = O.r3gan_d_loss(disc_head, fr, ff, gamma_r12=0.5, eps_std=0.05)
-        l_dem = O.r3gan_d_loss(lambda xs: [dem_disc(xs[0])], [dg_r], [dg_f], gamma_r12=0.5, eps_std=0.05)
+        l_dem = O.r3gan_d_loss(lambda xs: dem_disc(xs[0]), [dg_r], [dg_f], gamma_r12=0.5, eps_std=0.05)
         dr_bce = bce_head(fmid_r_dm)
         df_bce = bce_head(fmid_f_dm)
         l_bce = bce_head.bce_d_loss(dr_bce, df_bce)
-        d_tot = l_r3 + 0.5 * l_dem + l_bce
+        d_tot = l_r3 + 0.75 * l_dem + l_bce
 
         opt_disc.zero_grad(set_to_none=True)
         d_tot.backward()
@@ -566,7 +566,7 @@ def distill(args):
         save_ckpt(wait_sync=True)
         return
 
-    hist: dict[str, list[float]] = {k: [] for k in ("dmd", "gan", "anc", "sp", "spec", "nyq", "ov", "wjs_std", "f_loss", "d_r3", "d_bce", "ms")}
+    hist: dict[str, list[float]] = {k: [] for k in ("dmd", "gan", "anc", "sp", "spec", "nyq", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce", "ms")}
     while g_done < args.g_steps:
         if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
             stop_for_time = True
@@ -616,14 +616,14 @@ def distill(args):
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
                 _, fr_g = N.denoise_g2(fake_net, y + s_g.view(bs, 1, 1, 1) * zg, s_g, csp, cv, return_feats=True)
             lr_g = [l.detach() for l in disc_head([f.float() for f in fr_g])]
-            lr_dem = dem_disc(dem_disc.dem_features(b["h"])).detach()
+            lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(b["h"], b["sea"]))]
 
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
             _, fg_g = N.denoise_g2(fake_net, x_gen + s_g.view(bs, 1, 1, 1) * zg, s_g, csp, cv, return_feats=True)
         lf_g = disc_head([f.float() for f in fg_g])
         h_gen = G.decode_targets_t(x_gen, b["pm"], b["ps"], spread_told=b["st"], strength_s=b["s"])
-        lf_dem = dem_disc(dem_disc.dem_features(h_gen))
-        loss_gan = O.r3gan_g_loss(lr_g, lf_g) + 0.75 * O.r3gan_g_loss([lr_dem], [lf_dem])
+        lf_dem = dem_disc(dem_disc.dem_features(h_gen, b["sea"]))
+        loss_gan = O.r3gan_g_loss(lr_g, lf_g) + 1.0 * O.r3gan_g_loss(lr_dem, lf_dem)
 
         # 3) Clean EMA ECT anchor tether (evaluated at exact matching step & input)
         with torch.no_grad():
@@ -680,6 +680,7 @@ def distill(args):
         hist["wjs_std"].append(float(w_js.std()))
         hist["f_loss"].append(last_d["f_loss"])
         hist["d_r3"].append(last_d["d_r3"])
+        hist["d_dem"].append(last_d["d_dem"])
         hist["d_bce"].append(last_d["d_bce"])
         hist["ms"].append((time.perf_counter() - t0) * 1e3)
 

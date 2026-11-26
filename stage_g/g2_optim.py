@@ -136,33 +136,56 @@ class MultiScaleDiscHead(nn.Module):
 
 
 class DemGradDiscHead(nn.Module):
-    """Lightweight spectral-normed patch discriminator on decoded DEM [h_hp, sobel_x, sobel_y, lap]."""
+    """2-scale spectral-normed patch discriminator on log-compressed DEM derivatives.
+
+    Uses `asinh(· / 5.0)` + `log1p(slope/2, |lap|/2)` so 2 m vs 10 m flat-floor grain on deserts,
+    alluvial valleys, and mesas has the same crisp contrast as 300 m alpine cliffs.
+    """
 
     def __init__(self, hidden: int = 64):
         super().__init__()
-        self.net = nn.Sequential(
-            spectral_norm(nn.Conv2d(4, hidden, 3, stride=2, padding=1, padding_mode="replicate")),
+        self.stem = nn.Sequential(
+            spectral_norm(nn.Conv2d(6, hidden, 3, stride=2, padding=1, padding_mode="replicate")),
             nn.LeakyReLU(0.2, inplace=True),
             spectral_norm(nn.Conv2d(hidden, hidden * 2, 3, stride=2, padding=1, padding_mode="replicate")),
             nn.LeakyReLU(0.2, inplace=True),
+        )
+        self.head_fine = spectral_norm(nn.Conv2d(hidden * 2, 1, 3, padding=1, padding_mode="replicate"))
+        self.down = nn.Sequential(
             spectral_norm(nn.Conv2d(hidden * 2, hidden * 2, 3, stride=2, padding=1, padding_mode="replicate")),
             nn.LeakyReLU(0.2, inplace=True),
-            spectral_norm(nn.Conv2d(hidden * 2, 1, 3, padding=1, padding_mode="replicate")),
+            spectral_norm(nn.Conv2d(hidden * 2, hidden * 2, 3, stride=2, padding=1, padding_mode="replicate")),
+            nn.LeakyReLU(0.2, inplace=True),
         )
+        self.head_coarse = spectral_norm(nn.Conv2d(hidden * 2, 1, 3, padding=1, padding_mode="replicate"))
 
     @staticmethod
-    def dem_features(h: torch.Tensor) -> torch.Tensor:
-        """Build 4-channel normalized terrain derivatives [B, 4, H, W] from elevation metres [B, H, W]."""
+    def dem_features(h: torch.Tensor, sea_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Build 6-channel log-compressed terrain derivatives [B, 6, H, W] from elevation metres [B, H, W]."""
         hf = h.float()
         hp = hf - G.gauss_t(hf, 4.0)
         p = F.pad(hf[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
         gx = 0.5 * (p[:, 1:-1, 2:] - p[:, 1:-1, :-2])
         gy = 0.5 * (p[:, 2:, 1:-1] - p[:, :-2, 1:-1])
         lap = p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2] + p[:, 1:-1, 2:] - 4.0 * hf
-        return torch.stack([hp, gx, gy, lap], dim=1) / 50.0
+        sl = torch.sqrt(gx * gx + gy * gy + 1e-6)
+        feats = torch.stack([
+            torch.arcsinh(hp / 5.0),
+            torch.arcsinh(gx / 5.0),
+            torch.arcsinh(gy / 5.0),
+            torch.arcsinh(lap / 5.0),
+            torch.log1p(sl / 2.0),
+            torch.log1p(lap.abs() / 2.0),
+        ], dim=1)
+        if sea_mask is not None:
+            land = (1.0 - sea_mask.float()).clamp(0.0, 1.0)[:, None]
+            feats = feats * land
+        return feats
 
-    def forward(self, feats_4ch: torch.Tensor) -> torch.Tensor:
-        return self.net(feats_4ch.float())
+    def forward(self, feats_6ch: torch.Tensor) -> list[torch.Tensor]:
+        h_fine = self.stem(feats_6ch.float())
+        h_coarse = self.down(h_fine)
+        return [self.head_fine(h_fine), self.head_coarse(h_coarse)]
 
 
 class FDistillBCEHead(nn.Module):
@@ -381,7 +404,7 @@ def selftest():
         + spectral_6band_loss(hg, hr, sea)
         + nyquist_sharpness_loss(hg, hr, sea)
         + overlap_consistency_loss(hg, hg.detach(), 16, 16)
-        + dem_disc(dem_disc.dem_features(hg)).mean() * 0.01
+        + sum(o.mean() for o in dem_disc(dem_disc.dem_features(hg, sea))) * 0.01
     )
     phys.backward()
     assert hg.grad is not None and torch.isfinite(hg.grad).all()
