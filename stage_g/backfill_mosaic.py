@@ -199,8 +199,8 @@ def _download_file(url: str, dest: Path, connections: int = 8) -> bool:
     return False
 
 
-def _load_meta_block_4500(chm_path: Path, lat10: int, lon10: int) -> np.ndarray:
-    """Downsample a 10x10 deg Meta CHM tile (40000x40000 uint16 cm) to 4500x4500 float32 metres."""
+def _load_meta_block(chm_path: Path, lat10: int, lon10: int, ppd: int = PPD) -> np.ndarray:
+    """Downsample a 10x10 deg Meta CHM tile (40000x40000 uint16 cm) to (10*ppd)x(10*ppd) float32 metres."""
     with rasterio.Env(GDAL_NUM_THREADS="ALL_CPUS"):
         with rasterio.open(chm_path) as src:
             b = src.bounds
@@ -211,11 +211,11 @@ def _load_meta_block_4500(chm_path: Path, lat10: int, lon10: int) -> np.ndarray:
                 and abs(b.top - (lat10 + 10)) < 1e-3
             )
             if exact_box:
-                arr = src.read(1, out_shape=(10 * PPD, 10 * PPD), resampling=Resampling.average).astype(np.float32)
+                arr = src.read(1, out_shape=(10 * ppd, 10 * ppd), resampling=Resampling.average).astype(np.float32)
                 arr *= 0.01
                 return arr
-            dst = np.full((10 * PPD, 10 * PPD), np.nan, dtype=np.float32)
-            dst_tf = from_origin(float(lon10), float(lat10 + 10), 1.0 / PPD, 1.0 / PPD)
+            dst = np.full((10 * ppd, 10 * ppd), np.nan, dtype=np.float32)
+            dst_tf = from_origin(float(lon10), float(lat10 + 10), 1.0 / ppd, 1.0 / ppd)
             reproject(
                 source=rasterio.band(src, 1),
                 destination=dst,
@@ -232,12 +232,12 @@ def _load_meta_block_4500(chm_path: Path, lat10: int, lon10: int) -> np.ndarray:
             return dst
 
 
-def _fetch_cop_450(tile_name: str, retries: int = 4) -> np.ndarray | None:
+def _fetch_cop(tile_name: str, ppd: int = PPD, retries: int = 4) -> np.ndarray | None:
     url = COP_COG_URL.format(n=tile_name)
     for attempt in range(retries):
         try:
             with rasterio.open(url) as src:
-                arr = src.read(1, out_shape=(PPD, PPD), resampling=Resampling.average).astype(np.float32)
+                arr = src.read(1, out_shape=(ppd, ppd), resampling=Resampling.average).astype(np.float32)
                 nod = src.nodata
                 if nod is not None and np.isfinite(nod):
                     arr = np.where(arr == nod, np.nan, arr)
@@ -265,9 +265,9 @@ def _existing_tiles_mask(mosaic_path: Path) -> set[tuple[int, int]]:
     return present
 
 
-def _create_empty_mosaic(path: Path):
-    H = (LAT_MAX - LAT_MIN) * PPD
-    W = (LON_MAX - LON_MIN) * PPD
+def _create_empty_mosaic(path: Path, ppd: int = PPD):
+    H = (LAT_MAX - LAT_MIN) * ppd
+    W = (LON_MAX - LON_MIN) * ppd
     profile = {
         "driver": "GTiff",
         "height": H,
@@ -275,7 +275,7 @@ def _create_empty_mosaic(path: Path):
         "count": 1,
         "dtype": "int16",
         "crs": "EPSG:4326",
-        "transform": from_origin(LON_MIN, LAT_MAX, 1.0 / PPD, 1.0 / PPD),
+        "transform": from_origin(LON_MIN, LAT_MAX, 1.0 / ppd, 1.0 / ppd),
         "nodata": NODATA,
         "tiled": True,
         "blockxsize": 256,
@@ -290,6 +290,7 @@ def _create_empty_mosaic(path: Path):
     with rasterio.open(path, "w", **profile) as dst:
         dst.update_tags(
             SCALE_M="1.0",
+            PPD=str(ppd),
             SOURCE="copernicus-glo30-aws+meta-chm",
             BARE_EARTH="meta-canopy-curve-v1-coastal-guarded",
         )
@@ -311,6 +312,7 @@ def _apply_canopy_and_quantize(cop: np.ndarray, chm_1deg: np.ndarray | None) -> 
 def build_or_backfill(
     out_path: Path,
     base_mosaic: Path | None = None,
+    ppd: int = PPD,
     cop_workers: int = 16,
     resume: bool = True,
     limit_blocks: int = 0,
@@ -330,12 +332,43 @@ def build_or_backfill(
     out_path = Path(out_path)
     if not out_path.exists():
         if base_mosaic is not None and Path(base_mosaic).is_file():
-            print(f"Copying base mosaic {base_mosaic} -> {out_path}...", flush=True)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(base_mosaic, out_path)
+            with rasterio.open(base_mosaic) as bsrc:
+                same_grid = (bsrc.height == (LAT_MAX - LAT_MIN) * ppd and bsrc.width == (LON_MAX - LON_MIN) * ppd)
+            if same_grid:
+                print(f"Copying base mosaic {base_mosaic} -> {out_path}...", flush=True)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(base_mosaic, out_path)
+            else:
+                print(f"Resampling base mosaic {base_mosaic} -> {out_path} at ppd={ppd}...", flush=True)
+                _create_empty_mosaic(out_path, ppd=ppd)
+                with rasterio.open(base_mosaic) as bsrc, rasterio.open(out_path, "r+") as dst:
+                    # Resample in 10-deg latitude bands so RAM stays small and coastal nodata stays exact
+                    for lat_hi in range(LAT_MAX, LAT_MIN, -10):
+                        lat_lo = max(LAT_MIN, lat_hi - 10)
+                        h_band = (lat_hi - lat_lo) * ppd
+                        w_band = (LON_MAX - LON_MIN) * ppd
+                        r0 = (LAT_MAX - lat_hi) * ppd
+                        dst_arr = np.full((h_band, w_band), np.nan, dtype=np.float32)
+                        dst_tf = from_origin(float(LON_MIN), float(lat_hi), 1.0 / ppd, 1.0 / ppd)
+                        reproject(
+                            source=rasterio.band(bsrc, 1),
+                            destination=dst_arr,
+                            src_transform=bsrc.transform,
+                            src_crs=bsrc.crs,
+                            src_nodata=bsrc.nodata,
+                            dst_transform=dst_tf,
+                            dst_crs="EPSG:4326",
+                            dst_nodata=np.nan,
+                            resampling=Resampling.average,
+                            num_threads=os.cpu_count() or 4,
+                        )
+                        bad = ~np.isfinite(dst_arr)
+                        q = np.clip(np.rint(np.nan_to_num(dst_arr)), -32000, 32000).astype(np.int16)
+                        q[bad] = NODATA
+                        dst.write(q, 1, window=Window(0, r0, w_band, h_band))
         else:
-            print(f"Creating fresh global sparse ZSTD mosaic at {out_path}...", flush=True)
-            _create_empty_mosaic(out_path)
+            print(f"Creating fresh global sparse ZSTD mosaic at {out_path} (ppd={ppd})...", flush=True)
+            _create_empty_mosaic(out_path, ppd=ppd)
 
     print("Listing Copernicus GLO-30 tiles and Meta CHM 10-deg tiles from AWS S3...", flush=True)
     cop_tiles = list_cop_tiles()
@@ -347,6 +380,7 @@ def build_or_backfill(
     missing = {ll: n for ll, n in cop_tiles.items() if ll not in present}
     print(
         json.dumps({
+            "ppd": ppd,
             "cop_total_in_bounds": len(cop_tiles),
             "already_present": len(present),
             "missing_to_fill": len(missing),
@@ -404,7 +438,7 @@ def build_or_backfill(
                             chm_grid = None
                             if chm_file is not None:
                                 try:
-                                    chm_grid = _load_meta_block_4500(chm_file, lat10, lon10)
+                                    chm_grid = _load_meta_block(chm_file, lat10, lon10, ppd=ppd)
                                 except Exception as e:
                                     print(f"  WARN: Meta CHM read failed for {chm_file.name}: {e}", flush=True)
                                 finally:
@@ -413,7 +447,7 @@ def build_or_backfill(
                             # 2) Fetch all missing Copernicus 1-deg COG overviews in this 10-deg block in parallel
                             fetched: dict[tuple[int, int], np.ndarray | None] = {}
                             with ThreadPoolExecutor(max_workers=cop_workers) as ex:
-                                futs = {ex.submit(_fetch_cop_450, name): (la, lo) for la, lo, name in tile_jobs}
+                                futs = {ex.submit(_fetch_cop, name, ppd): (la, lo) for la, lo, name in tile_jobs}
                                 for fut in as_completed(futs):
                                     fetched[futs[fut]] = fut.result()
 
@@ -426,13 +460,13 @@ def build_or_backfill(
                                     continue
                                 chm_sub = None
                                 if chm_grid is not None:
-                                    r0 = (lat10 + 10 - (la + 1)) * PPD
-                                    c0 = (lo - lon10) * PPD
-                                    chm_sub = chm_grid[r0:r0 + PPD, c0:c0 + PPD]
+                                    r0 = (lat10 + 10 - (la + 1)) * ppd
+                                    c0 = (lo - lon10) * ppd
+                                    chm_sub = chm_grid[r0:r0 + ppd, c0:c0 + ppd]
                                 q = _apply_canopy_and_quantize(cop, chm_sub)
-                                row0 = (LAT_MAX - (la + 1)) * PPD
-                                col0 = (lo - LON_MIN) * PPD
-                                dst.write(q, 1, window=Window(col0, row0, PPD, PPD))
+                                row0 = (LAT_MAX - (la + 1)) * ppd
+                                col0 = (lo - LON_MIN) * ppd
+                                dst.write(q, 1, window=Window(col0, row0, ppd, ppd))
                                 written += 1
                                 blk_ok += 1
 
@@ -503,7 +537,7 @@ def selftest():
         ]
         with rasterio.open(out_tif, "r+") as dst:
             for la, lo, name in targets:
-                cop = _fetch_cop_450(name)
+                cop = _fetch_cop(name, ppd=PPD)
                 assert cop is not None and cop.shape == (PPD, PPD), f"Failed to fetch {name}"
                 # Synthetic 20 m canopy over land & 20 m spurious canopy over sea=0 to test coastal guard
                 syn_chm = np.full((PPD, PPD), 20.0, dtype=np.float32)
@@ -535,6 +569,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", default="")
     ap.add_argument("--base-mosaic", default="")
+    ap.add_argument("--ppd", type=int, default=PPD, help="Pixels per degree (450=~240m, 120=~926m for G1)")
     ap.add_argument("--cop-workers", type=int, default=16)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--limit-blocks", type=int, default=0)
@@ -551,6 +586,7 @@ def main():
         build_or_backfill(
             out_path=Path(a.out),
             base_mosaic=Path(a.base_mosaic) if a.base_mosaic else None,
+            ppd=a.ppd,
             cop_workers=a.cop_workers,
             resume=a.resume,
             limit_blocks=a.limit_blocks,

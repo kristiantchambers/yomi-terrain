@@ -116,7 +116,8 @@ class LevelG2UNet(nn.Module):
     def __init__(self, cin: int = G.SPATIAL_IN, cout: int = G.OUT_CH, cond_dim: int = G.COND_DIM,
                  ch: tuple[int, ...] = (48, 96, 192, 256, 384),
                  blocks: tuple[int, ...] | int = (2, 2, 2, 3, 3),
-                 td: int = 192, l3_attn: bool = True):
+                 td: int = 192, l3_attn: bool = True,
+                 sp_slice: tuple[int, int] = G.SP_SLICE):
         super().__init__()
         b_list = [blocks] * len(ch) if isinstance(blocks, int) else list(blocks)
         if len(b_list) != len(ch):
@@ -129,7 +130,8 @@ class LevelG2UNet(nn.Module):
         self.blocks = b_list
         self.td = int(td)
         self.l3_attn = bool(l3_attn)
-        sp_ch = G.SP_SLICE[1] - G.SP_SLICE[0]
+        self.sp_slice = (int(sp_slice[0]), int(sp_slice[1]))
+        sp_ch = self.sp_slice[1] - self.sp_slice[0]
 
         self.temb = nn.Sequential(nn.Linear(td, td), nn.SiLU(), nn.Linear(td, td))
         self.cemb = nn.Sequential(nn.Linear(cond_dim, td), nn.SiLU(), nn.Linear(td, td))
@@ -185,7 +187,7 @@ class LevelG2UNet(nn.Module):
         return te + self.cemb(cond_vec)
 
     def forward_with_emb(self, x: torch.Tensor, te: torch.Tensor, return_feats: bool = False):
-        sp0 = x[:, G.SP_SLICE[0]:G.SP_SLICE[1]]
+        sp0 = x[:, self.sp_slice[0]:self.sp_slice[1]]
         sps = [sp0]
         for _ in range(len(self.down) - 1):
             sps.append(F.avg_pool2d(sps[-1], 2))
@@ -258,6 +260,7 @@ def build_g2_net(meta: dict | None = None) -> LevelG2UNet:
         blocks=tuple(m.get("blocks", (2, 2, 2, 3, 3))),
         td=int(m.get("td", 192)),
         l3_attn=bool(m.get("l3_attn", True)),
+        sp_slice=tuple(m.get("sp_slice", G.SP_SLICE)),
     )
 
 
