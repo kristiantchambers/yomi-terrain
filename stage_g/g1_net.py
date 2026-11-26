@@ -156,7 +156,7 @@ def synthesize_g1_tiled(
         sl = slice(pad_margin, pad_margin + G1.WIN)
         csp_t = torch.from_numpy(csp_pad[:, sl, sl])[None].to(dev)
         z_t = torch.from_numpy(G.world_noise(seed, 0, 0, G1.WIN, G1.WIN, G1.OUT_CH))[None].to(dev)
-        y = N.sample_g2(net, z_t, csp_t, cv_t, steps=steps, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)
+        y = N.sample_g2(net, csp_t, cv_t, steps=steps, noise=z_t, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)
         return G1.decode_target_np(y[0].cpu().numpy(), sk_pad[sl, sl], sc_pad[sl, sl], scale_meta).astype(np.float32)
 
     ys = list(range(0, max(1, H_out - G1.WIN + 1), G1.STRIDE))
@@ -177,7 +177,7 @@ def synthesize_g1_tiled(
         pr0, pc0 = r0 + pad_margin, c0 + pad_margin
         csp_t = torch.from_numpy(csp_pad[:, pr0:pr0 + G1.WIN, pc0:pc0 + G1.WIN])[None].to(dev)
         z_t = torch.from_numpy(G.world_noise(seed, r0, c0, G1.WIN, G1.WIN, G1.OUT_CH))[None].to(dev)
-        y = N.sample_g2(net, z_t, csp_t, cv_t, steps=steps, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)
+        y = N.sample_g2(net, csp_t, cv_t, steps=steps, noise=z_t, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)
         h_tile = G1.decode_target_np(
             y[0].cpu().numpy(),
             sk_pad[pr0:pr0 + G1.WIN, pc0:pc0 + G1.WIN],
