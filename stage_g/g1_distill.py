@@ -67,7 +67,7 @@ def distill(args):
         args.speed = "eager"
         args.amp = False
 
-    dev = T2._pick_device()
+    dev = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
     if dev.type == "cuda":
         torch.backends.cudnn.benchmark = True
         torch.backends.cuda.matmul.allow_tf32 = True
