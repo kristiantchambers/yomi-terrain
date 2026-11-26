@@ -234,10 +234,11 @@ def default_arch_meta(dry_run: bool = False, scale_meta: dict | None = None) -> 
     sc = {**G.DEFAULT_SCALE_META, **(scale_meta or {})}
     base = {
         "arch": "level_v2",
-        "recipe": "lv30_mirror_1ch",
+        "recipe": "g2_v2_sharp_lake_lidar",
         "plan_dx": G.PLAN_DX,
         "coarse_factor": G.COARSE_FACTOR,
         "spatial_in": G.SPATIAL_IN,
+        "sp_slice": list(G.SP_SLICE),
         "out_ch": G.OUT_CH,
         "cond_dim": G.COND_DIM,
         "hp_cells": G.HP_CELLS,
@@ -252,16 +253,47 @@ def default_arch_meta(dry_run: bool = False, scale_meta: dict | None = None) -> 
 
 def build_g2_net(meta: dict | None = None) -> LevelG2UNet:
     m = dict(meta or {})
+    cin = int(m.get("spatial_in", G.SPATIAL_IN))
+    default_slice = (4, cin) if cin in (8, 10) else G.SP_SLICE
     return LevelG2UNet(
-        cin=int(m.get("spatial_in", G.SPATIAL_IN)),
+        cin=cin,
         cout=int(m.get("out_ch", G.OUT_CH)),
         cond_dim=int(m.get("cond_dim", G.COND_DIM)),
         ch=tuple(m.get("ch", (48, 96, 192, 256, 384))),
         blocks=tuple(m.get("blocks", (2, 2, 2, 3, 3))),
         td=int(m.get("td", 192)),
         l3_attn=bool(m.get("l3_attn", True)),
-        sp_slice=tuple(m.get("sp_slice", G.SP_SLICE)),
+        sp_slice=tuple(m.get("sp_slice", default_slice)),
     )
+
+
+def adapt_state_dict_for_warmstart(sd: dict[str, torch.Tensor], net: nn.Module, zero_cond_slots: tuple[int, ...] = (0, 1)) -> dict[str, torch.Tensor]:
+    """Zero-pad new spatial/FiLM input channels (e.g. 8-ch G2 v4 -> 10-ch G2 v2) and zero repurposed cond_vec slots."""
+    tgt_sd = net.state_dict()
+    out = {}
+    for k, t_w in tgt_sd.items():
+        if k not in sd:
+            out[k] = t_w.clone()
+            continue
+        s_w = sd[k].to(dtype=t_w.dtype, device=t_w.device)
+        if s_w.shape == t_w.shape:
+            w = s_w.clone()
+            if k == "cemb.0.weight" and zero_cond_slots:
+                for col in zero_cond_slots:
+                    if col < w.shape[1]:
+                        w[:, col] = 0.0
+            out[k] = w
+        elif s_w.ndim == 4 and t_w.ndim == 4 and s_w.shape[0] == t_w.shape[0] and s_w.shape[2:] == t_w.shape[2:] and s_w.shape[1] < t_w.shape[1]:
+            w = torch.zeros_like(t_w)
+            w[:, :s_w.shape[1]] = s_w
+            out[k] = w
+        elif s_w.ndim == 2 and t_w.ndim == 2 and s_w.shape[0] == t_w.shape[0] and s_w.shape[1] < t_w.shape[1]:
+            w = torch.zeros_like(t_w)
+            w[:, :s_w.shape[1]] = s_w
+            out[k] = w
+        else:
+            raise ValueError(f"Incompatible warm-start shape for {k}: src={tuple(s_w.shape)} dst={tuple(t_w.shape)}")
+    return out
 
 
 def extract_scale_meta(meta: dict | None) -> dict:
@@ -275,6 +307,9 @@ def load_g2_from_ckpt(ckpt_path: Path | str, dev: torch.device | str = "cpu") ->
     w = sd["ema"] if (isinstance(sd, dict) and "ema" in sd and isinstance(sd["ema"], dict) and "inp.weight" in sd["ema"]) else (
         sd["net"] if (isinstance(sd, dict) and "net" in sd) else sd
     )
+    w = {k.replace("_orig_mod.", ""): v for k, v in w.items()}
+    if "inp.weight" in w and "spatial_in" not in meta:
+        meta["spatial_in"] = int(w["inp.weight"].shape[1])
     meta.setdefault("arch", "level_v2")
     net = build_g2_net(meta).to(dev).eval()
     net.load_state_dict(w)
@@ -292,6 +327,8 @@ def prepare_canvas_cond(
     blur_s: float = 0.0,
     drain_keep: bool = True,
     apply_blur: bool = False,
+    lake_240: np.ndarray | None = None,
+    lake_keep: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """From coarse 960 m (M, M) grid `c960` and `sea_c`, build 240 m (4M, 4M) `(sk, sc_eff, cond_sp)`."""
     c_in = np.asarray(c960, dtype=np.float64)
@@ -302,9 +339,11 @@ def prepare_canvas_cond(
     dr_c = G.log_area960(c_in) if drain_keep else np.zeros_like(c_in, dtype=np.float32)
     dr_240 = G.upsample_bilinear_np(dr_c).astype(np.float32)
     oc_240 = G.upsample_mask_np(sea_c).astype(np.float32)
+    lk_240 = np.clip(np.asarray(lake_240, dtype=np.float32), 0.0, 1.0) if (lake_240 is not None and lake_keep) else None
     csp = G.build_cond_sp_np(
         sk, hp, sc_eff, dr_240, oc_240,
         blur_s=float(blur_s), keep_hp=1.0, keep_dr=(1.0 if drain_keep else 0.0),
+        lake_mask=lk_240, keep_lake=(1.0 if (lake_keep and lake_240 is not None) else 0.0),
     )
     return sk, sc_eff.astype(np.float32), csp
 
@@ -313,11 +352,14 @@ def prepare_canvas_cond(
 
 def denoise_g2(net: nn.Module, x: torch.Tensor, sigma: torch.Tensor, cond_sp: torch.Tensor,
                cond_vec: torch.Tensor, sd: float = 1.0, return_feats: bool = False):
-    """EDM x0-preconditioned denoiser for 1-channel G2 output."""
+    """EDM x0-preconditioned denoiser for 1-channel G2 output (auto-slices cond_sp for legacy 8-ch checkpoints)."""
     s = sigma.view(-1, 1, 1, 1)
     c_skip = sd ** 2 / (s ** 2 + sd ** 2)
     c_out = s * sd / torch.sqrt(s ** 2 + sd ** 2)
     c_in = 1.0 / torch.sqrt(s ** 2 + sd ** 2)
+    need_sp = int(getattr(net, "cin", G.SPATIAL_IN)) - int(x.shape[1])
+    if cond_sp.shape[1] > need_sp:
+        cond_sp = cond_sp[:, :need_sp]
     xin = torch.cat([c_in * x, cond_sp], dim=1)
     t = torch.log(sigma) / 4.0
     if return_feats:
@@ -364,7 +406,11 @@ def sample_g2(net: nn.Module, cond_sp: torch.Tensor, cond_vec: torch.Tensor, ste
         sig2 = torch.full((B,), float(sigma_mid), device=dev, dtype=torch.float32)
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
             x0_1 = denoise_g2(net, noise * SMAX, sig1, cond_sp, cond_vec).float()
-            z_m = noise if noise_mid is None else noise_mid
+            if noise_mid is None:
+                g2 = torch.Generator(device="cpu").manual_seed(int(seed) + 1000003)
+                z_m = torch.randn((B, G.OUT_CH, H, W), generator=g2).to(dev)
+            else:
+                z_m = noise_mid
             x_mid = x0_1 + float(sigma_mid) * z_m
             return denoise_g2(net, x_mid, sig2, cond_sp, cond_vec).float()
 

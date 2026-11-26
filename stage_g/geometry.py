@@ -62,27 +62,30 @@ DEFAULT_SCALE_META: dict[str, float] = {
 }
 
 OUT_CH = 1                        # single pure elevation residual target y
-COND_SP_CH = 7                    # [u_plan, plan_hp, log_scale, drain, drain_told, blur_plane, ocean_mask]
-SPATIAL_IN = OUT_CH + COND_SP_CH  # 8 (identical to Pilgrim lv30-v2!)
-SP_SLICE = (4, 8)                 # [drain, drain_told, blur_plane, ocean_mask] in 8-ch network input
+COND_SP_CH = 9                    # [u_plan, plan_hp, log_scale, drain, drain_told, blur_plane, ocean_mask, lake_mask, lake_told]
+SPATIAL_IN = OUT_CH + COND_SP_CH  # 10 (G2 v2: adds WBM lake_mask + 50%-dropped lake_told)
+SP_SLICE = (4, 10)                # [drain, drain_told, blur_plane, ocean_mask, lake_mask, lake_told] in 10-ch input
 
 FAMILIES = [
     "canyon", "glacial", "karst", "karst_plateau", "sandstone_hills", "basin_and_range", "sandstone_pillars",
     "badlands", "volcanic_islands", "sand_sea", "table_mountains", "granite_domes", "shield_lake_country",
     "volcanic_highlands", "fjords", "limestone_downs", "shale_hills", "plains", "start_valley",
 ]
-COND_DIM = len(FAMILIES) + 3      # [amount, amount_told, family(19), family_told] = 22 (zero WorldClim)
+COND_DIM = len(FAMILIES) + 3      # [source_is_lidar, source_told, family(19), family_told] = 22 (zero WorldClim)
 
-# 8 contiguous held-out macro-blocks (500-1000 km scale): 6 <= 60 deg, 2 > 60 deg
+# 11 contiguous held-out macro-blocks: 8 original + 3 missing-biome blocks (lowland river, rainforest, rolling plains)
 HELD_BLOCKS = [
-    ("colorado_plateau",   35.0,  40.0, -114.0, -109.0, False),
-    ("alps_dolomites",     44.5,  48.0,    6.0,   12.5, False),
-    ("himalaya_tibet",     27.0,  31.5,   83.5,   89.5, False),
-    ("guilin_karst",       22.5,  26.5,  107.0,  112.0, False),
-    ("sahara_tassili",     21.5,  26.5,    6.5,   12.5, False),
-    ("andes_coast",       -23.5, -18.5,  -71.5,  -66.0, False),
-    ("norway_fjords_gt60", 60.5,  65.5,    4.5,   13.0, True),
-    ("alaska_brooks_gt60", 62.0,  67.0, -153.0, -143.0, True),
+    ("colorado_plateau",       35.0,  40.0, -114.0, -109.0, False),
+    ("alps_dolomites",         44.5,  48.0,    6.0,   12.5, False),
+    ("himalaya_tibet",         27.0,  31.5,   83.5,   89.5, False),
+    ("guilin_karst",           22.5,  26.5,  107.0,  112.0, False),
+    ("sahara_tassili",         21.5,  26.5,    6.5,   12.5, False),
+    ("andes_coast",           -23.5, -18.5,  -71.5,  -66.0, False),
+    ("norway_fjords_gt60",     60.5,  65.5,    4.5,   13.0, True),
+    ("alaska_brooks_gt60",     62.0,  67.0, -153.0, -143.0, True),
+    ("mississippi_floodplain", 32.0,  35.5,  -92.0,  -89.0, False),
+    ("amazon_rainforest",      -4.5,  -1.0,  -65.0,  -60.0, False),
+    ("great_plains_steppe",    42.5,  46.0, -103.5,  -98.5, False),
 ]
 
 
@@ -129,31 +132,50 @@ def footprint_excluded_from_training(
     margin_km: float = 10.0,
     blocks: list | tuple = HELD_BLOCKS,
 ) -> bool:
-    """Exact rotated-footprint exclusion: True if a rotated square window (+/-half_side_km at azimuth_deg)
-    expanded by margin_km intersects any held-out (name, la0, la1, lo0, lo1, ...) lat/lon block."""
+    """Exact rotated-footprint exclusion using exact LAEA->WGS84 perimeter coordinates when pyproj/rasterio is available."""
     if not (math.isfinite(lat) and math.isfinite(lon)):
         return True
     th = math.radians(float(azimuth_deg))
     ct, st = math.cos(th), math.sin(th)
-    hs = float(half_side_km) + float(margin_km)
-    # 4 rotated corners in local tangent-plane km (x=east, y=north)
-    corners_local = np.array([[-hs, -hs], [hs, -hs], [hs, hs], [-hs, hs]], dtype=np.float64)
+    hs_m = (float(half_side_km) + float(margin_km)) * 1000.0
+    # 8 perimeter points (4 corners + 4 edge midpoints) in rotated LAEA metres
+    pts_local = np.array([
+        [-hs_m, -hs_m], [0.0, -hs_m], [hs_m, -hs_m], [hs_m, 0.0],
+        [hs_m, hs_m], [0.0, hs_m], [-hs_m, hs_m], [-hs_m, 0.0],
+    ], dtype=np.float64)
     rot = np.array([[ct, -st], [st, ct]], dtype=np.float64)
-    poly_km = corners_local @ rot.T
-    km_per_lat = 111.32
-    km_per_lon = max(111.32 * math.cos(math.radians(float(lat))), 10.0)
-    for blk in blocks:
-        _, la0, la1, lo0, lo1 = blk[:5]
-        # Wrap longitude difference cleanly to [-180, 180]
-        dlo0 = ((lo0 - lon + 180.0) % 360.0) - 180.0
-        dlo1 = ((lo1 - lon + 180.0) % 360.0) - 180.0
-        if dlo1 < dlo0:
-            dlo1 += 360.0
-        x0, x1 = dlo0 * km_per_lon, dlo1 * km_per_lon
-        y0, y1 = (la0 - lat) * km_per_lat, (la1 - lat) * km_per_lat
-        if _sat_poly_box_intersect(poly_km, x0, x1, y0, y1):
-            return True
-    return False
+    pts_m = pts_local @ rot.T
+    try:
+        from rasterio.warp import transform as r_transform
+        crs_laea = f"+proj=laea +lat_0={float(lat)} +lon_0={float(lon)} +datum=WGS84 +units=m +no_defs"
+        lons_w, lats_w = r_transform(crs_laea, "EPSG:4326", pts_m[:, 0].tolist(), pts_m[:, 1].tolist())
+        # Represent polygon in degrees relative to (lon, lat) cleanly handling antimeridian
+        dlons = np.array([((lo - lon + 180.0) % 360.0) - 180.0 for lo in lons_w], dtype=np.float64)
+        dlats = np.array([la - lat for la in lats_w], dtype=np.float64)
+        poly_deg = np.stack([dlons, dlats], axis=1)
+        for blk in blocks:
+            _, la0, la1, lo0, lo1 = blk[:5]
+            x0 = ((lo0 - lon + 180.0) % 360.0) - 180.0
+            x1 = ((lo1 - lon + 180.0) % 360.0) - 180.0
+            if x1 < x0:
+                x1 += 360.0
+            y0, y1 = la0 - lat, la1 - lat
+            if _sat_poly_box_intersect(poly_deg, x0, x1, y0, y1):
+                return True
+        return False
+    except Exception:
+        poly_km = pts_m[[0, 2, 4, 6]] / 1000.0
+        km_per_lat = 111.32
+        km_per_lon = max(111.32 * math.cos(math.radians(float(lat))), 10.0)
+        for blk in blocks:
+            _, la0, la1, lo0, lo1 = blk[:5]
+            dlo0 = ((lo0 - lon + 180.0) % 360.0) - 180.0
+            dlo1 = ((lo1 - lon + 180.0) % 360.0) - 180.0
+            if dlo1 < dlo0:
+                dlo1 += 360.0
+            if _sat_poly_box_intersect(poly_km, dlo0 * km_per_lon, dlo1 * km_per_lon, (la0 - lat) * km_per_lat, (la1 - lat) * km_per_lat):
+                return True
+        return False
 
 
 # ---- Coarse 960 m mean & diagnostic plane-detrended spread ----
@@ -444,16 +466,17 @@ def decode_target_np(y: np.ndarray, sk: np.ndarray, sc_eff: np.ndarray,
 
 
 def smooth_coarse_project_np(h: np.ndarray, c_target: np.ndarray,
-                             factor: int = COARSE_FACTOR, iters: int = 3) -> np.ndarray:
-    """Smooth bilinear coarse-cell mean projection (eliminates low-frequency LOD drift with zero block steps)."""
+                             factor: int = COARSE_FACTOR, iters: int = 3, omega: float = 1.35) -> np.ndarray:
+    """Over-relaxed pixel-center-aligned bilinear coarse-cell mean projection (zero block steps, <3% residual)."""
     out = np.asarray(h, dtype=np.float64).copy()
     ct = np.asarray(c_target, dtype=np.float64)
     H, W = out.shape
     mh, mw = H // factor, W // factor
+    w = float(omega)
     for _ in range(max(1, int(iters))):
         c_cur = out.reshape(mh, factor, mw, factor).mean(axis=(1, 3))
         dc = c_cur - ct
-        out -= ndimage.zoom(dc, factor, order=1, mode="nearest", grid_mode=True)
+        out -= w * ndimage.zoom(dc, factor, order=1, mode="nearest", grid_mode=True)
     return out
 
 
@@ -467,16 +490,19 @@ def decode_target_t(y: torch.Tensor, sk: torch.Tensor, sc_eff: torch.Tensor,
 
 def build_cond_sp_np(sk: np.ndarray, hp: np.ndarray, sc_eff: np.ndarray,
                      drain_norm: np.ndarray, ocean_mask: np.ndarray,
-                     blur_s: float = 0.0, keep_hp: float = 1.0, keep_dr: float = 1.0) -> np.ndarray:
-    """Build 7 strictly local spatial conditioning channels [7, H, W] float32.
+                     blur_s: float = 0.0, keep_hp: float = 1.0, keep_dr: float = 1.0,
+                     lake_mask: np.ndarray | None = None, keep_lake: float = 0.0) -> np.ndarray:
+    """Build 9 strictly local spatial conditioning channels [9, H, W] float32.
 
-    Channels: [u_plan, plan_hp, log_scale, drain, drain_told, blur_plane, ocean_mask].
+    Channels: [u_plan, plan_hp, log_scale, drain, drain_told, blur_plane, ocean_mask, lake_mask, lake_told].
     """
     sk64 = np.asarray(sk, dtype=np.float64)
     hp64 = np.asarray(hp, dtype=np.float64)
     sc64 = np.maximum(np.asarray(sc_eff, dtype=np.float64), 1e-4)
     dr64 = np.asarray(drain_norm, dtype=np.float64)
     oc64 = np.clip(np.asarray(ocean_mask, dtype=np.float64), 0.0, 1.0)
+    kl = float(keep_lake)
+    lk64 = np.clip(np.asarray(lake_mask, dtype=np.float64), 0.0, 1.0) * kl if lake_mask is not None else np.zeros_like(sk64)
 
     u_plan = np.arcsinh(sk64 / H0) / 3.0
     plan_hp = np.clip(hp64 / HP_DIV, -30.0, 30.0) * float(keep_hp)
@@ -484,7 +510,8 @@ def build_cond_sp_np(sk: np.ndarray, hp: np.ndarray, sc_eff: np.ndarray,
     drain = dr64 * float(keep_dr)
     drain_told = np.full_like(sk64, float(keep_dr))
     blur_plane = np.full_like(sk64, float(blur_s))
-    return np.stack([u_plan, plan_hp, log_scale, drain, drain_told, blur_plane, oc64], axis=0).astype(np.float32)
+    lake_told = np.full_like(sk64, kl)
+    return np.stack([u_plan, plan_hp, log_scale, drain, drain_told, blur_plane, oc64, lk64, lake_told], axis=0).astype(np.float32)
 
 
 def build_cond_sp_t(sk: torch.Tensor, hp: torch.Tensor, sc_eff: torch.Tensor,
@@ -492,8 +519,10 @@ def build_cond_sp_t(sk: torch.Tensor, hp: torch.Tensor, sc_eff: torch.Tensor,
                     blur_s: float | torch.Tensor = 0.0,
                     keep_hp: float | torch.Tensor = 1.0,
                     keep_dr: float | torch.Tensor = 1.0,
-                    keep_all: float | torch.Tensor = 1.0) -> torch.Tensor:
-    """PyTorch batched [B, H, W] -> [B, 7, H, W] spatial conditioning."""
+                    keep_all: float | torch.Tensor = 1.0,
+                    lake_mask: torch.Tensor | None = None,
+                    keep_lake: float | torch.Tensor = 0.0) -> torch.Tensor:
+    """PyTorch batched [B, H, W] -> [B, 9, H, W] spatial conditioning."""
     skf = sk.float()
     B, H, W = skf.shape
 
@@ -510,16 +539,28 @@ def build_cond_sp_t(sk: torch.Tensor, hp: torch.Tensor, sc_eff: torch.Tensor,
     drain = drain_norm.float() * kd
     blur_plane = _b(blur_s)
     oc = ocean_mask.float().clamp(0.0, 1.0)
+    kl = _b(keep_lake)
+    lk = (lake_mask.float().clamp(0.0, 1.0) * kl) if lake_mask is not None else torch.zeros_like(oc)
     ka = _b(keep_all)[:, None]
-    out = torch.stack([u_plan, plan_hp, log_scale, drain, kd, blur_plane, oc], dim=1) * ka
+    out = torch.stack([u_plan, plan_hp, log_scale, drain, kd, blur_plane, oc, lk, kl], dim=1) * ka
     return torch.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def build_cond_vec_np(fam_idx: int = -1, family_keep: bool = True,
-                      amount: float = 0.0, amount_keep: bool = False) -> np.ndarray:
-    """Build commercial-clean global conditioning vector [COND_DIM=22]: [amount, amount_told, family(19), family_told]."""
+                      amount: float = 0.0, amount_keep: bool = False,
+                      source_is_lidar: float | None = None, source_told: bool | None = None) -> np.ndarray:
+    """Build commercial-clean global conditioning vector [COND_DIM=22].
+
+    G2 v2 layout: [source_is_lidar, source_told, family(19), family_told].
+    Backward-compatible with legacy callers passing (amount, amount_keep) when source_is_lidar is None.
+    """
     cv = np.zeros(COND_DIM, dtype=np.float32)
-    if amount_keep:
+    if source_is_lidar is not None or source_told is not None:
+        told = True if source_told is None else bool(source_told)
+        if told:
+            cv[0] = float(np.clip(0.0 if source_is_lidar is None else source_is_lidar, 0.0, 1.0))
+            cv[1] = 1.0
+    elif amount_keep:
         cv[0] = float(np.clip(amount, -2.5, 2.5))
         cv[1] = 1.0
     if family_keep and 0 <= fam_idx < len(FAMILIES):

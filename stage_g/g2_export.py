@@ -103,11 +103,23 @@ def _real_earth_parity_check(mod: BakedG2Step, ml, oname: str, fixture_path: Pat
         h320 = z[f"h448_{i}"][64:384, 64:384]
         c960 = G.coarse_mean_960(h320)
         sea_c = G.reconstruct_sea_plan_np(z[f"h448_{i}"], z[f"sea56_{i}"])[16:96, 16:96]
-        sk_f, sc_f, csp_f = N.prepare_canvas_cond(c960, sea_c, sm, blur_s=0.0, drain_keep=True)
+        lake_f = None
+        lake_keep = 0.0
+        if f"lake448_{i}" in z:
+            lake_f = z[f"lake448_{i}"][64:384, 64:384].astype(np.float32) / 255.0
+            lake_keep = 1.0
+        sk_f, sc_f, csp_f = N.prepare_canvas_cond(
+            c960, sea_c, sm, blur_s=0.0, drain_keep=True, lake_240=lake_f, lake_keep=lake_keep
+        )
+        if csp_f.shape[0] > mod.net.cin - G.OUT_CH:
+            csp_f = csp_f[:mod.net.cin - G.OUT_CH]
         i0 = G.PAD_MARGIN
         csp = csp_f[:, i0:i0 + 256, i0:i0 + 256]
         fi = G.FAMILIES.index(G.norm_family(m["family"]))
-        cv = G.build_cond_vec_np(fi, True, 0.0, False)[None].astype(np.float32)
+        if mod.net.cin >= 10:
+            cv = G.build_cond_vec_np(fi, True, source_is_lidar=1.0, source_told=True)[None].astype(np.float32)
+        else:
+            cv = G.build_cond_vec_np(fi, True, 0.0, False)[None].astype(np.float32)
         noise = G.world_noise(100 + i, 96, 96, 256, 256, G.OUT_CH)
         x_np = np.concatenate([noise, csp], axis=0)[None].astype(np.float32)
         with torch.no_grad():
@@ -314,9 +326,9 @@ def selftest(full: bool = False):
     fix = G.REPO / "build/exam240_fixture.npz"
     out_dir = G.REPO / "build/g2_export_selftest"
     net = N.build_g2_net(N.default_arch_meta(dry_run=(not full))).eval()
-    # Keep proper Kaiming + 0.1 residual init; only populate zero-init output head for meaningful parity check
+    # Keep proper Kaiming + 0.1 residual init; populate zero-init output head with realistic scale for parity check
     with torch.no_grad():
-        torch.nn.init.normal_(net.out.weight, std=0.05)
+        torch.nn.init.normal_(net.out.weight, std=0.15)
     ane = export_coreml_ane(net, hw=256, out_dir=out_dir, stem="level_v2_ane", fixture_path=(fix if fix.is_file() else None))
     onnx = export_onnx(net, out_dir / "level_v2.onnx")
     print("ANE [level_v2]:", json.dumps(ane), flush=True)

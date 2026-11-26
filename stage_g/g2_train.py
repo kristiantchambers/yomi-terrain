@@ -57,7 +57,7 @@ class _RawPrefetchDS(torch.utils.data.IterableDataset):
         wid = info.id if info is not None else 0
         rng = np.random.default_rng(self.seed + 1009 * (wid + 1))
         while True:
-            sel = P.G2ShardDataset.sample_balanced_indices(
+            sel = self.ds.sample_balanced_indices(
                 self.train_idx, self.fam_pools, self.other_pool, self.bs, rng, self.family_share
             )
             yield self.ds.make_cpu_raw(sel, rng, blur_prob=self.blur_prob)
@@ -69,7 +69,7 @@ def _make_raw_stream(ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed:
         rng = np.random.default_rng(seed)
         fam_pools, other_pool = ds.build_sampler_pools(train_idx)
         while True:
-            sel = P.G2ShardDataset.sample_balanced_indices(train_idx, fam_pools, other_pool, bs, rng, family_share)
+            sel = ds.sample_balanced_indices(train_idx, fam_pools, other_pool, bs, rng, family_share)
             yield ds.make_cpu_raw(sel, rng, blur_prob=blur_prob)
     loader = torch.utils.data.DataLoader(
         _RawPrefetchDS(ds, train_idx, bs, seed, family_share=family_share, blur_prob=blur_prob),
@@ -153,6 +153,7 @@ def _run_exam240(
     apg_eta: float = 1.0,
     amp: bool = True,
     sheet_path: Path | None = None,
+    split: str = "val",
 ) -> dict:
     import exam240 as EX
     t0 = time.time()
@@ -160,9 +161,10 @@ def _run_exam240(
         "g2", g2_net=net.eval(), g2_dev=dev, g2_scale_meta=scale_meta, g2_steps=steps,
         g2_guide=guide, g2_guide_net=guide_net, g2_apg_eta=apg_eta,
         amp=amp, fixture_path=fixture_path, skip_lv30=True, return_buyer_vis=True,
+        split=split,
     )
     if sheet_path is not None:
-        EX.render_g2_sheet(fixture_path, vis, bvis, sheet_path, title=f"steps={steps} g={guide}")
+        EX.render_g2_sheet(fixture_path, vis, bvis, sheet_path, title=f"steps={steps} g={guide} ({split})")
     rep["elapsed_s"] = round(time.time() - t0, 1)
     return rep
 
@@ -226,7 +228,7 @@ def _eval_sweep(args, dev: torch.device):
         # Baseline (no autoguidance)
         configs: list[tuple[float, float, str | None, str | None, torch.nn.Module | None]] = [(1.0, 1.0, None, None, None)]
         for gname, gpath, gnet in guide_nets:
-            for g_val in (1.25, 1.35, 1.50):
+            for g_val in (1.25, 1.50, 1.75):
                 configs.append((g_val, 1.0, gname, gpath, gnet))
         for g_val, eta_val, gname, gpath, gnet in configs:
             gtag = gname[:-3] if gname else "noag"
@@ -308,7 +310,7 @@ def train(args):
         ck_peek = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         scale_meta = N.extract_scale_meta(ck_peek.get("meta"))
         del ck_peek
-    elif args.init_from and Path(args.init_from).is_file():
+    elif args.init_from and Path(args.init_from).is_file() and (not args.refit_scale):
         ck_peek = torch.load(args.init_from, map_location="cpu", weights_only=False)
         scale_meta = N.extract_scale_meta(ck_peek.get("meta"))
         del ck_peek
@@ -354,10 +356,12 @@ def train(args):
     elif args.init_from and Path(args.init_from).is_file():
         ck = torch.load(args.init_from, map_location="cpu", weights_only=False)
         sd = ck.get("ema", ck.get("net", ck))
-        net.load_state_dict(sd)
-        ema05.net.load_state_dict(sd)
-        ema10.net.load_state_dict(sd)
-        print(f"Warm-started net & EMAs from {args.init_from}", flush=True)
+        sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
+        adapted = N.adapt_state_dict_for_warmstart(sd, net, zero_cond_slots=(0, 1))
+        net.load_state_dict(adapted)
+        ema05.net.load_state_dict(adapted)
+        ema10.net.load_state_dict(adapted)
+        print(f"Warm-started net & EMAs from {args.init_from} (zero-padded new channels & reset cond[0:2])", flush=True)
 
     params_m = round(sum(p.numel() for p in net.parameters()) / 1e6, 2)
     print(json.dumps({
@@ -521,6 +525,7 @@ def main():
     ap.add_argument("--p-mean-256", type=float, default=math.log(2.0))
     ap.add_argument("--p-std", type=float, default=1.5)
     ap.add_argument("--init-from", default="")
+    ap.add_argument("--refit-scale", action="store_true", help="Re-fit scale_meta on the training pack even when --init-from is set")
     ap.add_argument("--guide-steps", default="10000,20000", help="Comma-separated guide milestone steps")
     ap.add_argument("--family-share", type=float, default=0.65)
     ap.add_argument("--blur-prob", type=float, default=0.30)

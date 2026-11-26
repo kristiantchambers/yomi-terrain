@@ -429,6 +429,8 @@ class G2ShardDataset:
         self._shards = []
         self._offsets = [0]
         fam_idx_all = []
+        src_lidar_all = []
+        paired_all = []
         self.metas = []
         for sd in shard_dirs:
             hq = np.load(sd / "h240_q.npy", mmap_mode="r")
@@ -437,16 +439,22 @@ class G2ShardDataset:
             ps = np.load(sd / "plan_spread.npy", mmap_mode="r")
             sea = np.load(sd / "sea_mask.npy", mmap_mode="r")
             dbits = np.load(sd / "deep_sea_bits.npy", mmap_mode="r")
+            lk_p = sd / "lake240_u8.npy"
+            lk = np.load(lk_p, mmap_mode="r") if lk_p.is_file() else None
             ms = json.loads((sd / "meta.json").read_text())
-            self._shards.append((hq, hsc, pm, ps, sea, dbits))
+            self._shards.append((hq, hsc, pm, ps, sea, dbits, lk))
             self._offsets.append(self._offsets[-1] + len(ms))
             self.metas.extend(ms)
             for m in ms:
                 fam = G.norm_family(m.get("family", ""))
                 fam_idx_all.append(G.FAMILIES.index(fam) if fam else -1)
+                src_lidar_all.append(1.0 if float(m.get("source_is_lidar", 0.0)) > 0.5 else 0.0)
+                paired_all.append(bool(m.get("is_paired", False) or m.get("bucket", "").startswith("paired")))
 
         self._offsets_np = np.array(self._offsets, dtype=np.int64)
         self.fam_idx = np.array(fam_idx_all, dtype=np.int16)
+        self.source_is_lidar = np.array(src_lidar_all, dtype=np.float32)
+        self.is_paired = np.array(paired_all, dtype=bool)
         self.pad_win = int(self._shards[0][0].shape[-1])
         self.c_sz = self.pad_win // G.COARSE_FACTOR
         self.n = int(self._offsets[-1])
@@ -510,36 +518,55 @@ class G2ShardDataset:
         return si, int(global_i - self._offsets_np[si])
 
     def build_sampler_pools(self, train_idx: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
-        """Partition `train_idx` into non-empty per-family pools (uniform across families) and non-family pool."""
+        """Partition `train_idx` into per-family pools, global/other pool, and (if present) paired LiDAR/Cop pools."""
         tr = np.asarray(train_idx, dtype=np.int64)
-        f_tr = self.fam_idx[tr]
-        fam_pools = [tr[f_tr == fi] for fi in range(len(G.FAMILIES))]
+        p_tr = self.is_paired[tr]
+        self._paired_lid_pool = tr[p_tr & (self.source_is_lidar[tr] > 0.5)]
+        self._paired_cop_pool = tr[p_tr & (self.source_is_lidar[tr] <= 0.5)]
+        non_p = tr[~p_tr] if (len(self._paired_lid_pool) > 0 and len(self._paired_cop_pool) > 0) else tr
+        f_tr = self.fam_idx[non_p]
+        fam_pools = [non_p[f_tr == fi] for fi in range(len(G.FAMILIES))]
         fam_pools = [p for p in fam_pools if len(p) > 0]
-        other_pool = tr[f_tr < 0]
+        other_pool = non_p[f_tr < 0]
         return fam_pools, other_pool
 
-    @staticmethod
     def sample_balanced_indices(
+        self,
         train_idx: np.ndarray,
         fam_pools: list[np.ndarray],
         other_pool: np.ndarray,
         bs: int,
         rng: np.random.Generator,
         family_share: float = 0.65,
+        paired_share: float = 0.25,
     ) -> np.ndarray:
-        """Draw `bs` indices with `family_share` balanced uniformly across named families and remainder global/ocean."""
-        if not fam_pools or family_share <= 0.0:
-            return train_idx[rng.integers(0, len(train_idx), size=bs)]
-        n_fam = bs if len(other_pool) == 0 else int(round(bs * float(family_share)))
-        n_other = bs - n_fam
+        """Draw `bs` indices with `paired_share` split 50/50 between paired LiDAR & co-registered Copernicus,
+        and remaining slots balanced across named families + global/ocean."""
         out = np.empty(bs, dtype=np.int64)
-        if n_fam > 0:
-            f_picks = rng.integers(0, len(fam_pools), size=n_fam)
-            for k, fp in enumerate(f_picks):
-                pool = fam_pools[int(fp)]
-                out[k] = pool[int(rng.integers(0, len(pool)))]
-        if n_other > 0:
-            out[n_fam:] = other_pool[rng.integers(0, len(other_pool), size=n_other)]
+        pl = getattr(self, "_paired_lid_pool", np.empty(0, dtype=np.int64))
+        pc = getattr(self, "_paired_cop_pool", np.empty(0, dtype=np.int64))
+        n_pair = int(round(bs * float(paired_share))) if (len(pl) > 0 and len(pc) > 0 and paired_share > 0.0) else 0
+        n_pl = n_pair // 2
+        n_pc = n_pair - n_pl
+        if n_pl > 0:
+            out[:n_pl] = pl[rng.integers(0, len(pl), size=n_pl)]
+        if n_pc > 0:
+            out[n_pl:n_pair] = pc[rng.integers(0, len(pc), size=n_pc)]
+
+        rem = bs - n_pair
+        if rem > 0:
+            if not fam_pools or family_share <= 0.0:
+                out[n_pair:] = train_idx[rng.integers(0, len(train_idx), size=rem)]
+            else:
+                n_fam = rem if len(other_pool) == 0 else int(round(rem * float(family_share)))
+                n_other = rem - n_fam
+                if n_fam > 0:
+                    f_picks = rng.integers(0, len(fam_pools), size=n_fam)
+                    for k, fp in enumerate(f_picks):
+                        pool = fam_pools[int(fp)]
+                        out[n_pair + k] = pool[int(rng.integers(0, len(pool)))]
+                if n_other > 0:
+                    out[n_pair + n_fam:] = other_pool[rng.integers(0, len(other_pool), size=n_other)]
         rng.shuffle(out)
         return out
 
@@ -550,19 +577,24 @@ class G2ShardDataset:
         C = self.c_sz
         h_pad = np.empty((B, P, P), dtype=np.float32)
         deep_pad = np.empty((B, P, P), dtype=np.float32)
+        lake_pad = np.zeros((B, P, P), dtype=np.float32)
+        has_lake_arr = np.zeros(B, dtype=np.float32)
         c960_b = np.empty((B, C, C), dtype=np.float32)
         sea_c = np.empty((B, C, C), dtype=np.float32)
         dr_c = np.empty((B, C, C), dtype=np.float32)
         blur_arr = np.zeros(B, dtype=np.float32)
         fam_arr = np.empty(B, dtype=np.int64)
+        src_lid_arr = np.empty(B, dtype=np.float32)
 
         for b, gi in enumerate(idx):
             gi_int = int(gi)
             si, li = self._locate(gi_int)
-            hq, hsc, _, _, sea, dbits = self._shards[si]
+            hq, hsc, _, _, sea, dbits, lk_mm = self._shards[si]
             base_m, step_m = float(hsc[li, 0]), float(hsc[li, 1])
             h = hq[li].astype(np.float32) * step_m + base_m
             dp = np.unpackbits(dbits[li])[:P * P].reshape(P, P).astype(np.float32)
+            lk = (lk_mm[li].astype(np.float32) / 255.0) if lk_mm is not None else np.zeros((P, P), dtype=np.float32)
+            has_lk = 1.0 if lk_mm is not None else 0.0
             sc = G.reconstruct_sea_plan_np(h, sea[li])
             dr_cached = self._area_sharp[gi_int].astype(np.float32) if self._area_sharp is not None else None
 
@@ -572,12 +604,14 @@ class G2ShardDataset:
                 if k_rot:
                     h = np.rot90(h, k_rot)
                     dp = np.rot90(dp, k_rot)
+                    lk = np.rot90(lk, k_rot)
                     sc = np.rot90(sc, k_rot)
                     if dr_cached is not None:
                         dr_cached = np.rot90(dr_cached, k_rot)
                 if flip:
                     h = np.fliplr(h)
                     dp = np.fliplr(dp)
+                    lk = np.fliplr(lk)
                     sc = np.fliplr(sc)
                     if dr_cached is not None:
                         dr_cached = np.fliplr(dr_cached)
@@ -594,15 +628,19 @@ class G2ShardDataset:
 
             h_pad[b] = h
             deep_pad[b] = dp
+            lake_pad[b] = lk
+            has_lake_arr[b] = has_lk
             c960_b[b] = c960_use
             sea_c[b] = sc
             dr_c[b] = dr_val
             blur_arr[b] = bl
             fam_arr[b] = int(self.fam_idx[gi_int])
+            src_lid_arr[b] = float(self.source_is_lidar[gi_int])
 
         return {
-            "h_pad": h_pad, "deep_pad": deep_pad, "c960_b": c960_b,
-            "sea_c": sea_c, "dr_c": dr_c, "blur_s": blur_arr, "fam_idx": fam_arr,
+            "h_pad": h_pad, "deep_pad": deep_pad, "lake_pad": lake_pad, "has_lake": has_lake_arr,
+            "c960_b": c960_b, "sea_c": sea_c, "dr_c": dr_c, "blur_s": blur_arr,
+            "fam_idx": fam_arr, "source_is_lidar": src_lid_arr,
         }
 
 
@@ -610,7 +648,8 @@ DEFAULT_DROP: dict[str, float] = {
     "all": 0.10,
     "plan_hp": 0.15,
     "drain": 0.25,
-    "amount": 0.40,
+    "source": 0.15,
+    "lake": 0.50,
     "family": 0.15,
 }
 
@@ -634,7 +673,7 @@ def fit_scale_g2(ds: G2ShardDataset, train_idx: np.ndarray, dev: torch.device,
     sea_all = np.empty((n_take, C, C), dtype=np.float32)
     for b, gi in enumerate(sel):
         si, li = ds._locate(int(gi))
-        hq, hsc, _, _, sea, _ = ds._shards[si]
+        hq, hsc, _, _, sea, _, _ = ds._shards[si]
         h = hq[li].astype(np.float32) * float(hsc[li, 1]) + float(hsc[li, 0])
         h_all[b] = h
         c_all[b] = G.coarse_mean_960(h)
@@ -740,11 +779,14 @@ def assemble_g2_batch(
 
     h_pad = _td(raw["h_pad"]).float()
     deep_pad = _td(raw["deep_pad"]).float()
+    lake_pad = _td(raw["lake_pad"]).float() if "lake_pad" in raw else torch.zeros_like(h_pad)
+    has_lake = _td(raw["has_lake"]).float() if "has_lake" in raw else torch.zeros((int(h_pad.shape[0]),), device=dev)
     c960_b = _td(raw["c960_b"]).float()
     sea_c = _td(raw["sea_c"]).float()
     dr_c = _td(raw["dr_c"]).float()
     blur_s = _td(raw["blur_s"]).float()
     fam_idx = _td(raw["fam_idx"]).long()
+    src_lid = _td(raw["source_is_lidar"]).float() if "source_is_lidar" in raw else torch.zeros((int(h_pad.shape[0]),), device=dev)
     B = int(h_pad.shape[0])
 
     # Pad-first upsampling & mirror-safe scale law on full 320x320
@@ -767,17 +809,8 @@ def assemble_g2_batch(
     sc_c = sc_pad[:, sl, sl].contiguous()
     dr_c_crop = dr_pad[:, sl, sl].contiguous()
     oc_c = oc_pad[:, sl, sl].contiguous()
+    lake_c = lake_pad[:, sl, sl].contiguous()
     deep_c = deep_pad[:, sl, sl].contiguous()
-
-    # De-leaked per-tile relief dial `amount` on interior land (matching lv30_train)
-    tgt_c = h_c - sk_c
-    land_w = (oc_c < 0.5).float()
-    has_land = land_w.sum(dim=(1, 2)) >= 16.0
-    w_use = torch.where(has_land.view(B, 1, 1), land_w, torch.ones_like(land_w))
-    denom = w_use.sum(dim=(1, 2)).clamp(min=16.0)
-    r_tile = torch.sqrt((((tgt_c ** 2) * w_use).sum(dim=(1, 2)) / denom).clamp(min=G.S_FLOOR ** 2))
-    s_tile = torch.sqrt((((sc_c ** 2) * w_use).sum(dim=(1, 2)) / denom).clamp(min=G.S_FLOOR ** 2))
-    am_raw = torch.log(r_tile / s_tile) - float(sm.get("amount_mean", 0.0))
 
     def _keep(p: float) -> torch.Tensor:
         if p <= 0.0:
@@ -790,21 +823,19 @@ def assemble_g2_batch(
     keep_all = _keep(dp_cfg.get("all", 0.0))
     keep_hp = _keep(dp_cfg.get("plan_hp", 0.0))
     keep_dr = _keep(dp_cfg.get("drain", 0.0))
-    keep_am = _keep(dp_cfg.get("amount", 0.0))
+    keep_src = _keep(dp_cfg.get("source", 0.0))
+    keep_lk = _keep(dp_cfg.get("lake", 0.50)) * has_lake
     keep_fm = _keep(dp_cfg.get("family", 0.0))
 
     csp_pad = G.build_cond_sp_t(sk_pad, hp_pad, sc_pad, dr_pad, oc_pad,
-                                blur_s=blur_s, keep_hp=keep_hp, keep_dr=keep_dr, keep_all=keep_all)
+                                blur_s=blur_s, keep_hp=keep_hp, keep_dr=keep_dr, keep_all=keep_all,
+                                lake_mask=lake_pad, keep_lake=keep_lk)
     csp = csp_pad[:, :, sl, sl].contiguous()
 
-    # Global cond_vec [B, 22]: [amount, amount_told, family(19), family_told] * keep_all
-    if amount_noise > 0.0:
-        am_n = (torch.randn(B, generator=gen).to(dev, non_blocking=True) if gen is not None else torch.randn(B, device=dev)) * float(amount_noise)
-    else:
-        am_n = 0.0
+    # Global cond_vec [B, 22]: [source_is_lidar, source_told, family(19), family_told] * keep_all
     cv = torch.zeros((B, G.COND_DIM), device=dev, dtype=torch.float32)
-    cv[:, 0] = (am_raw + am_n).clamp(-2.5, 2.5) * keep_am
-    cv[:, 1] = keep_am
+    cv[:, 0] = src_lid * keep_src
+    cv[:, 1] = keep_src
     valid_fm = (fam_idx >= 0) & (fam_idx < len(G.FAMILIES))
     fm_active = valid_fm.float() * keep_fm
     if valid_fm.any():
@@ -813,19 +844,22 @@ def assemble_g2_batch(
     cv[:, 2 + len(G.FAMILIES)] = fm_active
     cv = cv * keep_all[:, None]
 
+    karst_ids = (G.FAMILIES.index("karst"), G.FAMILIES.index("karst_plateau"))
+    is_karst = ((fam_idx == karst_ids[0]) | (fam_idx == karst_ids[1])).float()
     mask = (1.0 - 0.9 * deep_c)[:, None]
 
     return {
         "y": y, "cond_sp": csp, "cond_vec": cv, "mask": mask,
-        "h": h_c, "sk": sk_c, "sc": sc_c, "sea": oc_c, "deep": deep_c, "blur_s": blur_s,
+        "h": h_c, "sk": sk_c, "sc": sc_c, "sea": oc_c, "lake": lake_c, "lake_told": (keep_lk * keep_all),
+        "is_karst": is_karst, "source_is_lidar": src_lid, "deep": deep_c, "blur_s": blur_s,
         "sk_pad": sk_pad, "sc_pad": sc_pad, "csp_pad": csp_pad, "oc_pad": oc_pad,
     }
 
 
 def verify_pack_and_train_step(pack_dir: Path) -> dict:
-    """Verify zero held-out leaks, empirical scale fit, PAD_WIN=320 pad-first encoding, and LevelG2UNet step."""
+    """Verify zero held-out leaks (exact rotated-footprint check), empirical scale fit, and LevelG2UNet step."""
     ds = G2ShardDataset(pack_dir)
-    leaks = [m for m in ds.metas if G.excluded_from_training(m["lat"], m["lon"])]
+    leaks = [m for m in ds.metas if G.footprint_excluded_from_training(m["lat"], m["lon"], half_side_km=38.4, margin_km=10.0)]
     assert not leaks, f"Found held-out leakage in pack: {leaks[:3]}"
 
     dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")

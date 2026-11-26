@@ -51,7 +51,7 @@ class _RawPrefetchDS(torch.utils.data.IterableDataset):
         wid = info.id if info is not None else 0
         rng = np.random.default_rng(self.seed + 1009 * (wid + 1))
         while True:
-            sel = P.G2ShardDataset.sample_balanced_indices(
+            sel = self.ds.sample_balanced_indices(
                 self.train_idx, self.fam_pools, self.other_pool, self.bs, rng, self.family_share
             )
             yield self.ds.make_cpu_raw(sel, rng, blur_prob=self.blur_prob)
@@ -63,7 +63,7 @@ def _make_raw_stream(ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed:
         rng = np.random.default_rng(seed)
         fam_pools, other_pool = ds.build_sampler_pools(train_idx)
         while True:
-            sel = P.G2ShardDataset.sample_balanced_indices(train_idx, fam_pools, other_pool, bs, rng, family_share)
+            sel = ds.sample_balanced_indices(train_idx, fam_pools, other_pool, bs, rng, family_share)
             yield ds.make_cpu_raw(sel, rng, blur_prob=blur_prob)
     loader = torch.utils.data.DataLoader(
         _RawPrefetchDS(ds, train_idx, bs, seed, family_share=family_share, blur_prob=blur_prob),
@@ -114,18 +114,21 @@ def _teacher_denoise(
 
 
 def _exam_composite_score(rep: dict) -> float:
-    """Hardened composite score (lower is better): Nyquist PSD, unpaired dry-land flats, non-karst hydro, ridges, shifted-lattice seam."""
+    """Hardened composite score (lower is better): Nyquist PSD (Cop + LiDAR), unpaired dry-land flats, lakes, hydro, ridges, seam."""
     b60 = rep.get("below_60") or {}
     a60 = rep.get("above_60") or {}
+    lid = rep.get("lidar_240") or {}
     nk = rep.get("below_60_nonkarst_hydro") or {}
     seam = rep.get("seam") or {}
     hp_err = abs(float(b60.get("hp_ratio_med", 1.5)) - 1.0) + 0.5 * abs(float(a60.get("hp_ratio_med", 1.5)) - 1.0)
     b0_err = abs(float(b60.get("band0_ratio_med", 1.5)) - 1.0) + 0.5 * abs(float(a60.get("band0_ratio_med", 1.5)) - 1.0)
     psd48_err = abs(float(b60.get("psd_048_070_med", 0.5)) - 1.0)
-    # Unpaired flat-land agreement (zero paired-mask selection bias)
+    lid_err = (abs(float(lid.get("psd_048_070_med", 1.0)) - 1.0) * 2.5 + abs(float(lid.get("hp_ratio_med", 1.0)) - 1.0) * 1.5) if lid else 0.0
     ownflat_r = float(b60.get("ownflat_lap_nowat_ratio_med", b60.get("ownflat_lap_ratio_med", 1.0)))
     ffrac_r = float(b60.get("flat_frac_ratio_med", 1.0))
     flat_err = abs(ownflat_r - 1.0) + 0.5 * abs(ffrac_r - 1.0)
+    lk_std = b60.get("lake_std_med_m")
+    lake_err = max(0.0, float(lk_std) - 0.5) if lk_std is not None else 0.0
     drift_err = float(b60.get("plan_mean_drift_med_m", 20.0)) / 10.0
     pit_pair = nk.get("flood_pit_gt10m_pct_drawn_vs_truth", [5.0, 0.7])
     pit_err = max(0.0, float(pit_pair[0]) - float(pit_pair[1])) / 2.0
@@ -136,19 +139,21 @@ def _exam_composite_score(rep: dict) -> float:
     rho_f = float(seam.get("rho_feather_s25", 1.0))
     seam_err = abs(seam_val - 1.0) + max(0.0, 0.99 - rho_f) * 10.0
     return round(
-        2.0 * hp_err + 2.5 * b0_err + 3.0 * psd48_err + 1.2 * flat_err + 0.4 * drift_err
-        + 0.8 * pit_err + 0.6 * rdg_err + 0.25 * skid + 2.0 * seam_err,
+        2.0 * hp_err + 2.5 * b0_err + 2.5 * psd48_err + lid_err + 1.2 * flat_err + 1.0 * lake_err
+        + 0.4 * drift_err + 0.8 * pit_err + 0.6 * rdg_err + 0.25 * skid + 2.0 * seam_err,
         5,
     )
 
 
 def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, scale_meta: dict, amp: bool,
-                  student_steps: int = 1, sheet_path: Path | None = None, title: str = "") -> dict:
+                  student_steps: int = 1, sheet_path: Path | None = None, title: str = "",
+                  split: str = "val") -> dict:
     import exam240 as EX
     t0 = time.time()
     rep, vis, bvis = EX.evaluate_model(
         "g2", g2_net=net.eval(), g2_dev=dev, g2_scale_meta=scale_meta, g2_steps=student_steps,
         g2_guide=1.0, amp=amp, fixture_path=fixture_path, skip_lv30=True, return_buyer_vis=True,
+        split=split,
     )
     if sheet_path is not None:
         EX.render_g2_sheet(fixture_path, vis, bvis, sheet_path, title=title)
@@ -158,20 +163,21 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, s
     cst = rep.get("coastal") or {}
     return {
         "score": _exam_composite_score(rep),
+        "split": split,
         "elapsed_s": round(time.time() - t0, 1),
         "below_60": {k: b60.get(k) for k in (
             "hp_ratio_med", "hp_within_20", "band0_ratio_med", "band0_within_10",
             "psd_048_070_med", "plan_mean_drift_med_m", "hs_corr_med", "hs_corr_7km_med",
             "flat_lap_ratio_med", "flat_frac_ratio_med", "ownflat_lap_ratio_med", "ownflat_lap_nowat_ratio_med",
-            "rdg_ge4km_drawn_vs_truth_pct", "patch_kid", "struct_kid",
+            "lake_std_med_m", "rdg_ge4km_drawn_vs_truth_pct", "patch_kid", "struct_kid",
             "coherence_drawn_vs_truth", "soft_sink_m_drawn_vs_truth", "flood_pit_gt10m_pct_drawn_vs_truth",
         )},
         "nk_hydro": rep.get("below_60_nonkarst_hydro"),
-        "above_60": {k: a60.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "flat_lap_ratio_med", "ownflat_lap_nowat_ratio_med", "flat_frac_ratio_med", "struct_kid", "flood_pit_gt10m_pct_drawn_vs_truth")},
+        "above_60": {k: a60.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "flat_lap_ratio_med", "ownflat_lap_nowat_ratio_med", "flat_frac_ratio_med", "lake_std_med_m", "struct_kid", "flood_pit_gt10m_pct_drawn_vs_truth")},
         "lidar_240": {k: lid.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "struct_kid")},
         "coastal": {k: cst.get(k) for k in ("hp_ratio_med", "band0_ratio_med")},
         "seam": rep.get("seam"),
-        "dial": rep.get("dial_probe"),
+        "source_lidar_preserve": rep.get("source_lidar_preserve"),
         "blur": rep.get("blur_probe"),
         "drain_drop": rep.get("drain_drop_probe"),
         "family_swap": rep.get("family_swap_probe"),
@@ -234,7 +240,10 @@ def distill(args):
 
     ds = P.G2ShardDataset(args.pack)
     n_val = min(32, max(8, ds.n // 16))
-    train_idx = np.arange(n_val, ds.n)
+    val_idx = np.unique(np.linspace(0, max(ds.n - 1, 0), n_val, dtype=np.int64))
+    val_mask = np.zeros(ds.n, dtype=bool)
+    val_mask[val_idx] = True
+    train_idx = np.flatnonzero(~val_mask)
     workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(4, min(12, (os.cpu_count() or 8) - 2)))
     ds.ensure_sharp_area_cache(workers=(max(1, min(os.cpu_count() or 4, 48)) if not args.dry_run else 1))
 
@@ -590,29 +599,44 @@ def distill(args):
                 x_anc = N.denoise_g2(run_anc, x_in_anc, sig_anc, csp, cv).float()
         loss_anc = ((torch.sqrt((x_gen - x_anc).pow(2) + 0.03 ** 2) - 0.03) * mask).sum() / mask.sum().clamp(min=1.0)
 
-        # 4) 6-band spectral + Nyquist sharpness + overlap consistency
+        # 4) 6-band spectral + Nyquist sharpness + lake flatness + minpool soft-sink + overlap consistency
         l_spec = O.spectral_6band_loss(h_gen, b["h"], b["sea"])
         l_nyq = O.nyquist_sharpness_loss(h_gen, b["h"], b["sea"])
+        l_lake = O.lake_flatness_loss(h_gen, b["lake"], b["lake_told"])
+        l_sink = O.minpool_soft_sink_loss(h_gen, b["h"], b["sc"], b["sea"], b["is_karst"])
         l_ov = h_gen.new_zeros(())
         if g_done % 4 == 0:
             max_sh = min(28, G.PAD_MARGIN)
             dy_s = int(torch.randint(12, max_sh + 1, (1,), generator=gen_b).item())
             dx_s = int(torch.randint(12, max_sh + 1, (1,), generator=gen_b).item())
             z_pad = torch.randn((bs, G.OUT_CH, G.PAD_WIN, G.PAD_WIN), generator=gen_b).to(dev)
+            z2_pad = torch.randn((bs, G.OUT_CH, G.PAD_WIN, G.PAD_WIN), generator=gen_b).to(dev) if use_step2 else None
             za = z_pad[:, :, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN]
             zb = z_pad[:, :, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s]
+            csp_a = b["csp_pad"][:, :, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN]
+            csp_b = b["csp_pad"][:, :, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s]
             with torch.no_grad():
                 with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                    xa = N.denoise_g2(run_s, za * N.SMAX, s_max, b["csp_pad"][:, :, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN], cv).float()
+                    xa = N.denoise_g2(run_s, za * N.SMAX, s_max, csp_a, cv).float()
+                    if use_step2:
+                        z2a = z2_pad[:, :, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN]
+                        s_mid = torch.full((bs,), float(args.sigma_mid), device=dev)
+                        xa = N.denoise_g2(run_s, xa + float(args.sigma_mid) * z2a, s_mid, csp_a, cv).float()
                 ha = G.decode_target_t(xa, b["sk_pad"][:, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN], b["sc_pad"][:, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN, G.PAD_MARGIN:G.PAD_MARGIN + G.WIN], scale_meta).detach()
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                xb = N.denoise_g2(run_s, zb * N.SMAX, s_max, b["csp_pad"][:, :, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s], cv).float()
+                xb1 = N.denoise_g2(run_s, zb * N.SMAX, s_max, csp_b, cv).float()
+                if use_step2:
+                    z2b = z2_pad[:, :, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s]
+                    s_mid = torch.full((bs,), float(args.sigma_mid), device=dev)
+                    xb = N.denoise_g2(run_s, xb1.detach() + float(args.sigma_mid) * z2b, s_mid, csp_b, cv).float()
+                else:
+                    xb = xb1
             hb = G.decode_target_t(xb, b["sk_pad"][:, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s],
                                    b["sc_pad"][:, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s], scale_meta)
-            l_ov = O.overlap_consistency_loss(ha, hb, dy_s, dx_s) / 50.0
+            l_ov = O.overlap_consistency_loss(ha, hb, dy_s, dx_s, halo=G.HALO) / 50.0
 
         gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
-        loss_phys = 0.06 * l_spec + 0.06 * l_nyq + 0.05 * l_ov
+        loss_phys = 0.06 * l_spec + 0.06 * l_nyq + 0.15 * l_lake + 0.10 * l_sink + 0.05 * l_ov
         loss_g = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + loss_phys
         assert torch.isfinite(loss_g), f"Non-finite Phase B G-loss at g={g_done}: dmd={loss_dmd} gan={loss_gan}"
 

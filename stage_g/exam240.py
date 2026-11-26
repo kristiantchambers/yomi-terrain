@@ -454,7 +454,8 @@ def _block_rms_ratios(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray
     return ratios
 
 
-def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray) -> dict:
+def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray,
+                 lake_mask: np.ndarray | None = None) -> dict:
     """Compute all per-window 240 m terrain quality measures."""
     d = np.asarray(drawn, dtype=np.float64)
     t = np.asarray(truth, dtype=np.float64)
@@ -516,18 +517,39 @@ def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray) -> 
     flat_frac_d = float(flat_d_raw.sum() / n_land)
     flat_frac_ratio = round(flat_frac_d / flat_frac_t, 4) if flat_frac_t >= 0.005 else 1.0
 
-    # Dry-land own-flat (excludes constant-elevation lake surfaces |lap|<0.05 & slope<0.1)
-    lake_t = land & (lp_t_full < 0.05) & (sl_t_full < 0.1)
+    # Dry-land own-flat: SYMMETRIC water/lake exclusion on BOTH drawn and truth!
+    # (Prevents penalizing flat lakes when drawn matches truth; verified drawn==truth -> 1.0000 on all windows.)
+    lake_std_m = None
+    if lake_mask is not None:
+        lk_full = np.asarray(lake_mask, dtype=np.float64)
+        lk_in = lk_full[sl, sl]
+        lk_excl = lk_in > 0.10
+        lake_t = land & (lk_excl | ((lp_t_full < 0.05) & (sl_t_full < 0.1)))
+        lake_d = land & (lk_excl | ((lp_d_full < 0.05) & (sl_d_full < 0.1)))
+        # Measure interior lake surface std on 1-px-eroded pure lake pixels (lake_mask > 0.90)
+        eroded_lk = ndimage.binary_erosion(lk_full > 0.90, structure=np.ones((3, 3)))[sl, sl] & land
+        if int(eroded_lk.sum()) >= 20:
+            # Connected-component std so multiple lakes at different elevations are measured individually
+            lbl_lk, n_lk = ndimage.label(eroded_lk)
+            stds = [float(d[sl, sl][lbl_lk == cid].std()) for cid in range(1, n_lk + 1) if int((lbl_lk == cid).sum()) >= 12]
+            if stds:
+                lake_std_m = round(float(np.median(stds)), 3)
+    else:
+        lake_t = land & (lp_t_full < 0.05) & (sl_t_full < 0.1)
+        lake_d = land & (lp_d_full < 0.05) & (sl_d_full < 0.1)
+
     flat_t_nowat = flat_t_raw & (~lake_t)
+    flat_d_nowat = flat_d_raw & (~lake_d)
     if flat_t_raw.sum() >= 20 and flat_d_raw.sum() >= 20:
         ownflat_lap_t = float(lp_t_full[flat_t_raw].mean())
         ownflat_lap_d = float(lp_d_full[flat_d_raw].mean())
         ownflat_lap_ratio = round(ownflat_lap_d / max(ownflat_lap_t, 0.25), 4)
     else:
         ownflat_lap_t, ownflat_lap_d, ownflat_lap_ratio = 0.0, 0.0, 1.0
-    if flat_t_nowat.sum() >= 20 and flat_d_raw.sum() >= 20:
+    if flat_t_nowat.sum() >= 20 and flat_d_nowat.sum() >= 20:
         ownflat_lap_t_nw = float(lp_t_full[flat_t_nowat].mean())
-        ownflat_lap_nowat_ratio = round(ownflat_lap_d / max(ownflat_lap_t_nw, 0.25), 4)
+        ownflat_lap_d_nw = float(lp_d_full[flat_d_nowat].mean())
+        ownflat_lap_nowat_ratio = round(ownflat_lap_d_nw / max(ownflat_lap_t_nw, 0.25), 4)
     else:
         ownflat_lap_nowat_ratio = ownflat_lap_ratio
 
@@ -552,6 +574,7 @@ def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray) -> 
         "flat_frac_ratio": flat_frac_ratio,
         "ownflat_lap_ratio": ownflat_lap_ratio,
         "ownflat_lap_nowat_ratio": ownflat_lap_nowat_ratio,
+        "lake_std_m": lake_std_m,
         "hp_ratio": round(hp_ratio, 4),
         "band0_ratio": b_ratios[0],
         **psd_fft,
@@ -615,6 +638,8 @@ def _aggregate_group(scores: list[dict], drawn_feats: list[np.ndarray], truth_fe
         "flat_frac_ratio_med": round(float(np.median([s["flat_frac_ratio"] for s in scores])), 4),
         "ownflat_lap_ratio_med": round(float(np.median([s["ownflat_lap_ratio"] for s in scores])), 4),
         "ownflat_lap_nowat_ratio_med": round(float(np.median([s["ownflat_lap_nowat_ratio"] for s in scores])), 4),
+        "lake_std_med_m": (round(float(np.median([s["lake_std_m"] for s in scores if s.get("lake_std_m") is not None])), 3)
+                           if any(s.get("lake_std_m") is not None for s in scores) else None),
         "hp_ratio_med": round(float(np.median(hps)), 4),
         "hp_within_20": f"{sum(0.8 <= v <= 1.2 for v in hps)}/{len(hps)}",
         "band0_ratio_med": round(float(np.median(b0s)), 4),
@@ -999,7 +1024,9 @@ def _make_g2_drawer(net, dev: torch.device, scale_meta: dict | None = None, step
     def draw_padded(pm_c: np.ndarray, sea_c: np.ndarray, out_n: int = 256,
                     crop_c0: int | None = None, seed: int = 11, fam_idx: int = -1,
                     amount: float = 0.0, amount_keep: bool = False,
-                    blur_s: float = 0.0, drain_keep: bool = True, apply_blur: bool = False) -> np.ndarray:
+                    blur_s: float = 0.0, drain_keep: bool = True, apply_blur: bool = False,
+                    lake_448: np.ndarray | None = None, lake_keep: bool = False,
+                    source_is_lidar: float | None = None, source_told: bool | None = None) -> np.ndarray:
         """Match training 80x80 coarse box (PAD_MARGIN=32 px) bit-for-bit before cropping out_n x out_n."""
         c0 = (96 // G.COARSE_FACTOR) if crop_c0 is None else crop_c0
         c_out = out_n // G.COARSE_FACTOR
@@ -1010,20 +1037,28 @@ def _make_g2_drawer(net, dev: torch.device, scale_meta: dict | None = None, step
             b1 = c0 + c_out + c_pad
             pm_box = pm_c[b0:b1, b0:b1]
             sea_box = sea_c[b0:b1, b0:b1]
+            p0, p1 = b0 * G.COARSE_FACTOR, b1 * G.COARSE_FACTOR
+            lake_box = lake_448[p0:p1, p0:p1] if lake_448 is not None else None
             local_i0 = G.PAD_MARGIN
         else:
             pm_box = pm_c
             sea_box = sea_c
+            lake_box = lake_448
             local_i0 = c0 * G.COARSE_FACTOR
 
         sk_f, sc_f, csp_f = N.prepare_canvas_cond(
             pm_box, sea_box, sm, blur_s=blur_s, drain_keep=drain_keep, apply_blur=apply_blur,
+            lake_240=lake_box, lake_keep=lake_keep,
         )
         i0_world = c0 * G.COARSE_FACTOR
         csp = torch.from_numpy(csp_f[:, local_i0:local_i0 + out_n, local_i0:local_i0 + out_n])[None].to(dev)
-        cv = torch.from_numpy(G.build_cond_vec_np(fam_idx, fam_idx >= 0, amount, amount_keep))[None].to(dev)
+        cv = torch.from_numpy(G.build_cond_vec_np(
+            fam_idx, fam_idx >= 0, amount, amount_keep,
+            source_is_lidar=source_is_lidar, source_told=source_told,
+        ))[None].to(dev)
         z = torch.from_numpy(G.world_noise(seed, i0_world, i0_world, out_n, out_n, G.OUT_CH))[None].to(dev)
-        y = N.sample_g2(net, csp, cv, steps=steps, noise=z, guide=guide, guide_net=guide_net,
+        z2 = torch.from_numpy(G.world_noise(seed + 1000003, i0_world, i0_world, out_n, out_n, G.OUT_CH))[None].to(dev)
+        y = N.sample_g2(net, csp, cv, steps=steps, noise=z, noise_mid=z2, seed=seed, guide=guide, guide_net=guide_net,
                         apg_eta=apg_eta, amp=amp)[0].cpu().numpy()
         return G.decode_target_np(
             y,
@@ -1032,11 +1067,16 @@ def _make_g2_drawer(net, dev: torch.device, scale_meta: dict | None = None, step
             scale_meta=sm,
         ).astype(np.float32)
 
-    def draw_tile_fn(sk_t, sc_t, csp_t, z_t, fam_idx=-1, amount=0.0, amount_keep=False):
+    def draw_tile_fn(sk_t, sc_t, csp_t, z_t, fam_idx=-1, amount=0.0, amount_keep=False,
+                     source_is_lidar=None, source_told=None, z_mid_t=None, seed: int = 77):
         csp = torch.from_numpy(csp_t)[None].to(dev)
-        cv = torch.from_numpy(G.build_cond_vec_np(fam_idx, fam_idx >= 0, amount, amount_keep))[None].to(dev)
-        y = N.sample_g2(net, csp, cv, steps=steps, noise=torch.from_numpy(z_t)[None].to(dev),
-                        guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)[0].cpu().numpy()
+        cv = torch.from_numpy(G.build_cond_vec_np(
+            fam_idx, fam_idx >= 0, amount, amount_keep,
+            source_is_lidar=source_is_lidar, source_told=source_told,
+        ))[None].to(dev)
+        zm = torch.from_numpy(z_mid_t)[None].to(dev) if z_mid_t is not None else None
+        y = N.sample_g2(net, csp, cv, steps=steps, noise=torch.from_numpy(z_t)[None].to(dev), noise_mid=zm,
+                        seed=seed, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)[0].cpu().numpy()
         return G.decode_target_np(y, sk_t, sc_t, scale_meta=sm)
 
     return draw_padded, draw_tile_fn
@@ -1048,9 +1088,12 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
                    g2_scale_meta: dict | None = None, g2_steps: int = 1,
                    g2_guide: float = 1.0, g2_guide_net=None, g2_apg_eta: float = 1.0, amp: bool = False,
                    fixture_path: Path | str = FIX_PATH, skip_lv30: bool = False,
-                   return_buyer_vis: bool = False):
+                   return_buyer_vis: bool = False, split: str = "all"):
     z = np.load(fixture_path, allow_pickle=True)
-    metas = json.loads(str(z["meta"].item()))
+    all_metas = json.loads(str(z["meta"].item()))
+    has_splits = any("split" in m for m in all_metas)
+    metas = [m for m in all_metas if (split == "all" or not has_splits or m.get("split") == split)]
+    is_v2_g2 = bool(mode == "g2" and g2_net is not None and int(getattr(g2_net, "cin", 8)) >= 10)
 
     fork_ref = None
     g2_draw_pad, g2_draw_tile = None, None
@@ -1079,6 +1122,8 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
 
         truth = z[f"truth240_{idx}"].astype(np.float64)
         sea = z[f"sea240_{idx}"].astype(np.float64)
+        lake240 = z[f"lake240_{idx}"].astype(np.float64) if f"lake240_{idx}" in z.files else None
+        lake448 = z[f"lake448_{idx}"].astype(np.float32) if f"lake448_{idx}" in z.files else None
         pm_c, ps_c, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
         c0_448 = 96 // G.COARSE_FACTOR
         fam = G.norm_family(m["family"])
@@ -1091,12 +1136,16 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
         elif mode == "ref_fork240":
             drawn = fork_ref.draw_256(z[f"h448_{idx}"], m["lat"], m["lon"], family=m["family"], seed=11)
         elif mode == "g2":
-            drawn = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=100 + idx, fam_idx=fi)
+            drawn = g2_draw_pad(
+                pm_c, s_c, out_n=256, crop_c0=c0_448, seed=100 + idx, fam_idx=fi,
+                lake_448=lake448, lake_keep=(lake448 is not None),
+                source_is_lidar=(0.0 if is_v2_g2 else None), source_told=(True if is_v2_g2 else None),
+            )
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
         drawn_vis[m["name"]] = drawn.astype(np.float32)
-        sc = score_window(drawn, truth, sea)
+        sc = score_window(drawn, truth, sea, lake_mask=lake240)
         per_window[m["name"]] = sc
         df, tf = _patch_feats_240(drawn, sea), _patch_feats_240(truth, sea)
         sdf, stf = _struct_feats_240(drawn, sea), _struct_feats_240(truth, sea)
@@ -1130,14 +1179,28 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
 
         if m["has_lidar"]:
             lid = z[f"lidar240_{idx}"].astype(np.float64)
-            sc_l = score_window(drawn, lid, sea)
+            if is_v2_g2:
+                # Independent coarse plan from LiDAR h448 when stored (cancels vertical datum offset!)
+                if f"lidar_h448_{idx}" in z.files:
+                    pm_l, _, s_l = _plan_from_h(z[f"lidar_h448_{idx}"], z[f"sea56_{idx}"])
+                else:
+                    pm_l, s_l = pm_c, s_c
+                drawn_lid = g2_draw_pad(
+                    pm_l, s_l, out_n=256, crop_c0=c0_448, seed=100 + idx, fam_idx=fi,
+                    lake_448=lake448, lake_keep=(lake448 is not None),
+                    source_is_lidar=1.0, source_told=True,
+                )
+                df_l, sdf_l = _patch_feats_240(drawn_lid, sea), _struct_feats_240(drawn_lid, sea)
+            else:
+                drawn_lid, df_l, sdf_l = drawn, df, sdf
+            sc_l = score_window(drawn_lid, lid, sea, lake_mask=lake240)
             scores_lid.append(sc_l)
             tfl = _patch_feats_240(lid, sea)
             stfl = _struct_feats_240(lid, sea)
-            if len(df) and len(tfl):
-                fd_lid.append(df); ft_lid.append(tfl)
-            if len(sdf) and len(stfl):
-                sfd_lid.append(sdf); sft_lid.append(stfl)
+            if len(df_l) and len(tfl):
+                fd_lid.append(df_l); ft_lid.append(tfl)
+            if len(sdf_l) and len(stfl):
+                sfd_lid.append(sdf_l); sft_lid.append(stfl)
 
     # Seam & order probe on Alps 384x384 (272x272 valid interior)
     c0_448 = 96 // G.COARSE_FACTOR
@@ -1207,30 +1270,62 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
             rho_h = _corr2(h00[56:200, 184:200], h01[56:200, 56:72])
             seam_res["rho_feather_s25"] = round(0.5 * (rho_v + rho_h), 4)
 
-    # Relief dial probe (`amount` sweep), `blur_s` probe, `drain_drop` probe, and `family_swap` (G2)
-    dial_res, blur_res, drain_drop_res, family_swap_res, sw_outs = {}, {}, {}, {}, {}
+    # Causal probes: `source_lidar_preserve` (v2) / `dial_probe` (legacy), `blur_s`, `drain_drop`, `family_swap`
+    dial_res, blur_res, drain_drop_res, family_swap_res, src_pres_res, sw_outs = {}, {}, {}, {}, {}, {}
     if mode == "g2":
-        by_name = {m["name"]: m for m in metas}
-        probe_names = ("co_grand_canyon", "alps_bernese", "karst_guilin", "andes_cordillera")
+        by_name = {m["name"]: m for m in all_metas}
+        probe_names = [n for n in ("co_grand_canyon", "alps_bernese", "karst_guilin", "andes_cordillera") if n in by_name]
+        if not probe_names:
+            probe_names = [m["name"] for m in metas[:4]]
 
-        # 1) Relief dial probe: sweep amount in [-0.75, -0.35, 0.0, +0.35, +0.75] (exact lv30 dial test)
-        am_vals = (-0.75, -0.35, 0.0, 0.35, 0.75)
-        hp_by_am = {av: [] for av in am_vals}
-        for pname in probe_names:
-            m = by_name[pname]; idx = m["idx"]
-            pm_c, _, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
-            truth = z[f"truth240_{idx}"].astype(np.float64)
-            sea = z[f"sea240_{idx}"].astype(np.float64)
-            fi = G.FAMILIES.index(G.norm_family(m["family"]))
-            for av in am_vals:
-                out = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=200 + idx, fam_idx=fi, amount=av, amount_keep=True)
-                hp_by_am[av].append(score_window(out, truth, sea)["hp_ratio"])
-        hp_meds = [round(float(np.median(hp_by_am[av])), 4) for av in am_vals]
-        dial_res = {
-            "amount_vals": list(am_vals),
-            "hp_ratio_med": hp_meds,
-            "monotonic": all(hp_meds[i + 1] > hp_meds[i] for i in range(len(hp_meds) - 1)),
-        }
+        if is_v2_g2:
+            # Non-LiDAR biome preservation probe (source_is_lidar: 0 -> 1 on Everest, Guilin, Sahara, Andes, Amazon)
+            pres_names = [n for n in ("him_everest", "karst_guilin", "sahara_tassili", "andes_iquique", "amazon_central") if n in by_name]
+            if not pres_names:
+                pres_names = [m["name"] for m in metas if not m.get("has_lidar")][:4]
+            d_hp, d_p48, d_flat = [], [], []
+            for pname in pres_names:
+                m = by_name[pname]; idx = m["idx"]
+                pm_c, _, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
+                truth = z[f"truth240_{idx}"].astype(np.float64)
+                sea = z[f"sea240_{idx}"].astype(np.float64)
+                lake240 = z[f"lake240_{idx}"].astype(np.float64) if f"lake240_{idx}" in z.files else None
+                lake448 = z[f"lake448_{idx}"].astype(np.float32) if f"lake448_{idx}" in z.files else None
+                fi = G.FAMILIES.index(G.norm_family(m["family"])) if G.norm_family(m["family"]) else -1
+                o0 = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=210 + idx, fam_idx=fi,
+                                 lake_448=lake448, lake_keep=(lake448 is not None), source_is_lidar=0.0, source_told=True)
+                o1 = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=210 + idx, fam_idx=fi,
+                                 lake_448=lake448, lake_keep=(lake448 is not None), source_is_lidar=1.0, source_told=True)
+                s0 = score_window(o0, truth, sea, lake_mask=lake240)
+                s1 = score_window(o1, truth, sea, lake_mask=lake240)
+                d_hp.append(s1["hp_ratio"] / max(s0["hp_ratio"], 1e-4))
+                d_p48.append(s1["psd_048_070_ratio"] / max(s0["psd_048_070_ratio"], 1e-4))
+                d_flat.append(s1["ownflat_lap_nowat_ratio"] / max(s0["ownflat_lap_nowat_ratio"], 1e-4))
+            src_pres_res = {
+                "n_sites": len(pres_names),
+                "hp_1_over_0_med": round(float(np.median(d_hp)), 4) if d_hp else 1.0,
+                "psd48_1_over_0_med": round(float(np.median(d_p48)), 4) if d_p48 else 1.0,
+                "ownflat_1_over_0_med": round(float(np.median(d_flat)), 4) if d_flat else 1.0,
+            }
+        else:
+            # Legacy relief dial probe (`amount` sweep)
+            am_vals = (-0.75, -0.35, 0.0, 0.35, 0.75)
+            hp_by_am = {av: [] for av in am_vals}
+            for pname in probe_names:
+                m = by_name[pname]; idx = m["idx"]
+                pm_c, _, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
+                truth = z[f"truth240_{idx}"].astype(np.float64)
+                sea = z[f"sea240_{idx}"].astype(np.float64)
+                fi = G.FAMILIES.index(G.norm_family(m["family"]))
+                for av in am_vals:
+                    out = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=200 + idx, fam_idx=fi, amount=av, amount_keep=True)
+                    hp_by_am[av].append(score_window(out, truth, sea)["hp_ratio"])
+            hp_meds = [round(float(np.median(hp_by_am[av])), 4) for av in am_vals]
+            dial_res = {
+                "amount_vals": list(am_vals),
+                "hp_ratio_med": hp_meds,
+                "monotonic": all(hp_meds[i + 1] > hp_meds[i] for i in range(len(hp_meds) - 1)),
+            }
 
         # 2) Blur-compensation probe (blur_s = 0.65 on blurred 960 m inputs, matching G1 / soft blockout handoff)
         bl_hp, bl_b0, bl_flat = [], [], []
@@ -1239,47 +1334,52 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
             pm_c, _, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
             truth = z[f"truth240_{idx}"].astype(np.float64)
             sea = z[f"sea240_{idx}"].astype(np.float64)
-            fi = G.FAMILIES.index(G.norm_family(m["family"]))
-            out = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=250 + idx, fam_idx=fi, blur_s=0.65, apply_blur=True)
+            fi = G.FAMILIES.index(G.norm_family(m["family"])) if G.norm_family(m["family"]) else -1
+            out = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=250 + idx, fam_idx=fi, blur_s=0.65, apply_blur=True,
+                              source_is_lidar=(0.0 if is_v2_g2 else None), source_told=(True if is_v2_g2 else None))
             sc_b = score_window(out, truth, sea)
             bl_hp.append(sc_b["hp_ratio"])
             bl_b0.append(sc_b["band0_ratio"])
-            bl_flat.append(sc_b["flat_lap_ratio"])
+            bl_flat.append(sc_b["ownflat_lap_nowat_ratio"])
         blur_res = {
             "blur_s": 0.65,
             "hp_ratio_med": round(float(np.median(bl_hp)), 4),
             "band0_ratio_med": round(float(np.median(bl_b0)), 4),
-            "flat_lap_ratio_med": round(float(np.median(bl_flat)), 4),
+            "ownflat_lap_nowat_med": round(float(np.median(bl_flat)), 4),
         }
 
         # 3) Drainage-dropped probe (drain_keep=False, verifying standalone / blockout inference stays crisp)
+        dd_names = [n for n in sorted(LV30_PICK) if n in by_name] or probe_names
         dd_hp, dd_b0, dd_flat = [], [], []
-        for pname in sorted(LV30_PICK):
+        for pname in dd_names:
             m = by_name[pname]; idx = m["idx"]
             pm_c, _, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
             truth = z[f"truth240_{idx}"].astype(np.float64)
             sea = z[f"sea240_{idx}"].astype(np.float64)
-            fi = G.FAMILIES.index(G.norm_family(m["family"]))
-            out = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=300 + idx, fam_idx=fi, drain_keep=False)
+            fi = G.FAMILIES.index(G.norm_family(m["family"])) if G.norm_family(m["family"]) else -1
+            out = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=300 + idx, fam_idx=fi, drain_keep=False,
+                              source_is_lidar=(0.0 if is_v2_g2 else None), source_told=(True if is_v2_g2 else None))
             sc_d = score_window(out, truth, sea)
             dd_hp.append(sc_d["hp_ratio"])
             dd_b0.append(sc_d["band0_ratio"])
-            dd_flat.append(sc_d["flat_lap_ratio"])
+            dd_flat.append(sc_d["ownflat_lap_nowat_ratio"])
         drain_drop_res = {
             "n_windows": len(dd_hp),
             "hp_ratio_med": round(float(np.median(dd_hp)), 4),
             "band0_ratio_med": round(float(np.median(dd_b0)), 4),
-            "flat_lap_ratio_med": round(float(np.median(dd_flat)), 4),
+            "ownflat_lap_nowat_med": round(float(np.median(dd_flat)), 4),
         }
 
-        # 4) Family-swap probe on Grand Canyon across 4 distinct landforms
+        # 4) Family-swap probe on Grand Canyon (or first available site) across 4 distinct landforms
         swap_fams = ("canyon", "glacial", "karst", "plains")
-        m_sw = by_name["co_grand_canyon"]; idx_sw = m_sw["idx"]
+        sw_site = "co_grand_canyon" if "co_grand_canyon" in by_name else probe_names[0]
+        m_sw = by_name[sw_site]; idx_sw = m_sw["idx"]
         pm_sw, _, s_sw = _plan_from_h(z[f"h448_{idx_sw}"], z[f"sea56_{idx_sw}"])
         sw_spreads = {}
         for fn in swap_fams:
             fi = G.FAMILIES.index(fn)
-            sw_h = g2_draw_pad(pm_sw, s_sw, out_n=256, crop_c0=c0_448, seed=555, fam_idx=fi)
+            sw_h = g2_draw_pad(pm_sw, s_sw, out_n=256, crop_c0=c0_448, seed=555, fam_idx=fi,
+                               source_is_lidar=(1.0 if is_v2_g2 else None), source_told=(True if is_v2_g2 else None))
             sw_outs[fn] = sw_h.astype(np.float32)
             _, sp_sw = G.detrended_spread_240_to_plan(sw_h)
             sw_spreads[fn] = round(float(np.median(sp_sw[sp_pad:-sp_pad, sp_pad:-sp_pad])), 2)
@@ -1290,7 +1390,7 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
                 db = sw_outs[swap_fams[b_i]][16:-16, 16:-16]
                 pair_rms.append(float(np.sqrt(np.mean((da - db) ** 2))))
         family_swap_res = {
-            "site": "co_grand_canyon",
+            "site": sw_site,
             "families": list(swap_fams),
             "pairwise_rms_med_m": round(float(np.median(pair_rms)), 2),
             "spread_med_m": sw_spreads,
@@ -1299,6 +1399,8 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
     # Buyer-style map probe (blockout, noise, azgaar, sketch; rendered with blur_s=0.65, drain_keep=False)
     buyer_res, buyer_vis = {}, {}
     for bname in ("buyer_blockout", "buyer_noise", "buyer_azgaar", "buyer_sketch"):
+        if f"{bname}_h448" not in z.files:
+            continue
         bpm, bps_raw, bsea = _plan_from_h(z[f"{bname}_h448"])
         bps = np.maximum(bps_raw, 18.0).astype(np.float32)
         if mode == "baseline_cubic":
@@ -1309,7 +1411,8 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
             bd = fork_ref.draw_256(z[f"{bname}_h448"], 45.0, 8.0, family="glacial", seed=11)
         elif mode == "g2":
             bd = g2_draw_pad(bpm, bsea, out_n=256, crop_c0=c0_448, seed=400, fam_idx=-1,
-                             amount=0.5, amount_keep=True, blur_s=0.65, drain_keep=False)
+                             blur_s=0.65, drain_keep=False,
+                             source_is_lidar=(1.0 if is_v2_g2 else None), source_told=(True if is_v2_g2 else None))
         buyer_res[bname] = _score_buyer_single(bd)
         buyer_vis[bname] = bd.astype(np.float32)
     for fn, arr in sw_outs.items():
@@ -1334,12 +1437,14 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
 
     report = {
         "mode": mode,
+        "split": split,
         "below_60": _aggregate_group(scores_le60, fd_le60, ft_le60, sfd_le60, sft_le60),
         "below_60_nonkarst_hydro": nk_hydro,
         "above_60": _aggregate_group(scores_gt60, fd_gt60, ft_gt60, sfd_gt60, sft_gt60),
         "lidar_240": _aggregate_group(scores_lid, fd_lid, ft_lid, sfd_lid, sft_lid),
         "coastal": _aggregate_group(scores_coast, fd_c, ft_c, sfd_c, sft_c),
         "seam": seam_res,
+        "source_lidar_preserve": src_pres_res,
         "dial_probe": dial_res,
         "blur_probe": blur_res,
         "drain_drop_probe": drain_drop_res,
@@ -1418,13 +1523,19 @@ def run_all_baselines():
 
 def render_g2_sheet(fixture_path: Path | str, drawn_vis: dict[str, np.ndarray],
                     buyer_vis: dict[str, np.ndarray], out_jpg: Path | str, title: str = "G2"):
-    """Render a 2-block inspection sheet: 8 held-out regions (truth vs G2, incl. >60 deg) + 4 buyer maps (in vs G2)."""
+    """Render a 2-block inspection sheet: up to 8 held-out regions (truth vs G2) + 4 buyer maps (in vs G2)."""
     z = np.load(fixture_path, allow_pickle=True)
     metas = {m["name"]: m for m in json.loads(str(z["meta"].item()))}
-    vis_names = [
+    pref = [
         "co_grand_canyon", "alps_bernese", "him_everest", "karst_guilin",
         "sahara_tassili", "andes_iquique", "norway_sognefjord", "alaska_denali",
     ]
+    vis_names = [n for n in pref if n in drawn_vis]
+    for n in drawn_vis:
+        if n not in vis_names and len(vis_names) < 8:
+            vis_names.append(n)
+    if len(vis_names) % 2 == 1:
+        vis_names = vis_names[:-1]
     px = 256
     rows = []
     for i in range(0, len(vis_names), 2):
@@ -1435,8 +1546,8 @@ def render_g2_sheet(fixture_path: Path | str, drawn_vis: dict[str, np.ndarray],
             row.paste(_panel(z[f"truth240_{idx}"], f"{name}: truth", px=px), (j * 2 * px, 0))
             row.paste(_panel(drawn_vis[name], f"{name}: {title}", px=px), ((j * 2 + 1) * px, 0))
         rows.append(row)
-    b_names = ("buyer_blockout", "buyer_noise", "buyer_azgaar", "buyer_sketch")
-    for i in range(0, len(b_names), 2):
+    b_names = [bn for bn in ("buyer_blockout", "buyer_noise", "buyer_azgaar", "buyer_sketch") if bn in buyer_vis]
+    for i in range(0, len(b_names) - (len(b_names) % 2), 2):
         row = Image.new("RGB", (px * 4, px), (20, 20, 20))
         for j in range(2):
             bn = b_names[i + j]
@@ -1450,6 +1561,8 @@ def render_g2_sheet(fixture_path: Path | str, drawn_vis: dict[str, np.ndarray],
         for k, fn in enumerate(swap_fams):
             row.paste(_panel(buyer_vis[f"swap_{fn}"], f"swap({fn}) untold", px=px), (k * px, 0))
         rows.append(row)
+    if not rows:
+        return
     sheet = Image.new("RGB", (px * 4, px * len(rows)), (20, 20, 20))
     for k, r in enumerate(rows):
         sheet.paste(r, (0, k * px))
@@ -1463,6 +1576,7 @@ def main():
     ap.add_argument("--build-fixture", action="store_true")
     ap.add_argument("--run", choices=("baseline_cubic", "baseline_fbm", "ref_fork240", "g2", "all"))
     ap.add_argument("--fixture", default=str(FIX_PATH))
+    ap.add_argument("--split", choices=("all", "val", "test"), default="all")
     ap.add_argument("--g2-ckpt", default="")
     ap.add_argument("--g2-guide-ckpt", default="")
     ap.add_argument("--g2-steps", type=int, default=1)
@@ -1481,21 +1595,21 @@ def main():
         import g2_net as N
         assert a.g2_ckpt, "--g2-ckpt required for --run g2"
         dev = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
-
         net, info = N.load_g2_from_ckpt(a.g2_ckpt, dev)
-        sc_meta = N.extract_scale_meta(info["meta"])
-        guide_net = N.load_g2_from_ckpt(a.g2_guide_ckpt, dev)[0] if a.g2_guide_ckpt else None
+        sm = N.extract_scale_meta(info["meta"])
+        gnet = N.load_g2_from_ckpt(a.g2_guide_ckpt, dev)[0] if a.g2_guide_ckpt else None
         rep, vis, bvis = evaluate_model(
-            "g2", g2_net=net, g2_dev=dev, g2_scale_meta=sc_meta, g2_steps=a.g2_steps, g2_guide=a.g2_guide,
-            g2_guide_net=guide_net, g2_apg_eta=a.g2_apg_eta, amp=a.amp,
-            fixture_path=a.fixture, skip_lv30=a.skip_lv30, return_buyer_vis=True,
+            "g2", g2_net=net, g2_dev=dev, g2_scale_meta=sm, g2_steps=a.g2_steps,
+            g2_guide=a.g2_guide, g2_guide_net=gnet, g2_apg_eta=a.g2_apg_eta,
+            amp=a.amp, fixture_path=a.fixture, skip_lv30=a.skip_lv30,
+            return_buyer_vis=True, split=a.split,
         )
-        out_p = Path(a.out) if a.out else (OUT_EVIDENCE / "g2_eval.json")
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(rep, indent=1) + "\n")
         if a.sheet:
-            render_g2_sheet(a.fixture, vis, bvis, a.sheet, title=f"G2 s={a.g2_steps}")
-        print(json.dumps({k: rep[k] for k in ("mode", "below_60", "below_60_nonkarst_hydro", "above_60", "lidar_240", "coastal", "seam", "dial_probe", "blur_probe", "drain_drop_probe", "family_swap_probe", "downstream_lv30")}, indent=1))
+            render_g2_sheet(a.fixture, vis, bvis, a.sheet, title=f"G2 s={a.g2_steps} ({a.split})")
+        if a.out:
+            Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.out).write_text(json.dumps(rep, indent=2) + "\n")
+        print(json.dumps({k: rep[k] for k in ("mode", "split", "below_60", "below_60_nonkarst_hydro", "above_60", "lidar_240", "coastal", "seam", "source_lidar_preserve", "dial_probe", "blur_probe", "drain_drop_probe", "family_swap_probe", "downstream_lv30") if k in rep}, indent=1))
     elif a.run:
         OUT_EVIDENCE.mkdir(parents=True, exist_ok=True)
         rep, _ = evaluate_model(a.run, fixture_path=a.fixture, skip_lv30=a.skip_lv30)

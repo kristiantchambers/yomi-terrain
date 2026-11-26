@@ -305,16 +305,74 @@ def nyquist_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: 
     return 0.65 * loss_fft + 0.35 * loss_lap
 
 
-def overlap_consistency_loss(h_a: torch.Tensor, h_b: torch.Tensor, dy: int, dx: int) -> torch.Tensor:
-    """L1 shift-consistency loss on overlapping interior strip between two shifted crops."""
+def overlap_consistency_loss(h_a: torch.Tensor, h_b: torch.Tensor, dy: int, dx: int, halo: int = G.HALO) -> torch.Tensor:
+    """L1 shift-consistency loss on the halo-cropped interior overlap between two shifted crops."""
     H, W = h_a.shape[-2], h_a.shape[-1]
     ya0, ya1 = max(0, dy), min(H, H + dy)
     xa0, xa1 = max(0, dx), min(W, W + dx)
     yb0, yb1 = max(0, -dy), min(H, H - dy)
     xb0, xb1 = max(0, -dx), min(W, W - dx)
-    a = h_a[:, ya0 + 16:ya1 - 16, xa0 + 16:xa1 - 16]
-    b = h_b[:, yb0 + 16:yb1 - 16, xb0 + 16:xb1 - 16]
+    m = min(int(halo), max(16, (min(ya1 - ya0, xa1 - xa0) - 32) // 2))
+    a = h_a[:, ya0 + m:ya1 - m, xa0 + m:xa1 - m]
+    b = h_b[:, yb0 + m:yb1 - m, xb0 + m:xb1 - m]
     return (a - b).abs().mean()
+
+
+def lake_flatness_loss(h_gen: torch.Tensor, lake_mask: torch.Tensor, lake_told: torch.Tensor) -> torch.Tensor:
+    """Enforce flat lake surfaces strictly on 1-px-eroded WBM lake interiors (lake_mask > 0.90) when lake_told == 1.
+
+    NEVER applied to rivers (WBM code 3) or shorelines. Penalizes local gradient & Laplacian inside pure lakes.
+    """
+    hg = h_gen.float()
+    lk = (lake_mask.float() > 0.90).float()
+    # 1-px morphological erosion via min-pool (-max_pool(-lk))
+    eroded = -F.max_pool2d(-lk[:, None], kernel_size=3, stride=1, padding=1)[:, 0]
+    lt = lake_told.float().view(-1, 1, 1) if lake_told.ndim == 1 else lake_told.float()
+    active = eroded * (lt > 0.5).float()
+    denom = active.sum()
+    if float(denom.item()) < 8.0:
+        return hg.new_zeros(())
+    p = F.pad(hg[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+    gx = 0.5 * (p[:, 1:-1, 2:] - p[:, 1:-1, :-2])
+    gy = 0.5 * (p[:, 2:, 1:-1] - p[:, :-2, 1:-1])
+    lap = p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2] + p[:, 1:-1, 2:] - 4.0 * hg
+    grad_mag = torch.sqrt(gx.pow(2) + gy.pow(2) + 1e-4)
+    return ((grad_mag + 0.5 * lap.abs()) * active).sum() / denom.clamp(min=8.0)
+
+
+def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: torch.Tensor,
+                           sea_mask: torch.Tensor, is_karst: torch.Tensor | None = None) -> torch.Tensor:
+    """Scale-normalized excess soft-sink across 1x/2x/4x thalweg min-pools on non-karst dry land."""
+    hg, hr = h_gen.float(), h_real.float().detach()
+    sc = sc_eff.float().clamp(min=1.0)
+    land = (sea_mask.float() < 0.10).float()
+    if is_karst is not None:
+        land = land * (1.0 - is_karst.float().view(-1, 1, 1))
+    tot = hg.new_zeros(())
+    for k in (1, 2, 4):
+        if k == 1:
+            g_k, r_k, l_k, s_k = hg, hr, land, sc
+        else:
+            g_k = -F.max_pool2d(-hg[:, None], kernel_size=k, stride=k)[:, 0]
+            r_k = -F.max_pool2d(-hr[:, None], kernel_size=k, stride=k)[:, 0]
+            l_k = -F.max_pool2d(-land[:, None], kernel_size=k, stride=k)[:, 0]
+            s_k = F.avg_pool2d(sc[:, None], kernel_size=k, stride=k)[:, 0].clamp(min=1.0)
+        # 8-neighbor minimum via 3x3 min-pool with center masked out
+        def _ss(x):
+            p = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+            nb = torch.stack([
+                p[:, :-2, :-2], p[:, :-2, 1:-1], p[:, :-2, 2:],
+                p[:, 1:-1, :-2],                 p[:, 1:-1, 2:],
+                p[:, 2:, :-2],  p[:, 2:, 1:-1],  p[:, 2:, 2:],
+            ], dim=0).amin(dim=0)
+            return F.relu(nb - x)
+        ss_g = _ss(g_k)
+        ss_r = F.max_pool2d(_ss(r_k)[:, None], kernel_size=5, stride=1, padding=2)[:, 0]
+        excess = F.relu(ss_g - ss_r) / s_k
+        sl = slice(2, -2)
+        m = l_k[:, sl, sl]
+        tot = tot + (excess[:, sl, sl] * m).sum() / m.sum().clamp(min=16.0)
+    return tot / 3.0
 
 
 def selftest():
