@@ -548,12 +548,32 @@ def warp_tiles_to_laea_240(
 
     etopo = np.full((n, n), np.nan, dtype=np.float32)
     if isinstance(etopo_ds, dict):
-        reproject(
-            source=etopo_ds["arr"], destination=etopo,
-            src_transform=etopo_ds["transform"], src_crs=etopo_ds["crs"], src_nodata=etopo_ds["nodata"],
-            dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
-            resampling=Resampling.bilinear,
-        )
+        west, south, east, north = transform_bounds(dst_crs, "EPSG:4326", -half, -half, half, half, densify_pts=12)
+        arr_e = etopo_ds["arr"]
+        tf_e = etopo_ds["transform"]
+        H_e, W_e = arr_e.shape
+        if west < -178.0 or east > 178.0:
+            reproject(
+                source=arr_e, destination=etopo,
+                src_transform=tf_e, src_crs=etopo_ds["crs"], src_nodata=etopo_ds["nodata"],
+                dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
+                resampling=Resampling.bilinear,
+            )
+        else:
+            col0, row0 = ~tf_e * (max(-180.0, west - 0.15), min(90.0, north + 0.15))
+            col1, row1 = ~tf_e * (min(180.0, east + 0.15), max(-90.0, south - 0.15))
+            c0 = max(0, int(math.floor(min(col0, col1))))
+            c1 = min(W_e, int(math.ceil(max(col0, col1))))
+            r0 = max(0, int(math.floor(min(row0, row1))))
+            r1 = min(H_e, int(math.ceil(max(row0, row1))))
+            sub_e = arr_e[r0:r1, c0:c1]
+            sub_tf = tf_e * rasterio.Affine.translation(c0, r0)
+            reproject(
+                source=sub_e, destination=etopo,
+                src_transform=sub_tf, src_crs=etopo_ds["crs"], src_nodata=etopo_ds["nodata"],
+                dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
+                resampling=Resampling.bilinear,
+            )
     else:
         reproject(
             source=rasterio.band(etopo_ds, 1), destination=etopo,
@@ -1013,7 +1033,7 @@ def _generate_global_g2_candidates(
             and not G.footprint_excluded_from_training(la, lo, half_side_km=38.4, azimuth_deg=45.0, margin_km=50.0)
         )
 
-    for fam in rng.choice(fam_names, size=int(n_fam * 1.25), p=fam_w):
+    for fam in rng.choice(fam_names, size=int(n_fam * 1.06), p=fam_w):
         pts = anchors[str(fam)]
         la0, lo0 = pts[int(rng.integers(0, len(pts)))]
         la = float(np.clip(la0 + rng.uniform(-0.35, 0.35), -57.0, 83.0))
@@ -1037,9 +1057,9 @@ def _generate_global_g2_candidates(
             if _ok(la, lo):
                 jobs.append((la, lo, "", bucket))
 
-    _pick_clustered(coast_le60, int(n_glob * 0.60), "global_le60", max_unique_tiles=900)
-    _pick_clustered(land_le60, int(n_glob * 0.70), "global_le60", max_unique_tiles=2000)
-    _pick_clustered(land_gt60, int(n_gt60 * 1.65), "gt60", max_unique_tiles=800)
+    _pick_clustered(coast_le60, int(n_glob * 0.50), "global_le60", max_unique_tiles=900)
+    _pick_clustered(land_le60, int(n_glob * 0.60), "global_le60", max_unique_tiles=2000)
+    _pick_clustered(land_gt60, int(n_gt60 * 1.45), "gt60", max_unique_tiles=800)
     _pick_clustered(ocean_pts, int(n_ocean * 1.15), "ocean", max_unique_tiles=1200)
     return jobs
 
@@ -1063,11 +1083,13 @@ def pack_g2_global(
     chm_cache = _ChmCache(cache_dir / "meta_chm", meta_index, keep_files=False)
 
     jobs = _generate_global_g2_candidates(n_target, cop_tiles, etopo_path, seed=seed)
+    # Keep ocean strictly at 11% quota, while allowing ALL pre-balanced land blocks (-57..+83) to complete
+    # with ZERO south-to-north cutoff (candidates are already sized to ~1.0x n_target after coastal/ice filtering!).
     quotas = {
-        "family": int(round(n_target * 0.44)),
-        "global_le60": int(round(n_target * 0.31)),
-        "gt60": int(round(n_target * 0.14)),
-        "ocean": n_target - int(round(n_target * 0.44)) - int(round(n_target * 0.31)) - int(round(n_target * 0.14)),
+        "family": 10**9,
+        "global_le60": 10**9,
+        "gt60": 10**9,
+        "ocean": int(round(n_target * 0.11)),
     }
     ice_cap = max(1, int(math.floor(0.018 * n_target)))
 
@@ -1144,9 +1166,8 @@ def pack_g2_global(
         print(f"  [ocean batch] done: ocean={counts['ocean']}/{quotas['ocean']} ({time.time()-t0:.1f}s)", flush=True)
 
     # 2. Geographic row-major sweep over land 10x10 blocks (maximizes CHM LRU reuse + parallel LAEA warp!)
+    # Process ALL land blocks to completion so northern latitudes (+48..+83) are NEVER truncated!
     for bi, b10 in enumerate(block_order):
-        if total_written + len(buf) >= n_target:
-            break
         if b10 in done_blocks:
             continue
         bjobs = [j for j in blocks[b10] if counts.get(j[3], 0) < quotas.get(j[3], 0)]
@@ -1193,8 +1214,6 @@ def pack_g2_global(
             for item in ex.map(_warp_land, bjobs):
                 if item is None:
                     continue
-                if total_written + len(buf) >= n_target:
-                    break
                 bkt = item["meta"]["bucket"]
                 if counts[bkt] >= quotas[bkt]:
                     continue
