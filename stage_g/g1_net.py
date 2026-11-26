@@ -169,7 +169,7 @@ def synthesize_g1_tiled(
     if tile_order is not None:
         coords = list(tile_order)
 
-    w_tile = N._raised_cosine_window(G1.WIN, G1.HALO, G1.FEATHER)
+    w_tile = N._feather_weights_2d(G1.WIN, G1.HALO)
     num = np.zeros((H_out, W_out), dtype=np.float64)
     den = np.zeros((H_out, W_out), dtype=np.float64)
 
