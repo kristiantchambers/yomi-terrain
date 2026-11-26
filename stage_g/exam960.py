@@ -178,6 +178,20 @@ def _window_metrics(drawn: np.ndarray, truth: np.ndarray, c7680: np.ndarray, sea
     b0_t = max(float(np.std((t - ndimage.gaussian_filter(t, 1.0, mode="mirror"))[sl, sl])), 1e-4)
     b0_ratio = b0_d / b0_t
 
+    # Radial FFT finest-band amplitude ratio (2.0-2.9 px, scale-equivalent to G2 psd_048_070)
+    a_d = d[sl, sl] - float(d[sl, sl].mean())
+    a_t = t[sl, sl] - float(t[sl, sl].mean())
+    n_i = a_d.shape[0]
+    w1 = np.hanning(n_i)
+    win = np.outer(w1, w1)
+    Pd = np.abs(np.fft.rfft2(a_d * win)) ** 2
+    Pt = np.abs(np.fft.rfft2(a_t * win)) ** 2
+    ky = np.fft.fftfreq(n_i, d=1.0)
+    kx = np.fft.rfftfreq(n_i, d=1.0)
+    k = np.hypot(ky[:, None], kx[None, :])
+    m_nyq = (k > 1.0 / 2.92) & (k <= 1.0 / 2.0)
+    psd_nyq = float(math.sqrt(max(float(Pd[m_nyq].mean()), 0.0) / max(float(Pt[m_nyq].mean()), 1e-12))) if m_nyq.sum() >= 4 else 1.0
+
     # Coarse plan mean drift on interior 7.68 km cells
     c_d = G1.coarse_mean_7680(d)
     c_t = c7680[G1.PAD_MARGIN // G1.COARSE_FACTOR: -(G1.PAD_MARGIN // G1.COARSE_FACTOR),
@@ -189,10 +203,22 @@ def _window_metrics(drawn: np.ndarray, truth: np.ndarray, c7680: np.ndarray, sea
     hs_t = _hillshade_960(t, dx=G1.DX)[sl, sl]
     hs_corr = float(np.corrcoef(hs_d.ravel(), hs_t.ravel())[0, 1]) if hs_t.std() > 1e-6 else 1.0
 
-    # Soft sink & flood pit hydrology on 960 m grid
-    nb_min_d = ndimage.minimum_filter(d, size=3, mode="nearest")
-    nb_min_t = ndimage.minimum_filter(t, size=3, mode="nearest")
-    # Center vs min of 8 neighbors: use rank/erode excluding center via footprint
+    # Structure-tensor coherence (anisotropic continuous ridges vs isotropic crumbs) & Hessian crease sharpness
+    land_in = (sea[sl, sl] < 0.25)
+    if land_in.sum() >= 100:
+        coh_d = float(np.mean(EX2._coherence_map(d)[sl, sl][land_in]))
+        coh_t = float(np.mean(EX2._coherence_map(t)[sl, sl][land_in]))
+        hess_d = EX2._hessian_p95(d, sea)
+        hess_t = max(EX2._hessian_p95(t, sea), 1e-4)
+        hess_ratio = float(hess_d / hess_t)
+    else:
+        coh_d, coh_t, hess_ratio = 0.5, 0.5, 1.0
+
+    # Connected ridge continuity (>= 16 px = 15.4 km @ 960 m)
+    rdg_d = EX2._ridge_continuity_ge4km_pct(d, sea)
+    rdg_t = EX2._ridge_continuity_ge4km_pct(t, sea)
+
+    # Soft sink hydrology on 960 m grid
     fp = np.ones((3, 3), dtype=bool); fp[1, 1] = False
     nb8_d = ndimage.minimum_filter(d, footprint=fp, mode="nearest")
     nb8_t = ndimage.minimum_filter(t, footprint=fp, mode="nearest")
@@ -208,6 +234,12 @@ def _window_metrics(drawn: np.ndarray, truth: np.ndarray, c7680: np.ndarray, sea
     return {
         "hp_ratio": round(hp_ratio, 4),
         "b0_ratio": round(b0_ratio, 4),
+        "psd_nyq": round(psd_nyq, 4),
+        "hess_p95_ratio": round(hess_ratio, 4),
+        "coh_d": round(coh_d, 4),
+        "coh_t": round(coh_t, 4),
+        "rdg_d": round(rdg_d, 1),
+        "rdg_t": round(rdg_t, 1),
         "drift_m": round(drift_m, 2),
         "hs_corr": round(hs_corr, 4),
         "flat_lap": round(flat_lap, 4),
@@ -225,6 +257,12 @@ def _agg_group(recs: list[dict]) -> dict:
         "hp_ratio_med": round(float(np.median(hps)), 4),
         "hp_within_20": f"{sum(0.8 <= x <= 1.2 for x in hps)}/{len(hps)}",
         "b0_ratio_med": round(float(np.median(b0s)), 4),
+        "psd_nyq_med": round(float(np.median([r["psd_nyq"] for r in recs])), 4),
+        "hess_p95_med": round(float(np.median([r["hess_p95_ratio"] for r in recs])), 4),
+        "coherence_med": [round(float(np.median([r["coh_d"] for r in recs])), 4),
+                          round(float(np.median([r["coh_t"] for r in recs])), 4)],
+        "rdg_cont_pct": [round(float(np.median([r["rdg_d"] for r in recs])), 1),
+                         round(float(np.median([r["rdg_t"] for r in recs])), 1)],
         "drift_m_med": round(float(np.median([r["drift_m"] for r in recs])), 2),
         "hs_corr_med": round(float(np.median([r["hs_corr"] for r in recs])), 4),
         "flat_lap_med": round(float(np.median([r["flat_lap"] for r in recs])), 4),
@@ -234,21 +272,29 @@ def _agg_group(recs: list[dict]) -> dict:
 
 
 def g1_composite_score(rep: dict) -> float:
-    """Lower-is-better composite score for G1 AG sweep & 1-step distillation selection."""
+    """Ruthless lower-is-better composite score for G1 AG sweep & 1-step distillation selection."""
     b = rep.get("below_60") or {}
     a = rep.get("above_60") or {}
     sk = rep.get("sketch_probe") or {}
     seam = rep.get("seam") or {}
     hp_err = abs(float(b.get("hp_ratio_med", 0.5)) - 1.0)
     b0_err = abs(float(b.get("b0_ratio_med", 0.5)) - 1.0)
+    psd_err = abs(float(b.get("psd_nyq_med", 0.5)) - 1.0)
+    hess_err = abs(float(b.get("hess_p95_med", 0.5)) - 1.0)
+    coh = b.get("coherence_med", [0.4, 0.55])
+    coh_err = abs(float(coh[0]) - float(coh[1])) * 4.0
     hp60_err = abs(float(a.get("hp_ratio_med", 0.5)) - 1.0)
     flat_err = max(0.0, float(b.get("flat_lap_med", 2.0)) - 1.15)
     drift_pen = max(0.0, float(b.get("drift_m_med", 50.0)) - 35.0) / 50.0
     ss = b.get("ssink_med", [2.0, 0.5])
-    ss_pen = max(0.0, float(ss[0]) - max(float(ss[1]) * 1.5, 0.5)) / 5.0
+    ss_pen = max(0.0, float(ss[0]) - max(float(ss[1]) * 1.25, 0.12)) / 0.25
     sk_err = abs(float(sk.get("hp_ratio_med", 0.5)) - 1.0) if sk else 0.0
     seam_pen = abs(float(seam.get("seam_ratio", 1.0)) - 1.0) if seam else 0.0
-    return round(3.0 * hp_err + 2.5 * b0_err + 1.5 * hp60_err + 1.2 * flat_err + 1.0 * drift_pen + 1.0 * ss_pen + 1.5 * sk_err + 1.0 * seam_pen, 5)
+    return round(
+        3.0 * hp_err + 2.5 * b0_err + 2.5 * psd_err + 2.0 * hess_err + 1.5 * coh_err
+        + 1.5 * hp60_err + 1.5 * flat_err + 1.0 * drift_pen + 1.5 * ss_pen + 1.5 * sk_err + 1.0 * seam_pen,
+        5,
+    )
 
 
 @torch.no_grad()
@@ -385,6 +431,17 @@ def _render_hillshade_tile(h: np.ndarray, dx: float = G1.DX, size: int = 256) ->
     return im
 
 
+def _render_gray_zoom(h: np.ndarray, dx: float = G1.DX, crop: int = 128, size: int = 224) -> Image.Image:
+    """Unforgiving 1:1 raw grayscale hillshade center crop (zero tint, 2.5x vertical exag to expose fine defects)."""
+    H, W = h.shape
+    r0, c0 = (H - crop) // 2, (W - crop) // 2
+    sub = np.asarray(h[r0:r0 + crop, c0:c0 + crop], dtype=np.float64)
+    hs = _hillshade_960(sub * 2.5, dx=dx, az_deg=315.0, alt_deg=30.0)
+    u8 = np.clip(hs * 255.0, 0, 255).astype(np.uint8)
+    im = Image.fromarray(np.stack([u8, u8, u8], axis=-1), mode="RGB")
+    return im.resize((size, size), Image.Resampling.NEAREST)
+
+
 def render_g1_sheet(fx, vis: dict[str, np.ndarray], bvis: dict[str, np.ndarray], out_path: Path, title: str = ""):
     picks = ["co_grand_canyon", "alps_bernese", "him_everest", "karst_guilin", "sahara_tassili", "norway_sognefjord"]
     buyers = ["buyer_blockout", "buyer_noise", "buyer_azgaar", "buyer_sketch"]
@@ -392,17 +449,17 @@ def render_g1_sheet(fx, vis: dict[str, np.ndarray], bvis: dict[str, np.ndarray],
     pad = 10
     hdr = 34
     cols = max(len(picks), len(buyers))
-    # Rows: 0=7.68km input, 1=G1 Drawn, 2=Truth 960m, 3=Buyer Inputs, 4=Buyer G1 Drawn
+    # Rows: 0=7.68km input, 1=G1 Drawn, 2=Truth 960m, 3=G1 2x Gray Zoom, 4=Truth 2x Gray Zoom, 5=Buyer In, 6=Buyer G1
     W = cols * (tile + pad) + pad
-    H = hdr + 5 * (tile + pad + 18) + pad
+    H = hdr + 7 * (tile + pad + 18) + pad
     canvas = Image.new("RGB", (W, H), (22, 24, 28))
     dr = ImageDraw.Draw(canvas)
     dr.text((pad, 8), title, fill=(235, 240, 245))
 
-    def _paste(row: int, col: int, h_arr: np.ndarray, label: str):
+    def _paste(row: int, col: int, h_arr: np.ndarray, label: str, gray_zoom: bool = False):
         x = pad + col * (tile + pad)
         y = hdr + row * (tile + pad + 18)
-        im = _render_hillshade_tile(h_arr, size=tile)
+        im = _render_gray_zoom(h_arr, size=tile) if gray_zoom else _render_hillshade_tile(h_arr, size=tile)
         canvas.paste(im, (x, y + 16))
         dr.text((x + 2, y), label, fill=(210, 220, 230))
 
@@ -412,12 +469,14 @@ def render_g1_sheet(fx, vis: dict[str, np.ndarray], bvis: dict[str, np.ndarray],
         _paste(0, ci, sk, f"IN {name[:16]}")
         _paste(1, ci, vis[name], f"G1 {name[:16]}")
         _paste(2, ci, fx[f"w_{name}_h"], f"TRUTH {name[:13]}")
+        _paste(3, ci, vis[name], f"ZOOM G1 {name[:12]}", gray_zoom=True)
+        _paste(4, ci, fx[f"w_{name}_h"], f"ZOOM TRUTH {name[:10]}", gray_zoom=True)
 
     for ci, bname in enumerate(buyers):
         if bname in bvis:
             sk = G1.up_plan_np(fx[f"{bname}_c7680"])[sl, sl]
-            _paste(3, ci, sk, f"IN {bname}")
-            _paste(4, ci, bvis[bname], f"G1 {bname}")
+            _paste(5, ci, sk, f"IN {bname}")
+            _paste(6, ci, bvis[bname], f"G1 {bname}")
 
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_path, quality=92)
