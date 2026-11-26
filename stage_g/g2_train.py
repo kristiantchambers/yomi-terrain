@@ -34,8 +34,6 @@ import g2_optim as O  # noqa: E402
 import hf_sync as HFS  # noqa: E402
 import pack_data as P  # noqa: E402
 
-P_STD = 1.5
-
 
 def _worker_init(_):
     gc.disable()
@@ -114,7 +112,8 @@ def _cemb_family_ratio(net: torch.nn.Module, dev: torch.device) -> float:
 
 
 @torch.no_grad()
-def _eval_val_edm(net: torch.nn.Module, val_batches: list[dict], dev: torch.device, amp: bool, p_mean: float) -> dict:
+def _eval_val_edm(net: torch.nn.Module, val_batches: list[dict], dev: torch.device, amp: bool,
+                  p_mean: float, p_std: float = 1.4) -> dict:
     net.eval()
     gen = torch.Generator(device="cpu").manual_seed(999)
     ch_err = torch.zeros(G.OUT_CH, dtype=torch.float64)
@@ -123,7 +122,7 @@ def _eval_val_edm(net: torch.nn.Module, val_batches: list[dict], dev: torch.devi
     for b in val_batches:
         y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
         B = y.shape[0]
-        sigma = torch.exp(torch.randn(B, generator=gen) * P_STD + p_mean).clamp(N.SMIN, N.SMAX).to(dev)
+        sigma = torch.exp(torch.randn(B, generator=gen) * p_std + p_mean).clamp(N.SMIN, N.SMAX).to(dev)
         z = torch.randn(y.shape, generator=gen).to(dev)
         noisy = y + sigma.view(B, 1, 1, 1) * z
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
@@ -302,6 +301,13 @@ def train(args):
         done_256 = int(ck["done_256"])
         guide_saved = bool(ck.get("guide_saved", guide_saved))
         print(f"Resumed from {ckpt_path}: step_total={step_total} done_128={done_128} done_256={done_256}", flush=True)
+    elif args.init_from and Path(args.init_from).is_file():
+        ck = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        sd = ck.get("ema", ck.get("net", ck))
+        net.load_state_dict(sd)
+        ema05.net.load_state_dict(sd)
+        ema10.net.load_state_dict(sd)
+        print(f"Warm-started net & EMAs from {args.init_from} (fresh optimizer & LR schedule)", flush=True)
 
     params_m = round(sum(p.numel() for p in net.parameters()) / 1e6, 2)
     workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(2, min(8, (os.cpu_count() or 4) - 2)))
@@ -319,6 +325,9 @@ def train(args):
             "steps_256": args.steps_256,
             "bs_256": args.bs_256,
             "p_mean_256": round(args.p_mean_256, 4),
+            "p_std": round(args.p_std, 4),
+            "lr_ref": args.lr_ref,
+            "init_from": args.init_from,
             "family_share": args.family_share,
             "clean_share": args.clean_share,
             "adam_lr": args.adam_lr,
@@ -348,7 +357,7 @@ def train(args):
 
     stages = [
         ("res128", 128, args.steps_128, args.bs_128, args.p_mean_256 - math.log(2.0), 1.0, 500, 4000),
-        ("res256", 256, args.steps_256, args.bs_256, args.p_mean_256, 1.0 if args.steps_128 == 0 else 0.85, 500, 8000),
+        ("res256", 256, args.steps_256, args.bs_256, args.p_mean_256, 1.0 if args.steps_128 == 0 else 0.85, 500, args.lr_ref),
     ]
 
     stop_for_time = False
@@ -389,7 +398,7 @@ def train(args):
             batch = P.assemble_g2_batch(raw, dev, crop_sz=res_hw, rng=rng)
             y, csp, cv, mask = batch["y"], batch["cond_sp"], batch["cond_vec"], batch["mask"]
 
-            sigma = torch.exp(torch.randn(bs, generator=gen) * P_STD + p_mean).clamp(N.SMIN, N.SMAX).to(dev)
+            sigma = torch.exp(torch.randn(bs, generator=gen) * args.p_std + p_mean).clamp(N.SMIN, N.SMAX).to(dev)
             z = torch.randn(y.shape, generator=gen).to(dev)
             noisy = y + sigma.view(bs, 1, 1, 1) * z
 
@@ -447,8 +456,8 @@ def train(args):
                 loss_acc.clear(); rms_acc.clear(); dt_acc.clear()
 
             if args.val_every > 0 and (st_done % args.val_every == 0 or st_done == st_target):
-                v05 = _eval_val_edm(ema05.net, val_batches, dev, args.amp, args.p_mean_256)
-                v10 = _eval_val_edm(ema10.net, val_batches, dev, args.amp, args.p_mean_256)
+                v05 = _eval_val_edm(ema05.net, val_batches, dev, args.amp, args.p_mean_256, args.p_std)
+                v10 = _eval_val_edm(ema10.net, val_batches, dev, args.amp, args.p_mean_256, args.p_std)
                 vrec = {"stage": st_name, "st_step": st_done, "step": step_total, "ema05": v05, "ema10": v10}
                 with open(out_dir / "eval.jsonl", "a") as f:
                     f.write(json.dumps(vrec) + "\n")
@@ -499,8 +508,11 @@ def main():
     ap.add_argument("--bs-128", type=int, default=64)
     ap.add_argument("--bs-256", type=int, default=32)
     ap.add_argument("--adam-lr", type=float, default=2e-4)
+    ap.add_argument("--lr-ref", type=int, default=12000)
     ap.add_argument("--wd", type=float, default=0.0)
-    ap.add_argument("--p-mean-256", type=float, default=math.log(2.0))
+    ap.add_argument("--p-mean-256", type=float, default=-0.2)
+    ap.add_argument("--p-std", type=float, default=1.4)
+    ap.add_argument("--init-from", default="")
     ap.add_argument("--family-share", type=float, default=0.65)
     ap.add_argument("--clean-share", type=float, default=0.75)
     ap.add_argument("--log-every", type=int, default=100)
