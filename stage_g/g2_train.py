@@ -199,13 +199,23 @@ def _compact_exam(rep: dict) -> dict:
     return out
 
 
+def _contiguous_sd(module: torch.nn.Module) -> dict:
+    """Return contiguous CPU state_dict so channels_last training weights load cleanly on MPS/CoreML."""
+    return {k: v.detach().contiguous().cpu() for k, v in module.state_dict().items()}
+
+
 def _eval_sweep(args, dev: torch.device):
+    import g2_distill as D
     out_dir = Path(args.out)
     fixture_path = Path(args.fixture)
     assert fixture_path.is_file(), f"Fixture not found: {fixture_path}"
 
-    guide_p = out_dir / "ema-guide.pt"
-    guide_net = N.load_g2_from_ckpt(guide_p, dev)[0] if guide_p.is_file() else None
+    # Collect all available guide snapshots (ema-step010000.pt, ema-step020000.pt, or fallback ema-guide.pt)
+    guide_paths = sorted(out_dir.glob("ema-step*.pt"))
+    if not guide_paths and (out_dir / "ema-guide.pt").is_file():
+        guide_paths = [out_dir / "ema-guide.pt"]
+    guide_nets = [(gp.name, str(gp), N.load_g2_from_ckpt(gp, dev)[0]) for gp in guide_paths]
+
     results = []
     for ema_name in ("ema-0.05.pt", "ema-0.10.pt"):
         ep = out_dir / ema_name
@@ -213,22 +223,36 @@ def _eval_sweep(args, dev: torch.device):
             continue
         net, info = N.load_g2_from_ckpt(ep, dev)
         sc_meta = N.extract_scale_meta(info["meta"])
-        configs = [(1.0, 1.0, False)]
-        if guide_net is not None:
-            configs += [(1.25, 1.0, True), (1.35, 1.0, True), (1.50, 1.0, True), (1.35, 0.25, True)]
-        for g_val, eta_val, use_ag in configs:
-            tag = f"{ema_name[:-3]}_g{g_val}_eta{eta_val}_{'ag' if use_ag else 'noag'}"
+        # Baseline (no autoguidance)
+        configs: list[tuple[float, float, str | None, str | None, torch.nn.Module | None]] = [(1.0, 1.0, None, None, None)]
+        for gname, gpath, gnet in guide_nets:
+            for g_val in (1.25, 1.35, 1.50):
+                configs.append((g_val, 1.0, gname, gpath, gnet))
+        for g_val, eta_val, gname, gpath, gnet in configs:
+            gtag = gname[:-3] if gname else "noag"
+            tag = f"{ema_name[:-3]}_{gtag}_g{g_val}"
             rep = _run_exam240(
                 net, dev, fixture_path, sc_meta, steps=args.exam_steps,
-                guide=g_val, guide_net=(guide_net if use_ag else None),
-                apg_eta=eta_val, amp=args.amp,
+                guide=g_val, guide_net=gnet, apg_eta=eta_val, amp=args.amp,
                 sheet_path=out_dir / f"sweep_{tag}.jpg",
             )
-            rec = {"tag": tag, "ema": ema_name, "guide": g_val, "apg_eta": eta_val, "autoguidance": use_ag, **_compact_exam(rep)}
+            score = D._exam_composite_score(rep)
+            rec = {
+                "tag": tag, "score": score, "teacher_ckpt": str(ep), "ema": ema_name,
+                "guide_ckpt": gpath or "", "guide_name": gname or "none",
+                "guide": g_val, "apg_eta": eta_val, "autoguidance": gnet is not None,
+                **_compact_exam(rep),
+            }
             results.append(rec)
-            print(f"[SWEEP {tag}] {json.dumps(rec)}", flush=True)
+            print(f"[SWEEP {tag}] score={score} {json.dumps(rec)}", flush=True)
+
+    results.sort(key=lambda r: float(r["score"]))
     (out_dir / "eval_sweep.json").write_text(json.dumps(results, indent=1) + "\n")
-    sync_async(out_dir, args.sync_dir or None, ("eval_sweep.json",), wait=True)
+    if results:
+        winner = results[0]
+        (out_dir / "sweep_winner.json").write_text(json.dumps(winner, indent=1) + "\n")
+        print(f"[SWEEP WINNER] {winner['tag']} score={winner['score']} teacher={winner['teacher_ckpt']} guide={winner['guide_ckpt']} g={winner['guide']}", flush=True)
+    sync_async(out_dir, args.sync_dir or None, ("eval_sweep.json", "sweep_winner.json"), wait=True)
 
 
 def train(args):
@@ -244,7 +268,7 @@ def train(args):
         args.val_every = 2
         args.save_every = 2
         args.exam_every = 0
-        args.guide_step = 1
+        args.guide_steps = "1"
         args.workers = 0
         args.speed = "eager"
         args.amp = False
@@ -264,10 +288,15 @@ def train(args):
     val_idx = np.arange(0, n_val)
     train_idx = np.arange(n_val, ds.n)
 
+    workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(4, min(16, (os.cpu_count() or 8) - 2)))
+    ds.ensure_sharp_area_cache(workers=(max(1, min(os.cpu_count() or 4, 48)) if not args.dry_run else 1))
+
     ckpt_path = out_dir / "ckpt.pt"
     meta_path = out_dir / "meta.json"
+    guide_steps_list = sorted({int(s.strip()) for s in str(args.guide_steps).split(",") if s.strip()})
+    guide_filenames = tuple(f"ema-step{s:06d}.pt" for s in guide_steps_list)
     if args.resume and not ckpt_path.is_file() and sync_dir:
-        n_pulled = HFS.pull_resume_target(sync_dir, out_dir, ("ckpt.pt", "meta.json", "ema-0.05.pt", "ema-0.10.pt", "ema-guide.pt", "train.jsonl", "eval.jsonl"))
+        n_pulled = HFS.pull_resume_target(sync_dir, out_dir, ("ckpt.pt", "meta.json", "ema-0.05.pt", "ema-0.10.pt", "ema-guide.pt", *guide_filenames, "train.jsonl", "eval.jsonl"))
         if n_pulled:
             print(f"Pulled {n_pulled} resume files from {sync_dir}", flush=True)
 
@@ -300,13 +329,15 @@ def train(args):
 
     torch.manual_seed(args.seed)
     net = N.build_g2_net(meta).to(dev)
+    if dev.type == "cuda":
+        net = net.to(memory_format=torch.channels_last)
     unc = O.PerChannelUncertainty(G.OUT_CH).to(dev)
     opt = O.build_g2_optimizer(net, unc, adam_lr=args.adam_lr, wd=args.wd)
     ema05 = O.PowerEma(net, sigma_rel=0.05)
     ema10 = O.PowerEma(net, sigma_rel=0.10)
 
     step_total = 0
-    guide_saved = (out_dir / "ema-guide.pt").is_file()
+    saved_guides: set[int] = {s for s in guide_steps_list if (out_dir / f"ema-step{s:06d}.pt").is_file()}
 
     if args.resume and ckpt_path.is_file():
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -316,7 +347,7 @@ def train(args):
         ema05.net.load_state_dict(ck["ema05"])
         ema10.net.load_state_dict(ck["ema10"])
         step_total = int(ck["step_total"])
-        guide_saved = bool(ck.get("guide_saved", guide_saved))
+        saved_guides.update(int(x) for x in ck.get("saved_guides", []))
         print(f"Resumed from {ckpt_path}: step_total={step_total}/{args.steps_256}", flush=True)
     elif args.init_from and Path(args.init_from).is_file():
         ck = torch.load(args.init_from, map_location="cpu", weights_only=False)
@@ -327,27 +358,26 @@ def train(args):
         print(f"Warm-started net & EMAs from {args.init_from}", flush=True)
 
     params_m = round(sum(p.numel() for p in net.parameters()) / 1e6, 2)
-    workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(4, min(12, (os.cpu_count() or 8) - 2)))
     print(json.dumps({
         "recipe": meta["recipe"], "arch": meta["arch"], "device": str(dev),
         "gpu": torch.cuda.get_device_name(0) if dev.type == "cuda" else str(dev),
         "params_m": params_m, "n_train": len(train_idx), "n_val": len(val_idx), "workers": workers,
         "steps_256": args.steps_256, "bs_256": args.bs_256, "p_mean": round(args.p_mean_256, 4),
         "p_std": round(args.p_std, 4), "adam_lr": args.adam_lr, "warmup": args.warmup, "lr_ref": args.lr_ref,
-        "guide_step": args.guide_step, "family_share": args.family_share, "blur_prob": args.blur_prob,
-        "scale": scale_meta,
+        "guide_steps": guide_steps_list, "family_share": args.family_share, "blur_prob": args.blur_prob,
+        "channels_last": dev.type == "cuda", "scale": scale_meta,
     }), flush=True)
 
-    sync_files = ("ckpt.pt", "meta.json", "ema-0.05.pt", "ema-0.10.pt", "ema-guide.pt", "train.jsonl", "eval.jsonl")
+    sync_files = ("ckpt.pt", "meta.json", "ema-0.05.pt", "ema-0.10.pt", "ema-guide.pt", *guide_filenames, "train.jsonl", "eval.jsonl")
 
     def save_checkpoint(wait_sync: bool = False):
         _atomic_save({
-            "net": net.state_dict(), "unc": unc.state_dict(), "opt": opt.state_dict(),
-            "ema05": ema05.net.state_dict(), "ema10": ema10.net.state_dict(),
-            "step_total": step_total, "guide_saved": guide_saved, "meta": meta,
+            "net": _contiguous_sd(net), "unc": _contiguous_sd(unc), "opt": opt.state_dict(),
+            "ema05": _contiguous_sd(ema05.net), "ema10": _contiguous_sd(ema10.net),
+            "step_total": step_total, "saved_guides": sorted(saved_guides), "meta": meta,
         }, ckpt_path)
-        _atomic_save({"ema": ema05.net.state_dict(), "step": step_total, "sigma_rel": 0.05, "meta": meta}, out_dir / "ema-0.05.pt")
-        _atomic_save({"ema": ema10.net.state_dict(), "step": step_total, "sigma_rel": 0.10, "meta": meta}, out_dir / "ema-0.10.pt")
+        _atomic_save({"ema": _contiguous_sd(ema05.net), "step": step_total, "sigma_rel": 0.05, "meta": meta}, out_dir / "ema-0.05.pt")
+        _atomic_save({"ema": _contiguous_sd(ema10.net), "step": step_total, "sigma_rel": 0.10, "meta": meta}, out_dir / "ema-0.10.pt")
         sync_async(out_dir, sync_dir, sync_files, wait=wait_sync)
 
     if dev.type == "cuda":
@@ -410,10 +440,17 @@ def train(args):
         rms_acc.append(float(feats[-1].detach().float().pow(2).mean().sqrt()))
         dt_acc.append((time.perf_counter() - t0) * 1e3)
 
-        if not guide_saved and step_total >= max(1, args.guide_step):
-            _atomic_save({"ema": ema05.net.state_dict(), "step": step_total, "sigma_rel": 0.05, "meta": meta}, out_dir / "ema-guide.pt")
-            guide_saved = True
-            print(f"  [GUIDE SNAPSHOT] saved ema-guide.pt at step={step_total}", flush=True)
+        for gs in guide_steps_list:
+            if gs not in saved_guides and step_total >= max(1, gs):
+                sd_g = _contiguous_sd(ema05.net)
+                gp = out_dir / f"ema-step{gs:06d}.pt"
+                _atomic_save({"ema": sd_g, "step": step_total, "sigma_rel": 0.05, "meta": meta}, gp)
+                if not (out_dir / "ema-guide.pt").is_file():
+                    _atomic_save({"ema": sd_g, "step": step_total, "sigma_rel": 0.05, "meta": meta}, out_dir / "ema-guide.pt")
+                saved_guides.add(gs)
+                print(f"  [GUIDE SNAPSHOT] saved {gp.name} at step={step_total}", flush=True)
+                if sync_dir is not None:
+                    sync_async(out_dir, sync_dir, (gp.name, "ema-guide.pt"), wait=False)
 
         if step_total % args.log_every == 0 or step_total == args.steps_256 or step_total <= 2:
             vram = round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev.type == "cuda" else 0.0
@@ -473,22 +510,22 @@ def main():
     ap.add_argument("--fixture", default="")
     ap.add_argument("--out", required=True)
     ap.add_argument("--sync-dir", default="")
-    ap.add_argument("--steps-256", type=int, default=120000)
-    ap.add_argument("--bs-256", type=int, default=32)
-    ap.add_argument("--adam-lr", type=float, default=2e-4)
-    ap.add_argument("--warmup", type=int, default=2000)
-    ap.add_argument("--lr-ref", type=int, default=20000)
+    ap.add_argument("--steps-256", type=int, default=80000)
+    ap.add_argument("--bs-256", type=int, default=64)
+    ap.add_argument("--adam-lr", type=float, default=2.8e-4)
+    ap.add_argument("--warmup", type=int, default=1000)
+    ap.add_argument("--lr-ref", type=int, default=10000)
     ap.add_argument("--wd", type=float, default=0.0)
     ap.add_argument("--p-mean-256", type=float, default=math.log(2.0))
     ap.add_argument("--p-std", type=float, default=1.5)
     ap.add_argument("--init-from", default="")
-    ap.add_argument("--guide-step", type=int, default=20000)
+    ap.add_argument("--guide-steps", default="10000,20000", help="Comma-separated guide milestone steps")
     ap.add_argument("--family-share", type=float, default=0.65)
     ap.add_argument("--blur-prob", type=float, default=0.30)
-    ap.add_argument("--log-every", type=int, default=200)
-    ap.add_argument("--val-every", type=int, default=5000)
-    ap.add_argument("--save-every", type=int, default=5000)
-    ap.add_argument("--exam-every", type=int, default=20000)
+    ap.add_argument("--log-every", type=int, default=100)
+    ap.add_argument("--val-every", type=int, default=2500)
+    ap.add_argument("--save-every", type=int, default=2500)
+    ap.add_argument("--exam-every", type=int, default=10000)
     ap.add_argument("--exam-steps", type=int, default=20)
     ap.add_argument("--workers", type=int, default=-1)
     ap.add_argument("--speed", choices=("eager", "compile"), default="compile")

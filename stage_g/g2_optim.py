@@ -86,6 +86,12 @@ def build_g2_optimizer(net: nn.Module, unc: nn.Module | None = None,
         groups.append({"params": decay_p, "lr": adam_lr, "weight_decay": wd})
     if no_decay_p:
         groups.append({"params": no_decay_p, "lr": adam_lr, "weight_decay": 0.0})
+    use_fused = any(p.is_cuda for g in groups for p in g["params"])
+    if use_fused:
+        try:
+            return torch.optim.AdamW(groups, lr=adam_lr, betas=(0.9, 0.99), fused=True)
+        except Exception:
+            pass
     return torch.optim.AdamW(groups, lr=adam_lr, betas=(0.9, 0.99))
 
 

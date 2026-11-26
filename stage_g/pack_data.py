@@ -398,6 +398,20 @@ def pack_shard(
     return summary
 
 
+def _compute_area_chunk(args: tuple[str, int, int]) -> np.ndarray:
+    """Worker helper for parallel sharp area960_sharp.npy precomputation."""
+    sd_str, s0, s1 = args
+    sd = Path(sd_str)
+    hq = np.load(sd / "h240_q.npy", mmap_mode="r")
+    hsc = np.load(sd / "h240_scale.npy", mmap_mode="r")
+    c_sz = int(hq.shape[-1]) // G.COARSE_FACTOR
+    out = np.empty((s1 - s0, c_sz, c_sz), dtype=np.float16)
+    for k, li in enumerate(range(s0, s1)):
+        h = hq[li].astype(np.float32) * float(hsc[li, 1]) + float(hsc[li, 0])
+        out[k] = G.log_area960(G.coarse_mean_960(h)).astype(np.float16)
+    return out
+
+
 class G2ShardDataset:
     """Memory-mapped reader over one or more packed Stage G shards (zero Python-dict COW in DataLoader workers)."""
 
@@ -436,6 +450,60 @@ class G2ShardDataset:
         self.pad_win = int(self._shards[0][0].shape[-1])
         self.c_sz = self.pad_win // G.COARSE_FACTOR
         self.n = int(self._offsets[-1])
+        self.pack_dir = Path(pack_dir)
+        self._area_sharp: np.ndarray | None = None
+        cache_p = self.pack_dir / "area960_sharp.npy"
+        if cache_p.is_file():
+            arr = np.load(cache_p, mmap_mode="r")
+            if arr.shape == (self.n, self.c_sz, self.c_sz):
+                self._area_sharp = arr
+
+    def ensure_sharp_area_cache(self, workers: int = 8) -> Path:
+        """Precompute 50k sharp 80x80 log_area960 grids once (float16, ~640 MB) so bs=64 never CPU-stalls."""
+        cache_p = self.pack_dir / "area960_sharp.npy"
+        if self._area_sharp is not None and self._area_sharp.shape == (self.n, self.c_sz, self.c_sz):
+            return cache_p
+        if cache_p.is_file():
+            arr = np.load(cache_p, mmap_mode="r")
+            if arr.shape == (self.n, self.c_sz, self.c_sz):
+                self._area_sharp = arr
+                return cache_p
+
+        t0 = time.time()
+        shard_dirs = [str(d) for d in sorted(self.pack_dir.glob("shard_*")) if (d / "h240_q.npy").is_file()]
+        if not shard_dirs:
+            shard_dirs = [str(self.pack_dir)]
+        n_w = max(1, int(workers))
+        print(f"Precomputing sharp area960 D8 cache for {self.n} windows across {n_w} workers...", flush=True)
+
+        out = np.empty((self.n, self.c_sz, self.c_sz), dtype=np.float16)
+        # Split each shard into chunks of 512 windows for smooth multi-core load balancing
+        jobs: list[tuple[str, int, int, int]] = []
+        off = 0
+        for sd_str in shard_dirs:
+            n_s = int(np.load(Path(sd_str) / "h240_scale.npy", mmap_mode="r").shape[0])
+            for s0 in range(0, n_s, 512):
+                s1 = min(n_s, s0 + 512)
+                jobs.append((sd_str, s0, s1, off + s0))
+            off += n_s
+
+        if n_w <= 1 or len(jobs) <= 1:
+            for sd_str, s0, s1, g0 in jobs:
+                out[g0:g0 + (s1 - s0)] = _compute_area_chunk((sd_str, s0, s1))
+        else:
+            with ProcessPoolExecutor(max_workers=min(n_w, len(jobs))) as ex:
+                futs = {ex.submit(_compute_area_chunk, (sd_str, s0, s1)): (g0, s1 - s0) for sd_str, s0, s1, g0 in jobs}
+                for fut in futs:
+                    g0, cnt = futs[fut]
+                    out[g0:g0 + cnt] = fut.result()
+
+        tmp = self.pack_dir / "area960_sharp.tmp.npy"
+        np.save(tmp, out)
+        os.replace(tmp, cache_p)
+        del out
+        self._area_sharp = np.load(cache_p, mmap_mode="r")
+        print(f"Saved sharp area960 cache {cache_p} ({cache_p.stat().st_size / 1e6:.1f} MB) in {time.time() - t0:.1f}s", flush=True)
+        return cache_p
 
     def _locate(self, global_i: int) -> tuple[int, int]:
         si = int(np.searchsorted(self._offsets_np, global_i, side="right")) - 1
@@ -496,6 +564,7 @@ class G2ShardDataset:
             h = hq[li].astype(np.float32) * step_m + base_m
             dp = np.unpackbits(dbits[li])[:P * P].reshape(P, P).astype(np.float32)
             sc = G.reconstruct_sea_plan_np(h, sea[li])
+            dr_cached = self._area_sharp[gi_int].astype(np.float32) if self._area_sharp is not None else None
 
             if not clean_only:
                 k_rot = int(rng.integers(0, 4))
@@ -504,24 +573,30 @@ class G2ShardDataset:
                     h = np.rot90(h, k_rot)
                     dp = np.rot90(dp, k_rot)
                     sc = np.rot90(sc, k_rot)
+                    if dr_cached is not None:
+                        dr_cached = np.rot90(dr_cached, k_rot)
                 if flip:
                     h = np.fliplr(h)
                     dp = np.fliplr(dp)
                     sc = np.fliplr(sc)
+                    if dr_cached is not None:
+                        dr_cached = np.fliplr(dr_cached)
 
             c960 = G.coarse_mean_960(h)
             bl = 0.0
             if (not clean_only) and blur_prob > 0.0 and rng.random() < blur_prob:
                 bl = float(G.BLUR_BUCKETS[int(rng.integers(0, len(G.BLUR_BUCKETS)))])
                 c960_use = ndimage.gaussian_filter(c960.astype(np.float64), bl, mode="mirror").astype(np.float32)
+                dr_val = G.log_area960(c960_use)
             else:
                 c960_use = c960
+                dr_val = dr_cached if dr_cached is not None else G.log_area960(c960_use)
 
             h_pad[b] = h
             deep_pad[b] = dp
             c960_b[b] = c960_use
             sea_c[b] = sc
-            dr_c[b] = G.log_area960(c960_use)
+            dr_c[b] = dr_val
             blur_arr[b] = bl
             fam_arr[b] = int(self.fam_idx[gi_int])
 

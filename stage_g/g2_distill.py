@@ -231,6 +231,8 @@ def distill(args):
     ds = P.G2ShardDataset(args.pack)
     n_val = min(32, max(8, ds.n // 16))
     train_idx = np.arange(n_val, ds.n)
+    workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(4, min(12, (os.cpu_count() or 8) - 2)))
+    ds.ensure_sharp_area_cache(workers=(max(1, min(os.cpu_count() or 4, 48)) if not args.dry_run else 1))
 
     teacher, info = N.load_g2_from_ckpt(Path(args.teacher_ckpt), dev)
     meta = dict(info["meta"])
@@ -310,7 +312,6 @@ def distill(args):
     run_fake = torch.compile(fake_net) if (dev.type == "cuda" and args.speed == "compile") else fake_net
 
     drop_distill = {**P.DEFAULT_DROP, "all": 0.0}
-    workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(4, min(10, (os.cpu_count() or 8) - 2)))
     print(json.dumps({
         "recipe": meta.get("recipe"), "device": str(dev), "student_steps": args.student_steps,
         "sigma_mid": args.sigma_mid, "tap_ch": tap_ch, "ect_steps": args.ect_steps,
@@ -605,7 +606,7 @@ def distill(args):
             l_ov = O.overlap_consistency_loss(ha, hb, dy_s, dx_s) / 50.0
 
         gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
-        loss_phys = 0.08 * l_spec + 0.08 * l_nyq + 0.05 * l_ov
+        loss_phys = 0.06 * l_spec + 0.06 * l_nyq + 0.05 * l_ov
         loss_g = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + loss_phys
         assert torch.isfinite(loss_g), f"Non-finite Phase B G-loss at g={g_done}: dmd={loss_dmd} gan={loss_gan}"
 
@@ -681,15 +682,15 @@ def main():
     ap.add_argument("--ect-steps", type=int, default=3000)
     ap.add_argument("--bs-ect", type=int, default=32)
     ap.add_argument("--d-warmup", type=int, default=200)
-    ap.add_argument("--g-steps", type=int, default=2500)
+    ap.add_argument("--g-steps", type=int, default=2000)
     ap.add_argument("--ttur", type=int, default=5)
     ap.add_argument("--bs-b", type=int, default=16)
     ap.add_argument("--lr-ect", type=float, default=1e-4)
     ap.add_argument("--lr-g", type=float, default=1e-4)
     ap.add_argument("--lr-fake", type=float, default=2e-4)
     ap.add_argument("--lr-disc", type=float, default=2e-4)
-    ap.add_argument("--w-gan", type=float, default=0.03)
-    ap.add_argument("--w-anc", type=float, default=0.04)
+    ap.add_argument("--w-gan", type=float, default=0.025)
+    ap.add_argument("--w-anc", type=float, default=0.05)
     ap.add_argument("--family-share", type=float, default=0.65)
     ap.add_argument("--blur-prob", type=float, default=0.30)
     ap.add_argument("--log-every", type=int, default=50)
