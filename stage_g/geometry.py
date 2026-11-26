@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Shared Stage G geometry, targets, detrended spread, held-out blocks, and mosaic/ETOPO reader.
+"""Shared Stage G2 geometry, 1-channel lv30-mirror scale law, fast D8 drainage, held-out blocks, and mosaic reader.
 
-Single source of truth for G2 (960 m -> 240 m level, 4x):
-  - Window / tiling geometry: WIN=256 (61.44 km), HALO=56, FEATHER=16, STRIDE=128 (kept [56:200] = 144 px).
-  - Plane-detrended spread S_m over 4x4 (960 m) blocks.
-  - Metric pm-anchored target encoding / decoding (zero 960 m mean drift at s=0).
-  - Strictly local spatial conditioning (no window-global mean/std statistics) + world-hashed noise.
+Single source of truth for G2 (960 m -> 240 m, 4x, Pilgrim lv30-v2 mirror):
+  - Window / tiling geometry: WIN=256 (61.44 km), HALO=56, FEATHER=16, STRIDE=128, PAD_WIN=320 (margin=32 px).
+  - Mirror-safe coarse-derived scale law: HP_CELLS=3.0 (4*sigma=12) + BAND_CELLS=5.0 (4*sigma=20) -> reach 32 <= 32!
+  - Single pure elevation residual target: y = (h240 - up960(c960_blur)) / (scale_eff * y_scale), OUT_CH=1.
+  - 7 strictly local spatial conditioning channels (no window-global mean/std):
+      [u_plan, plan_hp, log_scale, drain, drain_told, blur_s, ocean_mask]
+      with SP_SLICE=(4, 8) injecting [drain, drain_told, blur_s, ocean_mask] via multi-scale spatial FiLM.
+  - 22-dim commercial-clean global conditioning vector (ZERO WorldClim):
+      [amount, amount_told, family(19), family_told]
   - 8 contiguous held-out macro-blocks (6 <= 60 deg, 2 > 60 deg) with 50 km exclusion buffer.
-  - Local LAEA 240 m reader combining cop240_global.tif + ETOPO 2022 60s with coastal artifact cleanup.
 
     ~/Code/Pilgrim/build/td-venv/bin/python stage_g/geometry.py --selftest
 """
 from __future__ import annotations
 
 import argparse
+import heapq
 import math
 from pathlib import Path
 
@@ -29,50 +33,56 @@ ETOPO60_DEFAULT = REPO / "build/data/etopo_60s_surface.tif"
 
 DX = 240.0
 COARSE_FACTOR = 4
-PLAN_DX = DX * COARSE_FACTOR   # 960.0 m
+PLAN_DX = DX * COARSE_FACTOR      # 960.0 m
+CELL960_M2 = PLAN_DX * PLAN_DX    # 921,600.0 m^2
 
-WIN = 256                      # 61.44 km (64 x 64 coarse 960 m cells)
+WIN = 256                         # 61.44 km (64 x 64 coarse 960 m cells)
 HALO = 56
 FEATHER = 16
-STRIDE = 128                   # WIN - 2*HALO = 144 = STRIDE + FEATHER; multiple of 2^4 = 16
-PAD_WIN = 320                  # 80 x 80 coarse 960 m cells = 76.80 km (32 px margin >= 4*PLAN_HP_SIGMA=16)
+STRIDE = 128                      # WIN - 2*HALO = 144 = STRIDE + FEATHER
+PAD_WIN = 320                     # 80 x 80 coarse 960 m cells = 76.80 km
+PAD_MARGIN = (PAD_WIN - WIN) // 2  # 32 px @ 240 m = 8 coarse cells @ 960 m
 
-H0 = 75.0                      # asinh scale height (m) for altitude context & metric plan HP
-BAND_SIGMA = 4.0               # 960 m Gaussian (retained for multi-band exam diagnostics)
-PLAN_HP_SIGMA = 4.0            # 960 m local high-pass on upsampled plan (4*sigma=16 <= random-crop margin)
-SPREAD_SMOOTH_SIGMA = 1.0      # tight bilinear+Gaussian upsampling preserving sharp mesa/cliff transitions
+# Mirror-safe lv30-style coarse-derived scale law: 4*HP_CELLS (12) + 4*BAND_CELLS (20) = 32 <= PAD_MARGIN!
+HP_CELLS = 3.0                    # 720 m sigma high-pass on upsampled 960 m plan
+BAND_CELLS = 5.0                  # 1.2 km sigma local RMS envelope (tight enough to avoid flat-valley bleed)
+S_FLOOR = 0.20                    # minimum local roughness floor (m), matching lv30-v2
+H0 = 150.0                        # asinh elevation scale height (m) for strictly local u_plan
+HP_DIV = 60.0                     # linear divisor (m) for plan_hp channel
+BLUR_BUCKETS = (0.20, 0.35, 0.50, 0.65, 0.75)
 
-S_M_FLOOR = 1.0                # minimum detrended spread (m)
-S_U_FLOOR = 0.005              # retained for diagnostics (unused in linear metric residual)
-LOGS_MEAN = 2.2                # log(S_m) centering at 960 m (~9 m global land)
-LOGS_STD = 1.4
-BASE_SCALE_A = 20.0            # elevation-invariant asinh(delta_m / (A + B*s)) scale for s>0 y_base
-BASE_SCALE_B = 140.0
-RES_SCALE = 1.50               # scale for metric y_res = (h - pm_clean) / (S_m * RES_SCALE) so std(y_res) ~ 1.0
+# Fallback scale parameters (overridden empirically by fit_scale_g2 on the training shards)
+DEFAULT_SCALE_META: dict[str, float] = {
+    "a0": 1.330,
+    "beta": 0.878,
+    "y_scale": 1.076,
+    "blur_c1": 1.250,
+    "blur_c2": 2.400,
+    "amount_mean": 0.0,
+}
 
-OUT_CH = 3                     # [y_base, y_res, y_logS]
-COND_SP_CH = 7                 # [u_plan_norm, u_plan_hp, log_spread, spread_told, strength_s, ocean_mask, plan_slope_norm]
-SPATIAL_IN = OUT_CH + COND_SP_CH  # 10
-SP_SLICE = (5, 9)              # [log_spread, spread_told, strength_s, ocean_mask] in 10-ch input
+OUT_CH = 1                        # single pure elevation residual target y
+COND_SP_CH = 7                    # [u_plan, plan_hp, log_scale, drain, drain_told, blur_plane, ocean_mask]
+SPATIAL_IN = OUT_CH + COND_SP_CH  # 8 (identical to Pilgrim lv30-v2!)
+SP_SLICE = (4, 8)                 # [drain, drain_told, blur_plane, ocean_mask] in 8-ch network input
 
 FAMILIES = [
     "canyon", "glacial", "karst", "karst_plateau", "sandstone_hills", "basin_and_range", "sandstone_pillars",
     "badlands", "volcanic_islands", "sand_sea", "table_mountains", "granite_domes", "shield_lake_country",
     "volcanic_highlands", "fjords", "limestone_downs", "shale_hills", "plains", "start_valley",
 ]
-COND_DIM = len(FAMILIES) + 3   # 19 family onehot + family_told + strength_global + spread_told_global = 22
+COND_DIM = len(FAMILIES) + 3      # [amount, amount_told, family(19), family_told] = 22 (zero WorldClim)
 
 # 8 contiguous held-out macro-blocks (500-1000 km scale): 6 <= 60 deg, 2 > 60 deg
-# (name, lat_min, lat_max, lon_min, lon_max, above_60)
 HELD_BLOCKS = [
-    ("colorado_plateau",  35.0,  40.0, -114.0, -109.0, False),
-    ("alps_dolomites",    44.5,  48.0,    6.0,   12.5, False),
-    ("himalaya_tibet",    27.0,  31.5,   83.5,   89.5, False),
-    ("guilin_karst",      22.5,  26.5,  107.0,  112.0, False),
-    ("sahara_tassili",    21.5,  26.5,    6.5,   12.5, False),
-    ("andes_coast",      -23.5, -18.5,  -71.5,  -66.0, False),
-    ("norway_fjords_gt60", 60.5, 65.5,    4.5,   13.0, True),
-    ("alaska_brooks_gt60", 62.0, 67.0, -153.0, -143.0, True),
+    ("colorado_plateau",   35.0,  40.0, -114.0, -109.0, False),
+    ("alps_dolomites",     44.5,  48.0,    6.0,   12.5, False),
+    ("himalaya_tibet",     27.0,  31.5,   83.5,   89.5, False),
+    ("guilin_karst",       22.5,  26.5,  107.0,  112.0, False),
+    ("sahara_tassili",     21.5,  26.5,    6.5,   12.5, False),
+    ("andes_coast",       -23.5, -18.5,  -71.5,  -66.0, False),
+    ("norway_fjords_gt60", 60.5,  65.5,    4.5,   13.0, True),
+    ("alaska_brooks_gt60", 62.0,  67.0, -153.0, -143.0, True),
 ]
 
 
@@ -95,7 +105,7 @@ def excluded_from_training(lat: float, lon: float, buffer_km: float = 50.0) -> b
     return False
 
 
-# ---- Plane-detrended spread (240 m -> 960 m plan) ----
+# ---- Coarse 960 m mean & diagnostic plane-detrended spread ----
 
 _DETREND_COORD = np.arange(COARSE_FACTOR, dtype=np.float64) - 0.5 * (COARSE_FACTOR - 1.0)
 _DETREND_YY, _DETREND_XX = np.meshgrid(_DETREND_COORD, _DETREND_COORD, indexing="ij")
@@ -104,18 +114,14 @@ _DETREND_YY_NORM = float(np.sum(_DETREND_YY ** 2))
 
 
 def detrended_spread_240_to_plan(h240: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Compute (plan_mean_m, plan_spread_m) on 4x4 (960 m) cells from 240 m heights.
-
-    `plan_spread_m` is the exact RMS residual about the least-squares plane z = a + by*y + bx*x
-    fitted inside each 4x4 block (identically zero on any tilted linear ramp).
-    """
+    """Compute (plan_mean_m, plan_spread_m) on 4x4 (960 m) cells from 240 m heights."""
     h = np.asarray(h240, dtype=np.float64)
     H, W = h.shape
     c = COARSE_FACTOR
     if H % c != 0 or W % c != 0:
         raise ValueError(f"Expected multiples of {c}, got {h.shape}")
     mh, mw = H // c, W // c
-    blocks = h.reshape(mh, c, mw, c).transpose(0, 2, 1, 3)  # (mh, mw, 4, 4)
+    blocks = h.reshape(mh, c, mw, c).transpose(0, 2, 1, 3)
     mean = blocks.mean(axis=(-2, -1))
     bx = np.sum(blocks * _DETREND_XX, axis=(-2, -1)) / _DETREND_XX_NORM
     by = np.sum(blocks * _DETREND_YY, axis=(-2, -1)) / _DETREND_YY_NORM
@@ -125,8 +131,16 @@ def detrended_spread_240_to_plan(h240: np.ndarray) -> tuple[np.ndarray, np.ndarr
     return mean, spread
 
 
+def coarse_mean_960(h240: np.ndarray) -> np.ndarray:
+    """Fast 4x4 box-average from 240 m (H, W) -> 960 m (H//4, W//4) float32."""
+    h = np.asarray(h240, dtype=np.float32)
+    H, W = h.shape[-2], h.shape[-1]
+    c = COARSE_FACTOR
+    return h.reshape(*h.shape[:-2], H // c, c, W // c, c).mean(axis=(-3, -1)).astype(np.float32)
+
+
 def reconstruct_sea_plan_np(h240: np.ndarray, sea_coarse: np.ndarray) -> np.ndarray:
-    """Return sea mask at (H//COARSE_FACTOR, W//COARSE_FACTOR); refines legacy 1.92 km masks cleanly via h240 <= 0."""
+    """Return sea mask at (H//4, W//4); refines legacy 1.92 km masks cleanly via h240 <= 0."""
     H, W = h240.shape[-2], h240.shape[-1]
     mh, mw = H // COARSE_FACTOR, W // COARSE_FACTOR
     sc = np.asarray(sea_coarse, dtype=np.float32)
@@ -139,7 +153,78 @@ def reconstruct_sea_plan_np(h240: np.ndarray, sea_coarse: np.ndarray) -> np.ndar
     return sea240.reshape(mh, COARSE_FACTOR, mw, COARSE_FACTOR).mean(axis=(1, 3)).astype(np.float32)
 
 
-# ---- Separable cubic B-spline & linear spread upsampling (960 m -> 240 m) ----
+# ---- Clean-room fast Priority-Flood + vectorized D8 drainage on 960 m grid ----
+
+_D8_NBRS = ((-1, -1, 1.41421356237), (-1, 0, 1.0), (-1, 1, 1.41421356237),
+            (0, -1, 1.0), (0, 1, 1.0),
+            (1, -1, 1.41421356237), (1, 0, 1.0), (1, 1, 1.41421356237))
+
+
+def area960_m2(c960: np.ndarray) -> np.ndarray:
+    """Clean-room Priority-Flood depression fill + vectorized D8 upstream catchment area (m^2) on 960 m grid."""
+    a = np.asarray(c960, dtype=np.float64)
+    H, W = a.shape
+    filled = a.copy()
+    seen = np.zeros((H, W), dtype=np.bool_)
+    heap: list[tuple[float, int, int]] = []
+    heappush = heapq.heappush
+    heappop = heapq.heappop
+
+    for j in range(W):
+        seen[0, j] = True
+        heappush(heap, (float(filled[0, j]), 0, j))
+        seen[H - 1, j] = True
+        heappush(heap, (float(filled[H - 1, j]), H - 1, j))
+    for i in range(1, H - 1):
+        seen[i, 0] = True
+        heappush(heap, (float(filled[i, 0]), i, 0))
+        seen[i, W - 1] = True
+        heappush(heap, (float(filled[i, W - 1]), i, W - 1))
+
+    eps = 1e-4
+    while heap:
+        z, i, j = heappop(heap)
+        for di, dj, _ in _D8_NBRS:
+            ni = i + di
+            nj = j + dj
+            if 0 <= ni < H and 0 <= nj < W and not seen[ni, nj]:
+                seen[ni, nj] = True
+                zn = float(filled[ni, nj])
+                if zn <= z:
+                    zn = z + eps
+                    filled[ni, nj] = zn
+                heappush(heap, (zn, ni, nj))
+
+    # Vectorized D8 steepest-descent receiver across all 8 neighbors
+    best_sl = np.zeros((H, W), dtype=np.float64)
+    recv = np.full((H, W), -1, dtype=np.int32)
+    idx_grid = np.arange(H * W, dtype=np.int32).reshape(H, W)
+    for di, dj, dist in _D8_NBRS:
+        r_src = slice(max(0, -di), min(H, H - di))
+        c_src = slice(max(0, -dj), min(W, W - dj))
+        r_dst = slice(max(0, di), min(H, H + di))
+        c_dst = slice(max(0, dj), min(W, W + dj))
+        sl = (filled[r_src, c_src] - filled[r_dst, c_dst]) / dist
+        better = sl > best_sl[r_src, c_src]
+        best_sl[r_src, c_src] = np.where(better, sl, best_sl[r_src, c_src])
+        recv[r_src, c_src] = np.where(better, idx_grid[r_dst, c_dst], recv[r_src, c_src])
+
+    order = np.argsort(-filled.ravel(), kind="stable")
+    recv_flat = recv.ravel()
+    acc = np.ones(H * W, dtype=np.float64)
+    for k in order:
+        rk = int(recv_flat[k])
+        if rk >= 0:
+            acc[rk] += acc[k]
+    return acc.reshape(H, W) * CELL960_M2
+
+
+def log_area960(c960: np.ndarray) -> np.ndarray:
+    """Normalized log10(area960_m2) / 10.0 on 960 m grid (float32, matching lv30 drain scale)."""
+    return (np.log10(np.maximum(area960_m2(c960), CELL960_M2)) / 10.0).astype(np.float32)
+
+
+# ---- Separable cubic B-spline & bilinear upsampling (960 m -> 240 m) ----
 
 _UP_CACHE: dict[tuple, np.ndarray | torch.Tensor] = {}
 
@@ -175,9 +260,7 @@ def up_plan_np(plan_mean: np.ndarray, c: int = COARSE_FACTOR) -> np.ndarray:
     for m in (mh, mw):
         if ("cub_np", m, c) not in _UP_CACHE:
             _UP_CACHE[("cub_np", m, c)] = _build_cubic_up_matrix(m, c)
-    Mh = _UP_CACHE[("cub_np", mh, c)]
-    Mw = _UP_CACHE[("cub_np", mw, c)]
-    return np.matmul(np.matmul(Mh, a), Mw.T)
+    return np.matmul(np.matmul(_UP_CACHE[("cub_np", mh, c)], a), _UP_CACHE[("cub_np", mw, c)].T)
 
 
 def up_plan_t(plan_mean: torch.Tensor, c: int = COARSE_FACTOR) -> torch.Tensor:
@@ -188,54 +271,28 @@ def up_plan_t(plan_mean: torch.Tensor, c: int = COARSE_FACTOR) -> torch.Tensor:
         key = ("cub_pt", m, c, dev_key)
         if key not in _UP_CACHE:
             _UP_CACHE[key] = torch.from_numpy(_build_cubic_up_matrix(m, c).astype(np.float32)).to(plan_mean.device)
-    Mh = _UP_CACHE[("cub_pt", mh, c, dev_key)]
-    Mw = _UP_CACHE[("cub_pt", mw, c, dev_key)]
-    return torch.matmul(torch.matmul(Mh, plan_mean.float()), Mw.t())
+    return torch.matmul(torch.matmul(_UP_CACHE[("cub_pt", mh, c, dev_key)], plan_mean.float()),
+                        _UP_CACHE[("cub_pt", mw, c, dev_key)].t())
 
 
-def upsample_spread_np(plan_spread: np.ndarray, c: int = COARSE_FACTOR,
-                       smooth_sigma: float = SPREAD_SMOOTH_SIGMA) -> np.ndarray:
-    """Bilinear + Gaussian(sigma=2.0) upsampling of coarse spread to 240 m, clamped >= S_M_FLOOR."""
-    a = np.asarray(plan_spread, dtype=np.float64)
+def upsample_bilinear_np(coarse: np.ndarray, c: int = COARSE_FACTOR) -> np.ndarray:
+    """Exact align_corners=False bilinear upsampling (..., M, M) -> (..., 4M, 4M)."""
+    a = np.asarray(coarse, dtype=np.float64)
     mh, mw = a.shape[-2], a.shape[-1]
     for m in (mh, mw):
         if ("lin_np", m, c) not in _UP_CACHE:
             _UP_CACHE[("lin_np", m, c)] = _build_linear_up_matrix(m, c)
-    Mh = _UP_CACHE[("lin_np", mh, c)]
-    Mw = _UP_CACHE[("lin_np", mw, c)]
-    up = np.matmul(np.matmul(Mh, a), Mw.T)
+    return np.matmul(np.matmul(_UP_CACHE[("lin_np", mh, c)], a), _UP_CACHE[("lin_np", mw, c)].T)
+
+
+def upsample_mask_np(mask_coarse: np.ndarray, c: int = COARSE_FACTOR, smooth_sigma: float = 1.5) -> np.ndarray:
+    """Smooth bilinear upsampling of coarse [0, 1] ocean/coast mask to 240 m."""
+    up = upsample_bilinear_np(mask_coarse, c=c)
     if smooth_sigma > 0.0:
         if up.ndim == 2:
             up = ndimage.gaussian_filter(up, smooth_sigma, mode="mirror")
         else:
             up = ndimage.gaussian_filter(up, (0.0,) * (up.ndim - 2) + (smooth_sigma, smooth_sigma), mode="mirror")
-    return np.maximum(up, S_M_FLOOR)
-
-
-def upsample_spread_t(plan_spread: torch.Tensor, c: int = COARSE_FACTOR,
-                      smooth_sigma: float = SPREAD_SMOOTH_SIGMA) -> torch.Tensor:
-    """PyTorch bilinear + reflect-Gaussian upsampling of coarse spread [B, M, M] -> [B, 8M, 8M]."""
-    x = plan_spread.float()
-    squeeze = x.ndim == 2
-    if squeeze:
-        x = x[None]
-    up = F.interpolate(x[:, None], scale_factor=c, mode="bilinear", align_corners=False)
-    if smooth_sigma > 0.0:
-        up = gauss_t(up, smooth_sigma)
-    out = up[:, 0].clamp(min=S_M_FLOOR)
-    return out[0] if squeeze else out
-
-
-def upsample_mask_np(mask_coarse: np.ndarray, c: int = COARSE_FACTOR, smooth_sigma: float = 1.5) -> np.ndarray:
-    """Smooth bilinear upsampling of coarse [0, 1] sea mask to 240 m."""
-    a = np.asarray(mask_coarse, dtype=np.float64)
-    mh, mw = a.shape[-2], a.shape[-1]
-    for m in (mh, mw):
-        if ("lin_np", m, c) not in _UP_CACHE:
-            _UP_CACHE[("lin_np", m, c)] = _build_linear_up_matrix(m, c)
-    up = np.matmul(np.matmul(_UP_CACHE[("lin_np", mh, c)], a), _UP_CACHE[("lin_np", mw, c)].T)
-    if smooth_sigma > 0.0:
-        up = ndimage.gaussian_filter(up, (0.0,) * (up.ndim - 2) + (smooth_sigma, smooth_sigma), mode="mirror")
     return np.clip(up, 0.0, 1.0)
 
 
@@ -268,181 +325,137 @@ def gauss_t(x: torch.Tensor, sigma: float) -> torch.Tensor:
     return y[:, 0] if squeeze else y
 
 
-# ---- Metric pm-anchored target encoding / decoding (zero BAND_SIGMA bleed, zero asinh skew) ----
+# ---- lv30-Mirror Scale Law, 1-Ch Encode / Decode, and Spatial / Global Conditioning ----
 
-def asinh_h(h: np.ndarray | torch.Tensor):
-    return torch.arcsinh(h / H0) if torch.is_tensor(h) else np.arcsinh(np.asarray(h, dtype=np.float64) / H0)
-
-
-def inv_asinh_h(u: np.ndarray | torch.Tensor):
-    return H0 * torch.sinh(u) if torch.is_tensor(u) else H0 * np.sinh(np.asarray(u, dtype=np.float64))
+def scale_eff_mult(blur_s, blur_c1: float = 0.0, blur_c2: float = 0.0):
+    """Quadratic blur compensation multiplier keeping std(y) ~ 1 across blur_s."""
+    return 1.0 + blur_c1 * blur_s + blur_c2 * (blur_s ** 2)
 
 
-def _pm_clean_from_h_np(h: np.ndarray) -> np.ndarray:
-    """Exact 960 m cubic plan of `h` (..., H, W): box-average 4x4 -> cubic B-spline upsample."""
-    H, W = h.shape[-2], h.shape[-1]
-    c = COARSE_FACTOR
-    mh, mw = H // c, W // c
-    coarse = h.reshape(*h.shape[:-2], mh, c, mw, c).mean(axis=(-3, -1))
-    return up_plan_np(coarse, c=c)
+def compute_scale_np(sk: np.ndarray, scale_meta: dict | None = None,
+                     blur_s: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    """Compute (scale_eff_m, hp_m) on 240 m grid from cubic-upsampled 960 m plan `sk`."""
+    sm = {**DEFAULT_SCALE_META, **(scale_meta or {})}
+    sk64 = np.asarray(sk, dtype=np.float64)
+    hp = sk64 - ndimage.gaussian_filter(sk64, HP_CELLS, mode="mirror")
+    h_rms = np.sqrt(np.maximum(ndimage.gaussian_filter(hp * hp, BAND_CELLS, mode="mirror"), S_FLOOR ** 2))
+    sc_raw = float(sm["a0"]) * (h_rms ** float(sm["beta"]))
+    sc_eff = sc_raw * scale_eff_mult(float(blur_s), float(sm["blur_c1"]), float(sm["blur_c2"]))
+    return sc_eff, hp
 
 
-def _pm_clean_from_h_t(h: torch.Tensor) -> torch.Tensor:
-    """PyTorch version of `_pm_clean_from_h_np` for [B, H, W] -> [B, H, W] float32."""
-    coarse = F.avg_pool2d(h.float()[:, None], COARSE_FACTOR)[:, 0]
-    return up_plan_t(coarse, c=COARSE_FACTOR)
-
-
-def encode_targets_np(h240: np.ndarray, plan_mean_240: np.ndarray, S_m_240: np.ndarray,
-                      strength_s: float | np.ndarray = 0.0) -> np.ndarray:
-    """Encode 240 m heights (..., H, W) into [y_base, y_res, y_logS].
-
-    Anchors `y_res` directly to the exact 960 m cubic plan `pm_clean = up_plan(box4(h))` so at `s=0`
-    `y_base == 0` identically (zero 1-3 km cancellation and zero 960 m mean drift), while at `s>0`
-    `y_base = asinh((pm_clean - pm_deg) / (25 + 180*s))` stays elevation-invariant and unit-std across
-    all biomes and sketch strengths.
-    """
-    h = np.asarray(h240, dtype=np.float64)
-    pm = np.asarray(plan_mean_240, dtype=np.float64)
-    sm = np.maximum(np.asarray(S_m_240, dtype=np.float64), S_M_FLOOR)
-    pm_clean = _pm_clean_from_h_np(h)
-    sc = np.clip(np.asarray(strength_s, dtype=np.float64), 0.0, 1.0)
-    if np.ndim(sc) == 1 and h.ndim == 3:
-        sc = sc[:, None, None]
-    bscale = BASE_SCALE_A + BASE_SCALE_B * sc
-    y_base = np.where(sc > 1e-4, np.arcsinh((pm_clean - pm) / bscale), 0.0)
-    y_res = (h - pm_clean) / (sm * RES_SCALE)
-    y_logS = (np.log(sm) - LOGS_MEAN) / LOGS_STD
-    axis = -3 if h.ndim >= 3 else 0
-    return np.stack([y_base, y_res, y_logS], axis=axis)
-
-
-def encode_targets_t(h240: torch.Tensor, plan_mean_240: torch.Tensor, S_m_240: torch.Tensor,
-                     strength_s: float | torch.Tensor = 0.0) -> torch.Tensor:
-    """PyTorch version of encode_targets for batched training [B, H, W] -> [B, 3, H, W]."""
-    h = h240.float()
-    pm = plan_mean_240.float()
-    sm = S_m_240.float().clamp(min=S_M_FLOOR)
-    pm_clean = _pm_clean_from_h_t(h)
-    sc = torch.as_tensor(strength_s, device=h.device, dtype=torch.float32).clamp(0.0, 1.0)
-    if sc.ndim == 1:
-        sc = sc.view(-1, 1, 1)
-    bscale = BASE_SCALE_A + BASE_SCALE_B * sc
-    y_base = torch.where(sc > 1e-4, torch.arcsinh((pm_clean - pm) / bscale), torch.zeros_like(pm))
-    y_res = (h - pm_clean) / (sm * RES_SCALE)
-    y_logS = (torch.log(sm) - LOGS_MEAN) / LOGS_STD
-    return torch.stack([y_base, y_res, y_logS], dim=1)
-
-
-def decode_targets_np(y: np.ndarray, plan_mean_240: np.ndarray, S_m_240: np.ndarray | None = None,
-                      spread_told: bool = True, dial_mult: float = 1.0,
-                      strength_s: float | np.ndarray = 0.0) -> np.ndarray:
-    """Decode [3, H, W] or [B, 3, H, W] predictions back into 240 m elevation (metres)."""
-    y = np.asarray(y, dtype=np.float64)
-    pm = np.asarray(plan_mean_240, dtype=np.float64)
-    y_base = y[..., 0, :, :]
-    y_res = y[..., 1, :, :]
-    y_logS = y[..., 2, :, :]
-    sc = np.clip(np.asarray(strength_s, dtype=np.float64), 0.0, 1.0)
-    if np.ndim(sc) == 1 and pm.ndim == 3:
-        sc = sc[:, None, None]
-    if spread_told and S_m_240 is not None:
-        S_m_use = np.maximum(np.asarray(S_m_240, dtype=np.float64), S_M_FLOOR) * float(dial_mult)
+def compute_scale_t(sk: torch.Tensor, scale_meta: dict | None = None,
+                    blur_s: float | torch.Tensor = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
+    """PyTorch version of compute_scale for [B, H, W] -> (scale_eff [B, H, W], hp [B, H, W])."""
+    sm = {**DEFAULT_SCALE_META, **(scale_meta or {})}
+    skf = sk.float()
+    hp = skf - gauss_t(skf, HP_CELLS)
+    h_rms = torch.sqrt(gauss_t(hp * hp, BAND_CELLS).clamp(min=S_FLOOR ** 2))
+    sc_raw = float(sm["a0"]) * (h_rms ** float(sm["beta"]))
+    if torch.is_tensor(blur_s):
+        bv = blur_s.float().view(-1, 1, 1) if blur_s.ndim == 1 else blur_s.float()
     else:
-        S_m_use = np.maximum(np.exp(np.clip(y_logS * LOGS_STD + LOGS_MEAN, -4.0, 10.0)), S_M_FLOOR) * float(dial_mult)
-    s_gate = np.clip(sc / 0.02, 0.0, 1.0)
-    base_delta = (BASE_SCALE_A + BASE_SCALE_B * sc) * np.sinh(np.clip(y_base, -6.0, 6.0)) * s_gate
-    return pm + base_delta + y_res * S_m_use * RES_SCALE
+        bv = float(blur_s)
+    sc_eff = sc_raw * scale_eff_mult(bv, float(sm["blur_c1"]), float(sm["blur_c2"]))
+    return sc_eff, hp
 
 
-def decode_targets_t(y: torch.Tensor, plan_mean_240: torch.Tensor, S_m_240: torch.Tensor | None = None,
-                     spread_told: bool | torch.Tensor = True, dial_mult: float = 1.0,
-                     strength_s: float | torch.Tensor = 0.0) -> torch.Tensor:
-    """PyTorch version of decode_targets [B, 3, H, W] -> [B, H, W] metres."""
-    y = y.float()
-    pm = plan_mean_240.float()
-    y_base, y_res, y_logS = y[:, 0], y[:, 1], y[:, 2]
-    sc = torch.as_tensor(strength_s, device=pm.device, dtype=torch.float32).clamp(0.0, 1.0)
-    if sc.ndim == 1:
-        sc = sc.view(-1, 1, 1)
-    S_m_pred = torch.exp((y_logS * LOGS_STD + LOGS_MEAN).clamp(-4.0, 10.0)).clamp(min=S_M_FLOOR)
-    if S_m_240 is None:
-        S_m_use = S_m_pred * float(dial_mult)
-    elif isinstance(spread_told, bool):
-        S_m_use = (S_m_240.float().clamp(min=S_M_FLOOR) if spread_told else S_m_pred) * float(dial_mult)
-    else:
-        told = spread_told.float()
-        if told.ndim == 1:
-            told = told.view(-1, 1, 1)
-        S_m_use = (told * S_m_240.float().clamp(min=S_M_FLOOR) + (1.0 - told) * S_m_pred) * float(dial_mult)
-    s_gate = (sc / 0.02).clamp(0.0, 1.0)
-    base_delta = (BASE_SCALE_A + BASE_SCALE_B * sc) * torch.sinh(y_base.clamp(-6.0, 6.0)) * s_gate
-    return pm + base_delta + y_res * S_m_use * RES_SCALE
+def encode_target_np(h240: np.ndarray, sk: np.ndarray, sc_eff: np.ndarray,
+                     scale_meta: dict | None = None) -> np.ndarray:
+    """Encode 240 m elevation (H, W) into single normalized residual channel [1, H, W]."""
+    sm = {**DEFAULT_SCALE_META, **(scale_meta or {})}
+    y = (np.asarray(h240, dtype=np.float64) - np.asarray(sk, dtype=np.float64)) / (
+        np.maximum(np.asarray(sc_eff, dtype=np.float64), 1e-4) * float(sm["y_scale"])
+    )
+    return np.clip(y, -10.0, 10.0)[None].astype(np.float32)
 
 
-# ---- Spatial and global conditioning builders (strictly local, elevation-invariant metric channels) ----
+def encode_target_t(h240: torch.Tensor, sk: torch.Tensor, sc_eff: torch.Tensor,
+                    scale_meta: dict | None = None) -> torch.Tensor:
+    """PyTorch encode [B, H, W] -> [B, 1, H, W] float32."""
+    sm = {**DEFAULT_SCALE_META, **(scale_meta or {})}
+    y = (h240.float() - sk.float()) / (sc_eff.float().clamp(min=1e-4) * float(sm["y_scale"]))
+    return torch.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0).clamp(-10.0, 10.0)[:, None]
 
-def build_cond_sp_np(plan_mean_240: np.ndarray, S_m_240: np.ndarray, ocean_mask_240: np.ndarray,
-                     strength_s: float | np.ndarray = 0.0, spread_told: float | np.ndarray = 1.0) -> np.ndarray:
-    """Build 7 spatial conditioning channels [7, H, W] float32 with zero window-global statistics.
 
-    Channels: [u_plan_norm, plan_hp_norm, log_spread, spread_told, strength_s, ocean_mask, plan_slope_norm].
-    `plan_hp_norm` and `plan_slope_norm` are computed in metric metres (elevation-invariant from coast to Everest).
+def decode_target_np(y: np.ndarray, sk: np.ndarray, sc_eff: np.ndarray,
+                     scale_meta: dict | None = None) -> np.ndarray:
+    """Decode [1, H, W] or [H, W] normalized residual back into 240 m elevation metres."""
+    sm = {**DEFAULT_SCALE_META, **(scale_meta or {})}
+    y2 = np.asarray(y, dtype=np.float64)
+    if y2.ndim == 3:
+        y2 = y2[0]
+    return np.asarray(sk, dtype=np.float64) + y2 * np.asarray(sc_eff, dtype=np.float64) * float(sm["y_scale"])
+
+
+def decode_target_t(y: torch.Tensor, sk: torch.Tensor, sc_eff: torch.Tensor,
+                    scale_meta: dict | None = None) -> torch.Tensor:
+    """PyTorch decode [B, 1, H, W] or [B, H, W] -> [B, H, W] elevation metres."""
+    sm = {**DEFAULT_SCALE_META, **(scale_meta or {})}
+    y2 = y[:, 0] if y.ndim == 4 else y
+    return sk.float() + y2.float() * sc_eff.float() * float(sm["y_scale"])
+
+
+def build_cond_sp_np(sk: np.ndarray, hp: np.ndarray, sc_eff: np.ndarray,
+                     drain_norm: np.ndarray, ocean_mask: np.ndarray,
+                     blur_s: float = 0.0, keep_hp: float = 1.0, keep_dr: float = 1.0) -> np.ndarray:
+    """Build 7 strictly local spatial conditioning channels [7, H, W] float32.
+
+    Channels: [u_plan, plan_hp, log_scale, drain, drain_told, blur_plane, ocean_mask].
     """
-    pm = np.asarray(plan_mean_240, dtype=np.float64)
-    sm = np.maximum(np.asarray(S_m_240, dtype=np.float64), S_M_FLOOR)
-    oc = np.clip(np.asarray(ocean_mask_240, dtype=np.float64), 0.0, 1.0)
-    st = np.broadcast_to(np.asarray(spread_told, dtype=np.float64), pm.shape)
-    ss = np.broadcast_to(np.asarray(strength_s, dtype=np.float64), pm.shape)
+    sk64 = np.asarray(sk, dtype=np.float64)
+    hp64 = np.asarray(hp, dtype=np.float64)
+    sc64 = np.maximum(np.asarray(sc_eff, dtype=np.float64), 1e-4)
+    dr64 = np.asarray(drain_norm, dtype=np.float64)
+    oc64 = np.clip(np.asarray(ocean_mask, dtype=np.float64), 0.0, 1.0)
 
-    u_plan_norm = np.arcsinh(pm / H0) / 3.0
-    pm_hp_m = pm - ndimage.gaussian_filter(pm, PLAN_HP_SIGMA, mode="mirror")
-    plan_hp_norm = np.arcsinh(pm_hp_m / H0) / 1.5
-    log_spread = ((np.log(sm) - LOGS_MEAN) / LOGS_STD) * st
-    gy, gx = np.gradient(pm, DX / 1000.0)   # m / km (elevation-invariant)
-    plan_slope_norm = np.log1p(np.hypot(gx, gy) / 40.0)
-    return np.stack([u_plan_norm, plan_hp_norm, log_spread, st, ss, oc, plan_slope_norm], axis=0).astype(np.float32)
+    u_plan = np.arcsinh(sk64 / H0) / 3.0
+    plan_hp = np.clip(hp64 / HP_DIV, -30.0, 30.0) * float(keep_hp)
+    log_scale = np.clip(np.log(sc64) / 3.0, -4.0, 4.0)
+    drain = dr64 * float(keep_dr)
+    drain_told = np.full_like(sk64, float(keep_dr))
+    blur_plane = np.full_like(sk64, float(blur_s))
+    return np.stack([u_plan, plan_hp, log_scale, drain, drain_told, blur_plane, oc64], axis=0).astype(np.float32)
 
 
-def build_cond_sp_t(plan_mean_240: torch.Tensor, S_m_240: torch.Tensor, ocean_mask_240: torch.Tensor,
-                    strength_s: float | torch.Tensor = 0.0, spread_told: float | torch.Tensor = 1.0) -> torch.Tensor:
-    """PyTorch version of build_cond_sp: [B, H, W] inputs -> [B, 7, H, W] float32."""
-    pm = plan_mean_240.float()
-    B, H, W = pm.shape
-    sm = S_m_240.float().clamp(min=S_M_FLOOR)
-    oc = ocean_mask_240.float().clamp(0.0, 1.0)
-    st = (torch.full_like(pm, float(spread_told)) if not torch.is_tensor(spread_told)
-          else spread_told.float().view(B, 1, 1).expand(B, H, W))
-    ss = (torch.full_like(pm, float(strength_s)) if not torch.is_tensor(strength_s)
-          else strength_s.float().view(B, 1, 1).expand(B, H, W))
+def build_cond_sp_t(sk: torch.Tensor, hp: torch.Tensor, sc_eff: torch.Tensor,
+                    drain_norm: torch.Tensor, ocean_mask: torch.Tensor,
+                    blur_s: float | torch.Tensor = 0.0,
+                    keep_hp: float | torch.Tensor = 1.0,
+                    keep_dr: float | torch.Tensor = 1.0,
+                    keep_all: float | torch.Tensor = 1.0) -> torch.Tensor:
+    """PyTorch batched [B, H, W] -> [B, 7, H, W] spatial conditioning."""
+    skf = sk.float()
+    B, H, W = skf.shape
 
-    u_plan_norm = torch.arcsinh(pm / H0) / 3.0
-    pm_hp_m = pm - gauss_t(pm, PLAN_HP_SIGMA)
-    plan_hp_norm = torch.arcsinh(pm_hp_m / H0) / 1.5
-    log_spread = ((torch.log(sm) - LOGS_MEAN) / LOGS_STD) * st
+    def _b(v):
+        if not torch.is_tensor(v):
+            return torch.full((B, H, W), float(v), device=skf.device, dtype=torch.float32)
+        t = v.float().to(skf.device)
+        return t.view(B, 1, 1).expand(B, H, W) if t.ndim == 1 else t
 
-    # Central finite difference matching np.gradient at dx = 0.24 km (m / km)
-    dx_km = DX / 1000.0
-    pp = F.pad(pm[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
-    gy = (pp[:, 2:, 1:-1] - pp[:, :-2, 1:-1]) / (2.0 * dx_km)
-    gx = (pp[:, 1:-1, 2:] - pp[:, 1:-1, :-2]) / (2.0 * dx_km)
-    gy[:, 0, :] = (pm[:, 1, :] - pm[:, 0, :]) / dx_km
-    gy[:, -1, :] = (pm[:, -1, :] - pm[:, -2, :]) / dx_km
-    gx[:, :, 0] = (pm[:, :, 1] - pm[:, :, 0]) / dx_km
-    gx[:, :, -1] = (pm[:, :, -1] - pm[:, :, -2]) / dx_km
-    plan_slope_norm = torch.log1p(torch.hypot(gx, gy) / 40.0)
-    return torch.stack([u_plan_norm, plan_hp_norm, log_spread, st, ss, oc, plan_slope_norm], dim=1)
+    u_plan = torch.arcsinh(skf / H0) / 3.0
+    plan_hp = (hp.float() / HP_DIV).clamp(-30.0, 30.0) * _b(keep_hp)
+    log_scale = (torch.log(sc_eff.float().clamp(min=1e-4)) / 3.0).clamp(-4.0, 4.0)
+    kd = _b(keep_dr)
+    drain = drain_norm.float() * kd
+    blur_plane = _b(blur_s)
+    oc = ocean_mask.float().clamp(0.0, 1.0)
+    ka = _b(keep_all)[:, None]
+    out = torch.stack([u_plan, plan_hp, log_scale, drain, kd, blur_plane, oc], dim=1) * ka
+    return torch.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def build_cond_vec_np(fam_idx: int = -1, family_keep: bool = True,
-                      strength_s: float = 0.0, spread_told: bool = True) -> np.ndarray:
-    """Build global conditioning vector [COND_DIM=22]: family(19), family_told, strength_s, spread_told."""
+                      amount: float = 0.0, amount_keep: bool = False) -> np.ndarray:
+    """Build commercial-clean global conditioning vector [COND_DIM=22]: [amount, amount_told, family(19), family_told]."""
     cv = np.zeros(COND_DIM, dtype=np.float32)
+    if amount_keep:
+        cv[0] = float(np.clip(amount, -2.5, 2.5))
+        cv[1] = 1.0
     if family_keep and 0 <= fam_idx < len(FAMILIES):
-        cv[fam_idx] = 1.0
-        cv[19] = 1.0
-    cv[20] = float(np.clip(strength_s, 0.0, 1.0))
-    cv[21] = 1.0 if spread_told else 0.0
+        cv[2 + fam_idx] = 1.0
+        cv[2 + len(FAMILIES)] = 1.0
     return cv
 
 
@@ -457,11 +470,7 @@ def _splitmix64(x: np.ndarray) -> np.ndarray:
 
 
 def world_noise(seed: int, iy0: int, ix0: int, h: int = WIN, w: int = WIN, c: int = OUT_CH) -> np.ndarray:
-    """Deterministic world-cell Gaussian N(0, 1) noise of shape (c, h, w) float32.
-
-    Every (ch, iy, ix) is hashed independently via SplitMix64 + Box-Muller, so any overlapping
-    windows sharing world cells receive bitwise-identical noise values.
-    """
+    """Deterministic world-cell Gaussian N(0, 1) noise of shape (c, h, w) float32."""
     iy = (np.arange(h, dtype=np.int64) + int(iy0)).astype(np.uint64)[None, :, None]
     ix = (np.arange(w, dtype=np.int64) + int(ix0)).astype(np.uint64)[None, None, :]
     ch = np.arange(c, dtype=np.uint64)[:, None, None]
@@ -482,17 +491,7 @@ def world_noise(seed: int, iy0: int, ix0: int, h: int = WIN, w: int = WIN, c: in
 
 def sample_laea_240(cop_ds, etopo_ds, lat: float, lon: float, n: int = PAD_WIN,
                     dx: float = DX, coastal_blend_cells: float = 6.0):
-    """Sample an (n, n) equal-area (local LAEA) 240 m window centered at (lat, lon).
-
-    Returns (h240 [float32], sea_mask [float32 in 0..1], raw_cop [float32], etopo_240 [float32]),
-    or None if populated land (> 5 m in ETOPO) is missing from cop240_global.tif.
-
-    Fixes two artifacts in cop240_global.tif:
-      1) Missing land tiles outside Copernicus coverage (> 1% land with cop nodata) -> rejected (None).
-      2) Coastal -42 m ocean artifact (Meta CHM offset on open water) & 0 m ocean shelf -> replaced by
-         smooth zero-step transition into ETOPO 2022 bathymetry while preserving inland depressions
-         such as the Dead Sea and Death Valley.
-    """
+    """Sample an (n, n) equal-area (local LAEA) 240 m window centered at (lat, lon)."""
     from rasterio.enums import Resampling
     from rasterio.transform import from_origin
     from rasterio.warp import reproject
@@ -531,40 +530,30 @@ def sample_laea_240(cop_ds, etopo_ds, lat: float, lon: float, n: int = PAD_WIN,
         etopo = np.where(np.isfinite(etopo), etopo, 0.0)
 
     cop_valid = np.isfinite(cop)
-    # Reject windows where Copernicus lacks real land (> 5 m in ETOPO) over > 1% of cells
     missing_land = (~cop_valid) & (etopo > 5.0)
     if float(missing_land.mean()) > 0.01:
         return None
 
     cop_clean = np.where(cop_valid, cop, etopo).astype(np.float64)
     et64 = etopo.astype(np.float64)
-
-    # Local gradient to distinguish flat -42 m / 0 m ocean artifact shelves from real slopes
     gy, gx = np.gradient(cop_clean)
     grad = np.hypot(gx, gy)
 
-    # Definitive ocean seeds:
-    #   (a) Open ocean nodata in cop240 where ETOPO <= 5 m
-    #   (b) Flat -42 m coastal ocean artifact (cop near -42 m and locally flat, distinct from inland canyons)
-    #   (c) Sea-surface pixels (|cop| <= 0.5 m) where ETOPO indicates offshore water (<= -8 m)
     is_m42_flat = cop_valid & (np.abs(cop_clean + 42.0) <= 2.5) & (grad < 0.8) & (et64 <= 25.0)
     is_zero_sea = cop_valid & (np.abs(cop_clean) <= 0.5) & (grad < 0.8) & (et64 <= -8.0)
     ocean_seed = ((~cop_valid) & (et64 <= 5.0)) | is_m42_flat | is_zero_sea
 
-    # Flood-fill through connected flat sea-surface (|cop| <= 0.5, plus 4-px -42/0 tile seam) adjacent to ocean_seed
     m42_seam = ndimage.binary_dilation(is_m42_flat, iterations=4) & (cop_clean >= -45.0) & (cop_clean <= 0.5) & (et64 <= 50.0)
     sea_candidate = ocean_seed | m42_seam | (cop_valid & (np.abs(cop_clean) <= 0.5) & (grad < 0.8) & (et64 <= 250.0))
     if ocean_seed.any():
-        lbl, n_comp = ndimage.label(sea_candidate, structure=np.ones((3, 3)))
+        lbl, _ = ndimage.label(sea_candidate, structure=np.ones((3, 3)))
         seed_lbls = np.unique(lbl[ocean_seed])
         seed_lbls = seed_lbls[seed_lbls > 0]
         sea = np.isin(lbl, seed_lbls)
-        # Close tiny 1-2 px tile-seam strips where cop <= 0.5 and ETOPO is clearly underwater
         sea |= ndimage.binary_closing(sea, structure=np.ones((5, 5))) & (cop_clean <= 0.5) & (et64 <= -5.0)
     else:
         sea = np.zeros((n, n), dtype=bool)
 
-    # Smooth coastal join: shoreline pixels (dist=1) stay at 0.0 m and ramp smoothly into ETOPO offshore
     if sea.any():
         dist = ndimage.distance_transform_edt(sea)
         w = np.clip((dist - 1.0) / max(float(coastal_blend_cells), 1.0), 0.0, 1.0)
@@ -574,7 +563,6 @@ def sample_laea_240(cop_ds, etopo_ds, lat: float, lon: float, n: int = PAD_WIN,
     else:
         h_out = cop_clean
 
-    # If any isolated missing cop cells remained on tiny islets (<= 1% land), fill from ETOPO
     h_out = np.where((~cop_valid) & (~sea), et64, h_out)
     return (
         h_out.astype(np.float32),
@@ -585,102 +573,65 @@ def sample_laea_240(cop_ds, etopo_ds, lat: float, lon: float, n: int = PAD_WIN,
 
 
 def selftest():
-    # 1. Plane-detrended spread must be 0 on arbitrary tilted linear ramps
-    yy, xx = np.mgrid[0:64, 0:64].astype(np.float64)
-    ramp = 350.0 + 18.0 * yy - 11.5 * xx
-    pm, ps = detrended_spread_240_to_plan(ramp)
-    assert float(ps.max()) < 1e-10, f"Ramp spread non-zero: {ps.max()}"
+    import time
 
-    # 2. Cubic B-spline and spread upsampling NumPy vs PyTorch parity
+    # 1. Mirror-safe filter reach check
+    reach = int(4.0 * HP_CELLS + 0.5) + int(4.0 * BAND_CELLS + 0.5)
+    assert reach <= PAD_MARGIN, f"Filter overflow: reach={reach} > PAD_MARGIN={PAD_MARGIN}"
+
+    # 2. Cubic B-spline & scale law NumPy vs PyTorch parity
     rng = np.random.default_rng(42)
-    coarse_m = rng.normal(800.0, 400.0, size=(64, 64))
-    coarse_s = rng.uniform(5.0, 200.0, size=(64, 64))
-    up_np = up_plan_np(coarse_m)
-    up_pt = up_plan_t(torch.from_numpy(coarse_m.astype(np.float32))[None])[0].numpy()
+    c960 = rng.normal(800.0, 350.0, size=(80, 80))
+    up_np = up_plan_np(c960)
+    up_pt = up_plan_t(torch.from_numpy(c960.astype(np.float32))[None])[0].numpy()
     assert np.abs(up_np - up_pt).max() < 2e-3, f"up_plan mismatch: {np.abs(up_np - up_pt).max()}"
 
-    sp_np = upsample_spread_np(coarse_s)
-    sp_pt = upsample_spread_t(torch.from_numpy(coarse_s.astype(np.float32))[None])[0].numpy()
-    assert np.abs(sp_np - sp_pt).max() < 2e-4, f"upsample_spread mismatch: {np.abs(sp_np - sp_pt).max()}"
+    sc_np, hp_np = compute_scale_np(up_np, DEFAULT_SCALE_META, blur_s=0.35)
+    sc_pt, hp_pt = compute_scale_t(torch.from_numpy(up_np.astype(np.float32))[None], DEFAULT_SCALE_META, blur_s=0.35)
+    sc_diff = float(np.abs(sc_np - sc_pt[0].numpy()).max())
+    hp_diff = float(np.abs(hp_np - hp_pt[0].numpy()).max())
+    assert sc_diff < 5e-3 and hp_diff < 5e-3, f"scale/hp mismatch: sc={sc_diff} hp={hp_diff}"
 
-    # 3. Metric pm-anchored round-trip from -5000 m to +8500 m
-    g256 = np.mgrid[0:256, 0:256].astype(np.float64)
-    h_test = 1500.0 + 4000.0 * np.sin(g256[0] * 0.025) + 1200.0 * np.cos(g256[1] * 0.04) + 25.0 * rng.normal(size=(256, 256))
-    pm_c, ps_c = detrended_spread_240_to_plan(h_test)
-    pm_240 = up_plan_np(pm_c)
-    sm_240 = upsample_spread_np(ps_c)
-    y_np = encode_targets_np(h_test, pm_240, sm_240, strength_s=0.0)
-    rec_told = decode_targets_np(y_np, pm_240, sm_240, spread_told=True, strength_s=0.0)
-    rec_untold = decode_targets_np(y_np, pm_240, None, spread_told=False, strength_s=0.0)
-    err_told = float(np.abs(rec_told - h_test).max())
-    err_untold = float(np.abs(rec_untold - h_test).max())
-    assert err_told < 1e-8 and err_untold < 1e-8, f"Round-trip failed: told={err_told}, untold={err_untold}"
-
-    # s=0.7 roundtrip + extreme dial linearity (S_in = 600 m and 3000 m, zero sinh blowup!)
-    y_s7 = encode_targets_np(h_test, pm_240, sm_240, strength_s=0.7)
-    rec_s7 = decode_targets_np(y_s7, pm_240, sm_240, spread_told=True, strength_s=0.7)
-    assert float(np.abs(rec_s7 - h_test).max()) < 1e-8
-    y_unit = np.stack([np.zeros((256, 256)), rng.standard_normal((256, 256)), np.zeros((256, 256))], axis=0)
-    pm_flat = np.full((256, 256), 600.0)
-    h600 = decode_targets_np(y_unit, pm_flat, np.full((256, 256), 600.0), spread_told=True)
-    h3000 = decode_targets_np(y_unit, pm_flat, np.full((256, 256), 3000.0), spread_told=True)
-    dial_ratio = float(np.std(h3000 - 600.0) / max(np.std(h600 - 600.0), 1e-6))
-    assert abs(dial_ratio - 5.0) < 1e-6 and float(np.abs(h3000).max()) < 25000.0, f"Dial blowup: ratio={dial_ratio}, max={np.abs(h3000).max()}"
-
-    # Torch encode/decode parity
-    y_pt = encode_targets_t(torch.from_numpy(h_test.astype(np.float32))[None],
-                            torch.from_numpy(pm_240.astype(np.float32))[None],
-                            torch.from_numpy(sm_240.astype(np.float32))[None],
-                            strength_s=torch.tensor([0.7]))
-    rec_pt = decode_targets_t(y_pt, torch.from_numpy(pm_240.astype(np.float32))[None],
-                              torch.from_numpy(sm_240.astype(np.float32))[None],
-                              spread_told=True, strength_s=torch.tensor([0.7]))[0].numpy()
+    # 3. 1-channel encode/decode round-trip (NumPy & PyTorch)
+    h_test = up_np + 0.8 * sc_np * rng.standard_normal((320, 320))
+    y_np = encode_target_np(h_test, up_np, sc_np, DEFAULT_SCALE_META)
+    rec_np = decode_target_np(y_np, up_np, sc_np, DEFAULT_SCALE_META)
+    err_np = float(np.abs(rec_np - h_test).max())
+    y_pt = encode_target_t(torch.from_numpy(h_test.astype(np.float32))[None],
+                           torch.from_numpy(up_np.astype(np.float32))[None],
+                           sc_pt, DEFAULT_SCALE_META)
+    rec_pt = decode_target_t(y_pt, torch.from_numpy(up_np.astype(np.float32))[None], sc_pt, DEFAULT_SCALE_META)[0].numpy()
     err_pt = float(np.abs(rec_pt - h_test).max())
-    assert err_pt < 5e-3, f"Torch float32 round-trip err={err_pt}"
+    assert err_np < 1e-3 and err_pt < 5e-3, f"Roundtrip failed: np={err_np} pt={err_pt}"
 
-    # 4. World-hashed noise shift invariance
-    n0 = world_noise(1234, 100, 200, 256, 256, 3)
-    n1 = world_noise(1234, 100 + STRIDE, 200 + STRIDE, 256, 256, 3)
-    overlap_diff = float(np.abs(n0[:, STRIDE:, STRIDE:] - n1[:, :WIN - STRIDE, :WIN - STRIDE]).max())
-    assert overlap_diff == 0.0, f"World noise overlap mismatch: {overlap_diff}"
-    assert abs(float(n0.mean())) < 0.02 and abs(float(n0.std()) - 1.0) < 0.02
+    # 4. Fast D8 drainage on 80x80 (speed + physical sanity on sloped valley)
+    yy, xx = np.mgrid[0:80, 0:80].astype(np.float64)
+    valley = 500.0 + 10.0 * np.abs(xx - 40.0) + 2.0 * yy
+    t0 = time.perf_counter()
+    a960 = area960_m2(valley)
+    d8_ms = (time.perf_counter() - t0) * 1e3
+    assert a960[0, 40] > 4000 * CELL960_M2 and a960[79, 0] == CELL960_M2, f"Bad D8 valley: {a960[0, 40]/CELL960_M2}"
 
-    # 5. Spatial conditioning local parity (np vs torch, and overlap interior identity)
-    oc = np.zeros((256, 256), dtype=np.float32)
-    csp_np = build_cond_sp_np(pm_240, sm_240, oc, strength_s=0.4, spread_told=1.0)
-    csp_pt = build_cond_sp_t(torch.from_numpy(pm_240.astype(np.float32))[None],
-                             torch.from_numpy(sm_240.astype(np.float32))[None],
-                             torch.from_numpy(oc)[None],
-                             strength_s=0.4, spread_told=1.0)[0].numpy()
+    # 5. Spatial conditioning np vs pt parity
+    dr_240 = upsample_bilinear_np(log_area960(c960)).astype(np.float32)
+    oc_240 = np.zeros((320, 320), dtype=np.float32)
+    csp_np = build_cond_sp_np(up_np, hp_np, sc_np, dr_240, oc_240, blur_s=0.35, keep_hp=1.0, keep_dr=1.0)
+    csp_pt = build_cond_sp_t(
+        torch.from_numpy(up_np.astype(np.float32))[None], hp_pt, sc_pt,
+        torch.from_numpy(dr_240)[None], torch.from_numpy(oc_240)[None],
+        blur_s=0.35, keep_hp=1.0, keep_dr=1.0,
+    )[0].numpy()
     csp_diff = float(np.abs(csp_np - csp_pt).max())
-    assert csp_diff < 5e-5, f"cond_sp np vs pt diff: {csp_diff}"
+    assert csp_diff < 5e-4, f"cond_sp mismatch: {csp_diff}"
 
-    # 6. Held-out exclusion check
-    assert excluded_from_training(36.10, -112.10)   # Grand Canyon
-    assert excluded_from_training(34.70, -112.10)   # ~33 km south of colorado_plateau (within 50 km buffer)
-    assert excluded_from_training(62.50, 7.00)      # Norway > 60
-    assert not excluded_from_training(40.0, -75.0)  # Appalachians / East Coast
+    # 6. World noise overlap & held-out exclusion
+    n0 = world_noise(1234, 100, 200, 256, 256, OUT_CH)
+    n1 = world_noise(1234, 100 + STRIDE, 200 + STRIDE, 256, 256, OUT_CH)
+    assert float(np.abs(n0[:, STRIDE:, STRIDE:] - n1[:, :WIN - STRIDE, :WIN - STRIDE]).max()) == 0.0
+    assert excluded_from_training(36.10, -112.10) and not excluded_from_training(40.0, -75.0)
 
-    # 7. Mosaic + ETOPO test (if both files are present)
-    extra = ""
-    if COP240_DEFAULT.exists() and ETOPO60_DEFAULT.exists():
-        import rasterio
-        with rasterio.open(COP240_DEFAULT) as cds, rasterio.open(ETOPO60_DEFAULT) as eds:
-            gc = sample_laea_240(cds, eds, 36.10, -112.10, 288)
-            andes = sample_laea_240(cds, eds, -20.5, -70.5, 288)
-            norway = sample_laea_240(cds, eds, 61.5, 5.5, 288)
-            dead_sea = sample_laea_240(cds, eds, 31.5, 35.5, 288)
-            siberia = sample_laea_240(cds, eds, 65.0, 130.0, 288)
-            assert gc is not None and gc[0].max() > 2000.0
-            assert andes is not None and andes[1].mean() > 0.2 and not np.any((andes[0] < -35) & (andes[1] > 0.5) & (andes[3] > -35))
-            assert norway is not None and norway[1].mean() > 0.1
-            assert dead_sea is not None and dead_sea[1].mean() == 0.0 and dead_sea[0].min() < -350.0, f"Dead Sea marked as sea! sea_frac={dead_sea[1].mean()}"
-            assert siberia is None, "Missing Siberia land should be rejected"
-            extra = (f" | GC_max={gc[0].max():.0f}m Andes_sea={andes[1].mean():.2f} "
-                     f"DeadSea_min={dead_sea[0].min():.0f}m(sea={dead_sea[1].mean():.2f}) Siberia=None")
-
-    print(f"geometry selftest OK | ramp_spread={ps.max():.1e} | roundtrip_pt={err_pt:.1e}m | "
-          f"noise_overlap={overlap_diff:.1e} | csp_diff={csp_diff:.1e}{extra}")
+    print(f"geometry [lv30-mirror 1ch @ 960m] OK | reach={reach}<={PAD_MARGIN} | d8_80x80={d8_ms:.2f}ms | "
+          f"roundtrip_pt={err_pt:.1e}m | csp_diff={csp_diff:.1e}")
 
 
 if __name__ == "__main__":

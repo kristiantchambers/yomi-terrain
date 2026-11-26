@@ -27,6 +27,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from scipy import ndimage
 
 HERE = Path(__file__).resolve().parent
@@ -34,7 +35,6 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 import geometry as G  # noqa: E402
 import g2_net as N  # noqa: E402
-import sketch as SK  # noqa: E402
 
 _WORKER_CDS = None
 _WORKER_EDS = None
@@ -476,36 +476,26 @@ class G2ShardDataset:
         return out
 
     def make_cpu_raw(self, idx: np.ndarray, rng: np.random.Generator, clean_only: bool = False,
-                     clean_share: float = 0.75) -> dict[str, np.ndarray]:
+                     blur_prob: float = 0.30) -> dict[str, np.ndarray]:
         B = len(idx)
         P = self.pad_win
         C = self.c_sz
         h_pad = np.empty((B, P, P), dtype=np.float32)
         deep_pad = np.empty((B, P, P), dtype=np.float32)
-        pm_c = np.empty((B, C, C), dtype=np.float32)
-        ps_c = np.empty((B, C, C), dtype=np.float32)
+        c960_b = np.empty((B, C, C), dtype=np.float32)
         sea_c = np.empty((B, C, C), dtype=np.float32)
-        cv = np.empty((B, G.COND_DIM), dtype=np.float32)
-        s_arr = np.empty(B, dtype=np.float32)
-        st_arr = np.empty(B, dtype=np.float32)
-        warped_arr = np.empty(B, dtype=np.float32)
+        dr_c = np.empty((B, C, C), dtype=np.float32)
+        blur_arr = np.zeros(B, dtype=np.float32)
+        fam_arr = np.empty(B, dtype=np.int64)
 
         for b, gi in enumerate(idx):
             gi_int = int(gi)
             si, li = self._locate(gi_int)
-            hq, hsc, pm, ps, sea, dbits = self._shards[si]
+            hq, hsc, _, _, sea, dbits = self._shards[si]
             base_m, step_m = float(hsc[li, 0]), float(hsc[li, 1])
             h = hq[li].astype(np.float32) * step_m + base_m
             dp = np.unpackbits(dbits[li])[:P * P].reshape(P, P).astype(np.float32)
-            if pm.shape[-1] == C and ps.shape[-1] == C and sea.shape[-1] == C:
-                pmc = pm[li].astype(np.float32)
-                psc = ps[li].astype(np.float32)
-                sc = sea[li].astype(np.float32)
-            else:
-                pmc_f, psc_f = G.detrended_spread_240_to_plan(h)
-                pmc = pmc_f.astype(np.float32)
-                psc = psc_f.astype(np.float32)
-                sc = G.reconstruct_sea_plan_np(h, sea[li])
+            sc = G.reconstruct_sea_plan_np(h, sea[li])
 
             if not clean_only:
                 k_rot = int(rng.integers(0, 4))
@@ -513,133 +503,270 @@ class G2ShardDataset:
                 if k_rot:
                     h = np.rot90(h, k_rot)
                     dp = np.rot90(dp, k_rot)
-                    pmc = np.rot90(pmc, k_rot)
-                    psc = np.rot90(psc, k_rot)
                     sc = np.rot90(sc, k_rot)
                 if flip:
                     h = np.fliplr(h)
                     dp = np.fliplr(dp)
-                    pmc = np.fliplr(pmc)
-                    psc = np.fliplr(psc)
                     sc = np.fliplr(sc)
 
-                deg_pm, deg_sea, s_val, _, force_drop = SK.degrade_plan(pmc, psc, sc, rng, clean_share=clean_share)
-                if force_drop:
-                    spread_keep = False
-                elif s_val <= 0.08:
-                    spread_keep = bool(rng.random() < 0.75)
-                else:
-                    spread_keep = bool(rng.random() < 0.45)
+            c960 = G.coarse_mean_960(h)
+            bl = 0.0
+            if (not clean_only) and blur_prob > 0.0 and rng.random() < blur_prob:
+                bl = float(G.BLUR_BUCKETS[int(rng.integers(0, len(G.BLUR_BUCKETS)))])
+                c960_use = ndimage.gaussian_filter(c960.astype(np.float64), bl, mode="mirror").astype(np.float32)
             else:
-                deg_pm, deg_sea, s_val, spread_keep, force_drop = pmc, sc, 0.0, True, False
-
-            fi = int(self.fam_idx[gi_int])
-            fam_keep = bool(fi >= 0 and (clean_only or rng.random() < 0.80))
+                c960_use = c960
 
             h_pad[b] = h
             deep_pad[b] = dp
-            pm_c[b] = deg_pm
-            ps_c[b] = psc
-            sea_c[b] = deg_sea
-            cv[b] = G.build_cond_vec_np(fi, fam_keep, s_val, spread_keep)
-            s_arr[b] = s_val
-            st_arr[b] = 1.0 if spread_keep else 0.0
-            warped_arr[b] = 1.0 if force_drop else 0.0
+            c960_b[b] = c960_use
+            sea_c[b] = sc
+            dr_c[b] = G.log_area960(c960_use)
+            blur_arr[b] = bl
+            fam_arr[b] = int(self.fam_idx[gi_int])
 
         return {
-            "h_pad": h_pad, "deep_pad": deep_pad, "pm_c": pm_c, "ps_c": ps_c, "sea_c": sea_c,
-            "cv": cv, "s": s_arr, "st": st_arr, "warped": warped_arr,
+            "h_pad": h_pad, "deep_pad": deep_pad, "c960_b": c960_b,
+            "sea_c": sea_c, "dr_c": dr_c, "blur_s": blur_arr, "fam_idx": fam_arr,
         }
 
 
+DEFAULT_DROP: dict[str, float] = {
+    "all": 0.10,
+    "plan_hp": 0.15,
+    "drain": 0.25,
+    "amount": 0.40,
+    "family": 0.15,
+}
+
+
 @torch.no_grad()
-def assemble_g2_batch(raw: dict[str, np.ndarray | torch.Tensor], dev: torch.device, crop_sz: int = G.WIN,
-                      rng: np.random.Generator | None = None, center_crop: bool = False) -> dict[str, torch.Tensor]:
-    """Pad-first GPU assembly: runs Gaussian targets & spatial conditioning on full PAD_WIN (320x320)
-    BEFORE cropping `crop_sz x crop_sz` (256 or 128), eliminating border V-kink reflection artifacts."""
+def fit_scale_g2(ds: G2ShardDataset, train_idx: np.ndarray, dev: torch.device,
+                 n_samples: int = 1024, seed: int = 7) -> dict[str, float]:
+    """Empirically fit (a0, beta, y_scale, blur_c1, blur_c2, amount_mean) on training shards (mirror of lv30_train)."""
+    rng = np.random.default_rng(seed)
+    # Prefer land-bearing windows so open ocean does not skew land roughness regression
+    land_idx = np.array([int(i) for i in train_idx if float(ds.metas[int(i)].get("sea_frac", 0.0)) < 0.75], dtype=np.int64)
+    pool = land_idx if len(land_idx) >= 32 else np.asarray(train_idx, dtype=np.int64)
+    n_take = min(int(n_samples), len(pool))
+    sel = rng.choice(pool, size=n_take, replace=False)
+
+    # Load sharp h_pad and c960 directly (fast, no D8 needed for scale fit)
+    P = ds.pad_win
+    C = ds.c_sz
+    h_all = np.empty((n_take, P, P), dtype=np.float32)
+    c_all = np.empty((n_take, C, C), dtype=np.float32)
+    sea_all = np.empty((n_take, C, C), dtype=np.float32)
+    for b, gi in enumerate(sel):
+        si, li = ds._locate(int(gi))
+        hq, hsc, _, _, sea, _ = ds._shards[si]
+        h = hq[li].astype(np.float32) * float(hsc[li, 1]) + float(hsc[li, 0])
+        h_all[b] = h
+        c_all[b] = G.coarse_mean_960(h)
+        sea_all[b] = G.reconstruct_sea_plan_np(h, sea[li])
+
+    sl = slice(G.PAD_MARGIN, G.PAD_MARGIN + G.WIN)
+    bs = 64
+    log_h, log_r = [], []
+    for k0 in range(0, n_take, bs):
+        h_t = torch.from_numpy(h_all[k0:k0 + bs]).to(dev)
+        c_t = torch.from_numpy(c_all[k0:k0 + bs]).to(dev)
+        oc_t = F.interpolate(torch.from_numpy(sea_all[k0:k0 + bs])[:, None].to(dev),
+                             scale_factor=G.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
+        sk = G.up_plan_t(c_t)
+        hp = sk - G.gauss_t(sk, G.HP_CELLS)
+        h_rms = torch.sqrt(G.gauss_t(hp * hp, G.BAND_CELLS).clamp(min=G.S_FLOOR ** 2))[:, sl, sl]
+        tgt = (h_t - sk)[:, sl, sl]
+        r_rms = torch.sqrt(G.gauss_t(tgt * tgt, G.BAND_CELLS).clamp(min=G.S_FLOOR ** 2))
+        land = (oc_t[:, sl, sl] < 0.25)
+        hs = h_rms[:, 8:-8:8, 8:-8:8].reshape(-1).cpu().numpy()
+        rr = r_rms[:, 8:-8:8, 8:-8:8].reshape(-1).cpu().numpy()
+        lm = land[:, 8:-8:8, 8:-8:8].reshape(-1).cpu().numpy()
+        ok = lm & (hs > 0.5) & (rr > 0.2)
+        if ok.any():
+            log_h.append(np.log(hs[ok]))
+            log_r.append(np.log(rr[ok]))
+    lh, lr = np.concatenate(log_h), np.concatenate(log_r)
+    beta, log_a0 = np.polyfit(lh, lr, 1)
+    beta = float(np.clip(beta, 0.5, 1.3))
+    a0 = float(math.exp(log_a0))
+
+    # Pass 2: fit y_scale at blur=0, quadratic blur compensation (blur_c1, blur_c2), and amount_mean
+    test_blurs = (0.0, 0.25, 0.50, 0.75)
+    blur_stds: dict[float, float] = {}
+    am_vals: list[float] = []
+    n_p2 = min(n_take, 512)
+    for bl in test_blurs:
+        sq_sum, cnt = 0.0, 0
+        for k0 in range(0, n_p2, bs):
+            h_t = torch.from_numpy(h_all[k0:k0 + bs]).to(dev)
+            c_t = torch.from_numpy(c_all[k0:k0 + bs]).to(dev)
+            oc_t = F.interpolate(torch.from_numpy(sea_all[k0:k0 + bs])[:, None].to(dev),
+                                 scale_factor=G.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
+            c_b = G.gauss_t(c_t, bl) if bl > 0.0 else c_t
+            sk = G.up_plan_t(c_b)
+            hp = sk - G.gauss_t(sk, G.HP_CELLS)
+            sc_raw = a0 * torch.sqrt(G.gauss_t(hp * hp, G.BAND_CELLS).clamp(min=G.S_FLOOR ** 2)) ** beta
+            sc_w = sc_raw[:, sl, sl]
+            tgt = (h_t - sk)[:, sl, sl]
+            land = (oc_t[:, sl, sl] < 0.25)
+            yn = (tgt / sc_w.clamp(min=1e-4)).clamp(-12.0, 12.0)
+            if land.any():
+                sq_sum += float((yn[land] ** 2).sum())
+                cnt += int(land.sum())
+            if bl == 0.0:
+                land_f = land.float()
+                denom = land_f.sum(dim=(1, 2)).clamp(min=16.0)
+                r_tile = torch.sqrt((((tgt ** 2) * land_f).sum(dim=(1, 2)) / denom).clamp(min=G.S_FLOOR ** 2))
+                s_tile = torch.sqrt((((sc_w ** 2) * land_f).sum(dim=(1, 2)) / denom).clamp(min=G.S_FLOOR ** 2))
+                am_vals.extend(torch.log(r_tile / s_tile).cpu().numpy().tolist())
+        blur_stds[bl] = math.sqrt(sq_sum / max(cnt, 1))
+
+    y_scale = float(blur_stds[0.0])
+    ratios = np.array([blur_stds[b] / max(y_scale, 1e-6) for b in test_blurs])
+    b1 = np.array(test_blurs[1:], dtype=np.float64)
+    b2 = b1 ** 2
+    rhs = ratios[1:] - 1.0
+    c1, c2 = np.linalg.lstsq(np.stack([b1, b2], axis=1), rhs, rcond=None)[0]
+    if c1 < 0.0:
+        c1 = 0.0
+        c2 = max(float(np.dot(b2, rhs) / max(float(np.dot(b2, b2)), 1e-12)), 0.0)
+    elif c2 < 0.0:
+        c2 = 0.0
+        c1 = max(float(np.dot(b1, rhs) / max(float(np.dot(b1, b1)), 1e-12)), 0.0)
+    c1, c2 = float(c1), float(c2)
+    am_mu = float(np.median(am_vals)) if am_vals else 0.0
+    return {
+        "a0": round(a0, 5),
+        "beta": round(beta, 5),
+        "y_scale": round(y_scale, 5),
+        "blur_c1": round(c1, 4),
+        "blur_c2": round(c2, 4),
+        "amount_mean": round(am_mu, 4),
+    }
+
+
+@torch.no_grad()
+def assemble_g2_batch(
+    raw: dict[str, np.ndarray | torch.Tensor],
+    dev: torch.device,
+    scale_meta: dict | None = None,
+    drop: dict[str, float] | None = None,
+    amount_noise: float = 0.10,
+    gen: torch.Generator | None = None,
+    crop_sz: int = G.WIN,
+) -> dict[str, torch.Tensor]:
+    """Pad-first GPU assembly mirroring Pilgrim lv30_train bit-for-bit (zero mirror overflow on PAD_WIN=320)."""
+    sm = {**G.DEFAULT_SCALE_META, **(scale_meta or {})}
+    dp_cfg = DEFAULT_DROP if drop is None else drop
+
     def _td(x):
         return (x if torch.is_tensor(x) else torch.from_numpy(x)).to(dev, non_blocking=True)
 
-    h_pad = _td(raw["h_pad"])
-    deep_pad = _td(raw["deep_pad"])
-    pm_c = _td(raw["pm_c"])
-    ps_c = _td(raw["ps_c"])
-    sea_c = _td(raw["sea_c"])
-    cv = _td(raw["cv"])
-    s_t = _td(raw["s"])
-    st_t = _td(raw["st"])
-    warped_t = _td(raw["warped"]) if "warped" in raw else torch.zeros_like(s_t)
+    h_pad = _td(raw["h_pad"]).float()
+    deep_pad = _td(raw["deep_pad"]).float()
+    c960_b = _td(raw["c960_b"]).float()
+    sea_c = _td(raw["sea_c"]).float()
+    dr_c = _td(raw["dr_c"]).float()
+    blur_s = _td(raw["blur_s"]).float()
+    fam_idx = _td(raw["fam_idx"]).long()
+    B = int(h_pad.shape[0])
 
-    pm_pad = G.up_plan_t(pm_c)
-    ps_pad = G.upsample_spread_t(ps_c)
+    # Pad-first upsampling & mirror-safe scale law on full 320x320
+    sk_pad = G.up_plan_t(c960_b)
+    sc_pad, hp_pad = G.compute_scale_t(sk_pad, sm, blur_s=blur_s)
+    dr_pad = F.interpolate(dr_c[:, None], scale_factor=G.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
     oc_pad = G.gauss_t(
-        torch.nn.functional.interpolate(sea_c[:, None], scale_factor=G.COARSE_FACTOR, mode="bilinear", align_corners=False),
-        1.5,
+        F.interpolate(sea_c[:, None], scale_factor=G.COARSE_FACTOR, mode="bilinear", align_corners=False), 1.5
     )[:, 0].clamp(0.0, 1.0)
+    y_pad = G.encode_target_t(h_pad, sk_pad, sc_pad, sm)
 
-    # Pad-first encoding and spatial conditioning (zero border V-kinks inside the crop!)
-    y_pad = G.encode_targets_t(h_pad, pm_pad, ps_pad, strength_s=s_t)
-    csp_pad = G.build_cond_sp_t(pm_pad, ps_pad, oc_pad, strength_s=s_t, spread_told=st_t)
-
+    # Mirror-safe center crop [margin:margin+crop_sz] (reach=32 <= margin=32 for crop_sz=256)
     P = int(h_pad.shape[-1])
     margin = (P - crop_sz) // 2
-    if center_crop or rng is None or margin <= 16:
-        r0 = c0 = margin
+    sl = slice(margin, margin + crop_sz)
+    y = y_pad[:, :, sl, sl].contiguous()
+    h_c = h_pad[:, sl, sl].contiguous()
+    sk_c = sk_pad[:, sl, sl].contiguous()
+    hp_c = hp_pad[:, sl, sl].contiguous()
+    sc_c = sc_pad[:, sl, sl].contiguous()
+    dr_c_crop = dr_pad[:, sl, sl].contiguous()
+    oc_c = oc_pad[:, sl, sl].contiguous()
+    deep_c = deep_pad[:, sl, sl].contiguous()
+
+    # De-leaked per-tile relief dial `amount` on interior land (matching lv30_train)
+    tgt_c = h_c - sk_c
+    land_w = (oc_c < 0.5).float()
+    has_land = land_w.sum(dim=(1, 2)) >= 16.0
+    w_use = torch.where(has_land.view(B, 1, 1), land_w, torch.ones_like(land_w))
+    denom = w_use.sum(dim=(1, 2)).clamp(min=16.0)
+    r_tile = torch.sqrt((((tgt_c ** 2) * w_use).sum(dim=(1, 2)) / denom).clamp(min=G.S_FLOOR ** 2))
+    s_tile = torch.sqrt((((sc_c ** 2) * w_use).sum(dim=(1, 2)) / denom).clamp(min=G.S_FLOOR ** 2))
+    am_raw = torch.log(r_tile / s_tile) - float(sm.get("amount_mean", 0.0))
+
+    def _keep(p: float) -> torch.Tensor:
+        if p <= 0.0:
+            return torch.ones(B, device=dev, dtype=torch.float32)
+        if p >= 1.0:
+            return torch.zeros(B, device=dev, dtype=torch.float32)
+        u = torch.rand(B, generator=gen).to(dev, non_blocking=True) if gen is not None else torch.rand(B, device=dev)
+        return (u >= float(p)).float()
+
+    keep_all = _keep(dp_cfg.get("all", 0.0))
+    keep_hp = _keep(dp_cfg.get("plan_hp", 0.0))
+    keep_dr = _keep(dp_cfg.get("drain", 0.0))
+    keep_am = _keep(dp_cfg.get("amount", 0.0))
+    keep_fm = _keep(dp_cfg.get("family", 0.0))
+
+    csp_pad = G.build_cond_sp_t(sk_pad, hp_pad, sc_pad, dr_pad, oc_pad,
+                                blur_s=blur_s, keep_hp=keep_hp, keep_dr=keep_dr, keep_all=keep_all)
+    csp = csp_pad[:, :, sl, sl].contiguous()
+
+    # Global cond_vec [B, 22]: [amount, amount_told, family(19), family_told] * keep_all
+    if amount_noise > 0.0:
+        am_n = (torch.randn(B, generator=gen).to(dev, non_blocking=True) if gen is not None else torch.randn(B, device=dev)) * float(amount_noise)
     else:
-        # Pick COARSE_FACTOR-aligned offset keeping >= 16 px real ground margin on every side
-        lo = max(16, margin - 16)
-        hi = min(P - crop_sz - 16, margin + 16)
-        choices = list(range(lo, hi + 1, G.COARSE_FACTOR))
-        r0 = int(rng.choice(choices))
-        c0 = int(rng.choice(choices))
+        am_n = 0.0
+    cv = torch.zeros((B, G.COND_DIM), device=dev, dtype=torch.float32)
+    cv[:, 0] = (am_raw + am_n).clamp(-2.5, 2.5) * keep_am
+    cv[:, 1] = keep_am
+    valid_fm = (fam_idx >= 0) & (fam_idx < len(G.FAMILIES))
+    fm_active = valid_fm.float() * keep_fm
+    if valid_fm.any():
+        vi = torch.nonzero(valid_fm, as_tuple=False).squeeze(1)
+        cv[vi, 2 + fam_idx[vi]] = fm_active[vi]
+    cv[:, 2 + len(G.FAMILIES)] = fm_active
+    cv = cv * keep_all[:, None]
 
-    sl_r = slice(r0, r0 + crop_sz)
-    sl_c = slice(c0, c0 + crop_sz)
-    y = y_pad[:, :, sl_r, sl_c].contiguous()
-    csp = csp_pad[:, :, sl_r, sl_c].contiguous()
-    h_c = h_pad[:, sl_r, sl_c].contiguous()
-    pm_crop = pm_pad[:, sl_r, sl_c].contiguous()
-    ps_crop = ps_pad[:, sl_r, sl_c].contiguous()
-    oc_crop = oc_pad[:, sl_r, sl_c].contiguous()
-    deep_c = deep_pad[:, sl_r, sl_c].contiguous()
-
-    # Channel loss weights:
-    #   - y_base (ch 0): active only on s > 0.005 sketches (y_base === 0 at s=0)
-    #   - y_res  (ch 1): full weight on land & coastal shelves, downweighted offshore
-    #   - y_logS (ch 2): zeroed on spatially warped sketches so un-warped ps never corrupts warped plans
-    mask = torch.ones_like(y)
-    mask[:, 0] = (s_t > 0.005).float().view(-1, 1, 1)
-    mask[:, 1] = 1.0 - 0.9 * deep_c
-    mask[:, 2] = (0.1 + 0.9 * (1.0 - oc_crop)) * (0.1 + 0.9 * (1.0 - st_t.view(-1, 1, 1))) * (1.0 - warped_t.view(-1, 1, 1))
+    mask = (1.0 - 0.9 * deep_c)[:, None]
 
     return {
         "y": y, "cond_sp": csp, "cond_vec": cv, "mask": mask,
-        "h": h_c, "pm": pm_crop, "ps": ps_crop, "sea": oc_crop, "deep": deep_c,
-        "s": s_t, "st": st_t, "warped": warped_t,
-        "y_pad": y_pad, "csp_pad": csp_pad, "pm_pad": pm_pad, "ps_pad": ps_pad, "oc_pad": oc_pad,
+        "h": h_c, "sk": sk_c, "sc": sc_c, "sea": oc_c, "deep": deep_c, "blur_s": blur_s,
+        "sk_pad": sk_pad, "sc_pad": sc_pad, "csp_pad": csp_pad, "oc_pad": oc_pad,
     }
 
 
 def verify_pack_and_train_step(pack_dir: Path) -> dict:
-    """Verify zero held-out leaks, PAD_WIN=320 pad-first encoding stats, and LevelG2UNet forward+backward."""
+    """Verify zero held-out leaks, empirical scale fit, PAD_WIN=320 pad-first encoding, and LevelG2UNet step."""
     ds = G2ShardDataset(pack_dir)
     leaks = [m for m in ds.metas if G.excluded_from_training(m["lat"], m["lon"])]
     assert not leaks, f"Found held-out leakage in pack: {leaks[:3]}"
 
     dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    scale_meta = fit_scale_g2(ds, np.arange(ds.n), dev, n_samples=min(128, ds.n))
     rng = np.random.default_rng(7)
+    gen = torch.Generator(device="cpu").manual_seed(7)
     idx = rng.integers(0, ds.n, size=8)
     raw = ds.make_cpu_raw(idx, rng)
-    batch = assemble_g2_batch(raw, dev, crop_sz=G.WIN, rng=rng)
+    batch = assemble_g2_batch(raw, dev, scale_meta=scale_meta, gen=gen, crop_sz=G.WIN)
 
-    # Check clean pad-first y_res / y_base stats across 32 windows
     raw_c = ds.make_cpu_raw(np.arange(min(32, ds.n)), rng, clean_only=True)
-    bc = assemble_g2_batch(raw_c, torch.device("cpu"), crop_sz=G.WIN, center_crop=True)
+    bc = assemble_g2_batch(raw_c, torch.device("cpu"), scale_meta=scale_meta, drop={}, amount_noise=0.0, crop_sz=G.WIN)
     land_m = (bc["sea"] < 0.25)
-    yr_land = bc["y"][:, 1][land_m]
-    yb_land = bc["y"][:, 0][land_m]
+    y_land = bc["y"][:, 0][land_m]
 
-    net = N.build_g2_net(N.default_arch_meta(dry_run=True)).to(dev)
+    net = N.build_g2_net(N.default_arch_meta(dry_run=True, scale_meta=scale_meta)).to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=1e-4)
     losses = []
     for _ in range(2):
@@ -659,9 +786,9 @@ def verify_pack_and_train_step(pack_dir: Path) -> dict:
         "pad_win": ds.pad_win,
         "leaks": 0,
         "device": str(dev),
-        "clean_land_y_base_std": round(float(yb_land.std()), 4) if yr_land.numel() else None,
-        "clean_land_y_res_std": round(float(yr_land.std()), 4) if yr_land.numel() else None,
-        "clean_land_y_res_max": round(float(yr_land.abs().max()), 2) if yr_land.numel() else None,
+        "scale_meta": scale_meta,
+        "clean_land_y_std": round(float(y_land.std()), 4) if y_land.numel() else None,
+        "clean_land_y_max": round(float(y_land.abs().max()), 2) if y_land.numel() else None,
         "step_losses": losses,
     }
     print("Verify batch & LevelG2UNet step:", json.dumps(res), flush=True)

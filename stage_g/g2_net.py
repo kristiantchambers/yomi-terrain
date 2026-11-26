@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Stage G 960 m -> 240 m terrain U-Net (`LevelG2UNet`), EDM denoiser, samplers, and order-free lattice stitching.
+"""Stage G2 960 m -> 240 m terrain U-Net (`LevelG2UNet`), EDM denoiser, samplers, and order-free tiling.
 
-Clean-room Pilgrim `LevelUNet-v2` adapted for 5-level 240 m terrain:
-  - `GroupNorm(8, c)` everywhere (bounded O(1) activations, zero skip crushing, zero ANE FP16 overflow).
-  - Global multi-head self-attention at L4 (16x16) and L3 (32x32, down+up): full 61.44 km watershed & ridge ERF.
+Clean-room Pilgrim `LevelUNet-v2` 1-to-1 mirror for 960 m -> 240 m (4x):
+  - `SPATIAL_IN = 8` (`[c_in*x, u_plan, plan_hp, log_scale, drain, drain_told, blur_s, ocean_mask]`), `OUT_CH = 1`.
+  - `SP_SLICE = (4, 8)` injects `[drain, drain_told, blur_s, ocean_mask]` via spatial FiLM at every resolution.
+  - `GroupNorm(8, c)` everywhere + global multi-head self-attention at L3 (32x32) and L4 (16x16).
   - 3 bit-identical attention execution modes: FlashAttention SDPA (CUDA), 4D einsum (`ane_mode=True`, 100% ANE),
     and shape-dynamic matmul (`onnx_mode=True`, dynamic `(B, H, W)` ONNX).
-  - 2-step half-stride lattice fusion (`tile_stitch_g2_2step`) for exact order-free infinite tiling.
+  - Shared-canvas conditioning (`prepare_canvas_cond`) + order-free 1-step / 2-step overlap stitching.
 
     ~/Code/Pilgrim/build/td-venv/bin/python stage_g/g2_net.py --selftest
 """
@@ -21,6 +22,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from scipy import ndimage
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -109,7 +111,7 @@ class GlobalAttn(nn.Module):
 
 
 class LevelG2UNet(nn.Module):
-    """5-level GroupNorm U-Net with global L4 (16x16) and L3 (32x32) self-attention for 240 m terrain."""
+    """5-level GroupNorm U-Net with global L3 (32x32) and L4 (16x16) self-attention for 960 m -> 240 m terrain."""
 
     def __init__(self, cin: int = G.SPATIAL_IN, cout: int = G.OUT_CH, cond_dim: int = G.COND_DIM,
                  ch: tuple[int, ...] = (48, 96, 192, 256, 384),
@@ -120,12 +122,12 @@ class LevelG2UNet(nn.Module):
         if len(b_list) != len(ch):
             raise ValueError(f"blocks {b_list} must match ch {ch}")
         self.arch = "level_v2"
-        self.cin = cin
-        self.cout = cout
-        self.cond_dim = cond_dim
+        self.cin = int(cin)
+        self.cout = int(cout)
+        self.cond_dim = int(cond_dim)
         self.ch = tuple(ch)
         self.blocks = b_list
-        self.td = td
+        self.td = int(td)
         self.l3_attn = bool(l3_attn)
         sp_ch = G.SP_SLICE[1] - G.SP_SLICE[0]
 
@@ -226,25 +228,42 @@ class LevelG2UNet(nn.Module):
 
 # ---- Canonical architecture metadata, factory, and checkpoint loader ----
 
-def default_arch_meta(dry_run: bool = False) -> dict:
-    if dry_run:
-        return {
-            "arch": "level_v2", "plan_dx": G.PLAN_DX, "coarse_factor": G.COARSE_FACTOR,
-            "ch": [16, 32, 64, 96, 128], "blocks": [2, 2, 2, 2, 2], "td": 64, "l3_attn": True,
-        }
-    return {
-        "arch": "level_v2", "plan_dx": G.PLAN_DX, "coarse_factor": G.COARSE_FACTOR,
-        "ch": [48, 96, 192, 256, 384], "blocks": [2, 2, 2, 3, 3], "td": 192, "l3_attn": True,
+def default_arch_meta(dry_run: bool = False, scale_meta: dict | None = None) -> dict:
+    sc = {**G.DEFAULT_SCALE_META, **(scale_meta or {})}
+    base = {
+        "arch": "level_v2",
+        "recipe": "lv30_mirror_1ch",
+        "plan_dx": G.PLAN_DX,
+        "coarse_factor": G.COARSE_FACTOR,
+        "spatial_in": G.SPATIAL_IN,
+        "out_ch": G.OUT_CH,
+        "cond_dim": G.COND_DIM,
+        "hp_cells": G.HP_CELLS,
+        "band_cells": G.BAND_CELLS,
+        "s_floor": G.S_FLOOR,
+        "scale": sc,
     }
+    if dry_run:
+        return {**base, "ch": [16, 32, 64, 96, 128], "blocks": [2, 2, 2, 2, 2], "td": 64, "l3_attn": True}
+    return {**base, "ch": [48, 96, 192, 256, 384], "blocks": [2, 2, 2, 3, 3], "td": 192, "l3_attn": True}
 
 
 def build_g2_net(meta: dict | None = None) -> LevelG2UNet:
     m = dict(meta or {})
-    ch = tuple(m.get("ch", (48, 96, 192, 256, 384)))
-    blocks = tuple(m.get("blocks", (2, 2, 2, 3, 3)))
-    td = int(m.get("td", 192))
-    l3_attn = bool(m.get("l3_attn", True))
-    return LevelG2UNet(ch=ch, blocks=blocks, td=td, l3_attn=l3_attn)
+    return LevelG2UNet(
+        cin=int(m.get("spatial_in", G.SPATIAL_IN)),
+        cout=int(m.get("out_ch", G.OUT_CH)),
+        cond_dim=int(m.get("cond_dim", G.COND_DIM)),
+        ch=tuple(m.get("ch", (48, 96, 192, 256, 384))),
+        blocks=tuple(m.get("blocks", (2, 2, 2, 3, 3))),
+        td=int(m.get("td", 192)),
+        l3_attn=bool(m.get("l3_attn", True)),
+    )
+
+
+def extract_scale_meta(meta: dict | None) -> dict:
+    m = dict(meta or {})
+    return {**G.DEFAULT_SCALE_META, **(m.get("scale") or {})}
 
 
 def load_g2_from_ckpt(ckpt_path: Path | str, dev: torch.device | str = "cpu") -> tuple[LevelG2UNet, dict]:
@@ -261,11 +280,37 @@ def load_g2_from_ckpt(ckpt_path: Path | str, dev: torch.device | str = "cpu") ->
     return net, info
 
 
+# ---- Shared-canvas conditioning builder (exact match between training, exam, export, and tiling) ----
+
+def prepare_canvas_cond(
+    c960: np.ndarray,
+    sea_c: np.ndarray,
+    scale_meta: dict | None = None,
+    blur_s: float = 0.0,
+    drain_keep: bool = True,
+    apply_blur: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """From coarse 960 m (M, M) grid `c960` and `sea_c`, build 240 m (4M, 4M) `(sk, sc_eff, cond_sp)`."""
+    c_in = np.asarray(c960, dtype=np.float64)
+    if apply_blur and blur_s > 0.0:
+        c_in = ndimage.gaussian_filter(c_in, float(blur_s), mode="mirror")
+    sk = G.up_plan_np(c_in).astype(np.float32)
+    sc_eff, hp = G.compute_scale_np(sk, scale_meta=scale_meta, blur_s=blur_s)
+    dr_c = G.log_area960(c_in) if drain_keep else np.zeros_like(c_in, dtype=np.float32)
+    dr_240 = G.upsample_bilinear_np(dr_c).astype(np.float32)
+    oc_240 = G.upsample_mask_np(sea_c).astype(np.float32)
+    csp = G.build_cond_sp_np(
+        sk, hp, sc_eff, dr_240, oc_240,
+        blur_s=float(blur_s), keep_hp=1.0, keep_dr=(1.0 if drain_keep else 0.0),
+    )
+    return sk, sc_eff.astype(np.float32), csp
+
+
 # ---- EDM Denoiser, Guidance, Samplers, and Order-Free Tiling ----
 
 def denoise_g2(net: nn.Module, x: torch.Tensor, sigma: torch.Tensor, cond_sp: torch.Tensor,
                cond_vec: torch.Tensor, sd: float = 1.0, return_feats: bool = False):
-    """EDM x0-preconditioned denoiser for 3-channel G2 output."""
+    """EDM x0-preconditioned denoiser for 1-channel G2 output."""
     s = sigma.view(-1, 1, 1, 1)
     c_skip = sd ** 2 / (s ** 2 + sd ** 2)
     c_out = s * sd / torch.sqrt(s ** 2 + sd ** 2)
@@ -323,6 +368,7 @@ def sample_g2(net: nn.Module, cond_sp: torch.Tensor, cond_vec: torch.Tensor, ste
     ts = (SMAX ** (1 / 7) + torch.arange(steps, dtype=torch.float32) / (steps - 1) * (SMIN ** (1 / 7) - SMAX ** (1 / 7))) ** 7
     ts = torch.cat([ts, torch.zeros(1)]).to(dev)
     x = noise * ts[0]
+    zero_sp = torch.zeros_like(cond_sp) if (guide != 1.0 and guide_net is None) else None
     zero_vec = torch.zeros_like(cond_vec) if (guide != 1.0 and guide_net is None) else None
 
     def step_fn(xi, ti):
@@ -331,7 +377,7 @@ def sample_g2(net: nn.Module, cond_sp: torch.Tensor, cond_vec: torch.Tensor, ste
             d = denoise_g2(net, xi, sig, cond_sp, cond_vec).float()
             if guide != 1.0 and (sig_lo <= float(ti) <= sig_hi):
                 u = (denoise_g2(guide_net, xi, sig, cond_sp, cond_vec).float() if guide_net is not None
-                     else denoise_g2(net, xi, sig, cond_sp, zero_vec).float())
+                     else denoise_g2(net, xi, sig, zero_sp, zero_vec).float())
                 d = apply_apg(d, u, guide, apg_eta=apg_eta, apg_r=apg_r)
         return d
 
@@ -355,19 +401,24 @@ def _feather_weights_2d(core_sz: int = G.WIN - 2 * G.HALO, feather: int = G.FEAT
     return w1[:, None] * w1[None, :]
 
 
-def tile_stitch_g2(draw_tile_fn, full_plan_mean: np.ndarray, full_plan_spread: np.ndarray,
-                   full_ocean_mask: np.ndarray, seed: int = 11, strength_s: float = 0.0,
-                   spread_told: bool = True, dial_mult: float = 1.0, fam_idx: int = -1,
-                   reverse_order: bool = False) -> np.ndarray:
-    """Order-free overlap-tile stitching over a padded region on the STRIDE=128 lattice."""
-    H, W = full_plan_mean.shape
+def tile_stitch_g2(
+    draw_tile_fn,
+    full_sk: np.ndarray,
+    full_sc: np.ndarray,
+    full_csp: np.ndarray,
+    seed: int = 11,
+    fam_idx: int = -1,
+    amount: float = 0.0,
+    amount_keep: bool = False,
+    reverse_order: bool = False,
+) -> np.ndarray:
+    """Order-free overlap-tile stitching over a padded shared canvas on the STRIDE=128 lattice."""
+    H, W = full_sk.shape
     S = G.STRIDE
-    core_sz = G.WIN - 2 * G.HALO   # 144
+    core_sz = G.WIN - 2 * G.HALO
     w2d = _feather_weights_2d(core_sz, G.FEATHER)
 
-    ti_list = list(range(0, (H - G.WIN) // S + 1))
-    tj_list = list(range(0, (W - G.WIN) // S + 1))
-    coords = [(ti, tj) for ti in ti_list for tj in tj_list]
+    coords = [(ti, tj) for ti in range((H - G.WIN) // S + 1) for tj in range((W - G.WIN) // S + 1)]
     if reverse_order:
         coords.reverse()
 
@@ -375,12 +426,11 @@ def tile_stitch_g2(draw_tile_fn, full_plan_mean: np.ndarray, full_plan_spread: n
     wsum = np.zeros((H, W), dtype=np.float64)
     for ti, tj in coords:
         r0, c0 = ti * S, tj * S
-        pm = full_plan_mean[r0:r0 + G.WIN, c0:c0 + G.WIN]
-        ps = full_plan_spread[r0:r0 + G.WIN, c0:c0 + G.WIN]
-        oc = full_ocean_mask[r0:r0 + G.WIN, c0:c0 + G.WIN]
+        sk = full_sk[r0:r0 + G.WIN, c0:c0 + G.WIN]
+        sc = full_sc[r0:r0 + G.WIN, c0:c0 + G.WIN]
+        csp = full_csp[:, r0:r0 + G.WIN, c0:c0 + G.WIN]
         z = G.world_noise(seed, r0, c0, G.WIN, G.WIN, G.OUT_CH)
-        tile_h = draw_tile_fn(pm, ps, oc, z, strength_s=strength_s, spread_told=spread_told,
-                              dial_mult=dial_mult, fam_idx=fam_idx)
+        tile_h = draw_tile_fn(sk, sc, csp, z, fam_idx=fam_idx, amount=amount, amount_keep=amount_keep)
         core = np.asarray(tile_h, dtype=np.float64)[G.HALO:G.WIN - G.HALO, G.HALO:G.WIN - G.HALO]
         rr0, cc0 = r0 + G.HALO, c0 + G.HALO
         acc[rr0:rr0 + core_sz, cc0:cc0 + core_sz] += core * w2d
@@ -393,39 +443,41 @@ def tile_stitch_g2(draw_tile_fn, full_plan_mean: np.ndarray, full_plan_spread: n
 
 
 @torch.no_grad()
-def tile_stitch_g2_2step(net: nn.Module, dev: torch.device, full_plan_mean: np.ndarray,
-                         full_plan_spread: np.ndarray, full_ocean_mask: np.ndarray,
-                         seed: int = 11, strength_s: float = 0.0, spread_told: bool = True,
-                         dial_mult: float = 1.0, fam_idx: int = -1, sigma_mid: float = SIGMA_MID_2STEP,
-                         reverse_order: bool = False, amp: bool = False) -> np.ndarray:
-    """Order-free 2-step half-stride lattice fusion: Pass 1 fuses x0 across STRIDE=128 tiles before Pass 2."""
-    H, W = full_plan_mean.shape
+def tile_stitch_g2_2step(
+    net: nn.Module,
+    dev: torch.device,
+    full_sk: np.ndarray,
+    full_sc: np.ndarray,
+    full_csp: np.ndarray,
+    scale_meta: dict | None = None,
+    seed: int = 11,
+    fam_idx: int = -1,
+    amount: float = 0.0,
+    amount_keep: bool = False,
+    sigma_mid: float = SIGMA_MID_2STEP,
+    reverse_order: bool = False,
+    amp: bool = False,
+) -> np.ndarray:
+    """Order-free 2-step half-stride lattice fusion on shared canvas conditioning."""
+    H, W = full_sk.shape
     S = G.STRIDE
     core_sz = G.WIN - 2 * G.HALO
     w_full = _feather_weights_2d(G.WIN, G.FEATHER * 2)
     w_core = _feather_weights_2d(core_sz, G.FEATHER)
 
-    ti_list = list(range(0, (H - G.WIN) // S + 1))
-    tj_list = list(range(0, (W - G.WIN) // S + 1))
-    coords = [(ti, tj) for ti in ti_list for tj in tj_list]
+    coords = [(ti, tj) for ti in range((H - G.WIN) // S + 1) for tj in range((W - G.WIN) // S + 1)]
     if reverse_order:
         coords.reverse()
 
-    cv = torch.from_numpy(G.build_cond_vec_np(fam_idx, fam_idx >= 0, strength_s, spread_told))[None].to(dev)
+    cv = torch.from_numpy(G.build_cond_vec_np(fam_idx, fam_idx >= 0, amount, amount_keep))[None].to(dev)
     sig1 = torch.full((1,), SMAX, device=dev, dtype=torch.float32)
     sig2 = torch.full((1,), float(sigma_mid), device=dev, dtype=torch.float32)
 
-    # Pass 1: denoise from SMAX -> blend x0_1 seamlessly across the whole lattice
     acc1 = np.zeros((G.OUT_CH, H, W), dtype=np.float64)
     wsum1 = np.zeros((H, W), dtype=np.float64)
-    csps: dict[tuple[int, int], torch.Tensor] = {}
     for ti, tj in coords:
         r0, c0 = ti * S, tj * S
-        pm = full_plan_mean[r0:r0 + G.WIN, c0:c0 + G.WIN]
-        ps = full_plan_spread[r0:r0 + G.WIN, c0:c0 + G.WIN]
-        oc = full_ocean_mask[r0:r0 + G.WIN, c0:c0 + G.WIN]
-        csp = torch.from_numpy(G.build_cond_sp_np(pm, ps, oc, strength_s, 1.0 if spread_told else 0.0))[None].to(dev)
-        csps[(ti, tj)] = csp
+        csp = torch.from_numpy(full_csp[:, r0:r0 + G.WIN, c0:c0 + G.WIN])[None].to(dev)
         z1 = torch.from_numpy(G.world_noise(seed, r0, c0, G.WIN, G.WIN, G.OUT_CH))[None].to(dev)
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
             x0_1 = denoise_g2(net, z1 * SMAX, sig1, csp, cv).float()[0].cpu().numpy()
@@ -433,18 +485,18 @@ def tile_stitch_g2_2step(net: nn.Module, dev: torch.device, full_plan_mean: np.n
         wsum1[r0:r0 + G.WIN, c0:c0 + G.WIN] += w_full
     x0_canvas = (acc1 / np.maximum(wsum1[None], 1e-8)).astype(np.float32)
 
-    # Pass 2: add world-hashed z2 at sigma_mid and fuse final elevation cores
     acc2 = np.zeros((H, W), dtype=np.float64)
     wsum2 = np.zeros((H, W), dtype=np.float64)
     for ti, tj in coords:
         r0, c0 = ti * S, tj * S
-        pm = full_plan_mean[r0:r0 + G.WIN, c0:c0 + G.WIN]
-        ps = full_plan_spread[r0:r0 + G.WIN, c0:c0 + G.WIN]
+        sk = full_sk[r0:r0 + G.WIN, c0:c0 + G.WIN]
+        sc = full_sc[r0:r0 + G.WIN, c0:c0 + G.WIN]
+        csp = torch.from_numpy(full_csp[:, r0:r0 + G.WIN, c0:c0 + G.WIN])[None].to(dev)
         z2 = G.world_noise(seed + 1000003, r0, c0, G.WIN, G.WIN, G.OUT_CH)
         x_mid = torch.from_numpy(x0_canvas[:, r0:r0 + G.WIN, c0:c0 + G.WIN] + float(sigma_mid) * z2)[None].to(dev)
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
-            x0_2 = denoise_g2(net, x_mid, sig2, csps[(ti, tj)], cv).float()[0].cpu().numpy()
-        tile_h = G.decode_targets_np(x0_2, pm, ps, spread_told=spread_told, dial_mult=dial_mult, strength_s=strength_s)
+            x0_2 = denoise_g2(net, x_mid, sig2, csp, cv).float()[0].cpu().numpy()
+        tile_h = G.decode_target_np(x0_2, sk, sc, scale_meta=scale_meta)
         core = tile_h[G.HALO:G.WIN - G.HALO, G.HALO:G.WIN - G.HALO]
         rr0, cc0 = r0 + G.HALO, c0 + G.HALO
         acc2[rr0:rr0 + core_sz, cc0:cc0 + core_sz] += core * w_core
@@ -466,6 +518,7 @@ def selftest():
         opt.zero_grad()
         y, feats = denoise_g2(net, torch.randn(2, G.OUT_CH, 128, 128), torch.tensor([1.0, 4.0]),
                               torch.randn(2, G.COND_SP_CH, 128, 128), cv, return_feats=True)
+        assert y.shape == (2, 1, 128, 128)
         assert len(feats) == 4 and [tuple(f.shape[-2:]) for f in feats] == [(64, 64), (32, 32), (16, 16), (8, 8)]
         loss = (y ** 2).mean() + sum((f ** 2).mean() for f in feats) * 0.01
         loss.backward()
@@ -491,20 +544,19 @@ def selftest():
         d_onnx = float((y_sdpa - y_onnx).abs().max())
         assert d_ane < 1e-4 and d_onnx < 1e-4, f"mode mismatch: ane={d_ane}, onnx={d_onnx}"
 
-        # Order-invariance on 384x384 (2-step lattice fusion)
         H = G.WIN + G.STRIDE
         rng = np.random.default_rng(7)
         c_n = H // G.COARSE_FACTOR
-        pm = G.up_plan_np(rng.normal(800.0, 250.0, size=(c_n, c_n))).astype(np.float32)
-        ps = G.upsample_spread_np(rng.uniform(20.0, 120.0, size=(c_n, c_n))).astype(np.float32)
-        oc = np.zeros((H, H), dtype=np.float32)
-        fwd2 = tile_stitch_g2_2step(net, torch.device("cpu"), pm, ps, oc, seed=11, reverse_order=False)
-        rev2 = tile_stitch_g2_2step(net, torch.device("cpu"), pm, ps, oc, seed=11, reverse_order=True)
+        c960 = rng.normal(800.0, 250.0, size=(c_n, c_n)).astype(np.float32)
+        sea_c = np.zeros((c_n, c_n), dtype=np.float32)
+        sk, sc, csp = prepare_canvas_cond(c960, sea_c, meta["scale"])
+        fwd2 = tile_stitch_g2_2step(net, torch.device("cpu"), sk, sc, csp, meta["scale"], seed=11, reverse_order=False)
+        rev2 = tile_stitch_g2_2step(net, torch.device("cpu"), sk, sc, csp, meta["scale"], seed=11, reverse_order=True)
         ord2 = float(np.abs(fwd2 - rev2).max())
         assert ord2 < 1e-12, f"2-step order error: {ord2}"
 
     full_p = sum(p.numel() for p in build_g2_net(default_arch_meta(dry_run=False)).parameters())
-    print(f"g2_net [level_v2 @ {int(G.PLAN_DX)}m] OK | full_params={full_p / 1e6:.2f}M | ane_diff={d_ane:.1e} | onnx_diff={d_onnx:.1e} | ord2={ord2:.1e}")
+    print(f"g2_net [lv30-mirror 1ch @ {int(G.PLAN_DX)}m] OK | full_params={full_p / 1e6:.2f}M | ane_diff={d_ane:.1e} | onnx_diff={d_onnx:.1e} | ord2={ord2:.1e}")
 
 
 if __name__ == "__main__":

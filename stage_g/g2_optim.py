@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Clean-room Stage G optimization and Phase B distillation components:
-  - Bounded AdamW optimizer builder (matched LR on all blocks including `cemb`, zero unbounded weight growth).
-  - PerChannelUncertainty(sigma): learned [B, 3] log-variance balancing [y_base, y_res, y_logS].
+"""Clean-room Stage G2 optimization and Phase B distillation components:
+  - Bounded AdamW optimizer builder (matched LR on all blocks including `cemb`).
+  - PerChannelUncertainty(sigma): learned [B, 1] sigma-conditioned log-variance (matching lv30-v2).
   - PowerEma & sqrt_lr (clean-room).
-  - Phase B discriminators with GroupNorm(8, c) input normalization on every branch (matching Pilgrim `level_net.py`):
+  - Phase B discriminators with GroupNorm(8, c) input normalization on every branch:
       * MultiScaleDiscHead on [128, 64, 32, 16] U-Net taps
-      * DemGradDiscHead on decoded DEM [h_hp, sobel_x, sobel_y, lap]
+      * 2-scale log-compressed DemGradDiscHead on decoded DEM derivatives
       * Decoupled non-relativistic BCE FDistillBCEHead (w_JS = sigmoid(+D_bce))
   - Differentiable physical DEM regularizers:
-      * Masked 4x4 plane-detrended spread consistency (strictly clean spread_told=1 samples)
       * 6-band spectral RMS + explicit Nyquist 0.48-1.0 km radial PSD & 1-px Laplacian sharpness loss
       * Overlapping-crop shift consistency
 
@@ -61,7 +60,7 @@ class PowerEma:
             e.copy_(b)
 
 
-def sqrt_lr(base_lr: float, step: int, warmup_steps: int = 1000, ref_steps: int = 4000) -> float:
+def sqrt_lr(base_lr: float, step: int, warmup_steps: int = 2000, ref_steps: int = 20000) -> float:
     if step < warmup_steps:
         return base_lr * float(step + 1) / float(max(warmup_steps, 1))
     if step <= ref_steps:
@@ -71,7 +70,7 @@ def sqrt_lr(base_lr: float, step: int, warmup_steps: int = 1000, ref_steps: int 
 
 def build_g2_optimizer(net: nn.Module, unc: nn.Module | None = None,
                        adam_lr: float = 2e-4, wd: float = 0.0) -> torch.optim.Optimizer:
-    """Bounded AdamW optimizer matching Pilgrim's proven `lv30`/`lv75`/`lv-walk` recipe (full LR on `cemb`)."""
+    """Bounded AdamW optimizer matching Pilgrim's proven `lv30`/`lv75`/`lv-walk` recipe."""
     decay_p, no_decay_p = [], []
     for name, p in net.named_parameters():
         if not p.requires_grad:
@@ -90,10 +89,10 @@ def build_g2_optimizer(net: nn.Module, unc: nn.Module | None = None,
     return torch.optim.AdamW(groups, lr=adam_lr, betas=(0.9, 0.99))
 
 
-# ---- Per-channel uncertainty ----
+# ---- Sigma-conditioned uncertainty weighting ----
 
 class PerChannelUncertainty(nn.Module):
-    """Learned sigma-conditioned per-channel log-variance [B, n_ch] balancing [y_base, y_res, y_logS]."""
+    """Learned sigma-conditioned log-variance [B, n_ch] (scalar for 1-ch lv30-mirror G2)."""
 
     def __init__(self, n_ch: int = G.OUT_CH, dim: int = 64):
         super().__init__()
@@ -108,10 +107,10 @@ class PerChannelUncertainty(nn.Module):
         f = torch.exp(-torch.arange(h2, device=sigma.device, dtype=torch.float32) * (9.2 / h2))
         ang = t[:, None] * f[None, :] * 100.0
         emb = torch.cat([torch.sin(ang), torch.cos(ang)], dim=1)
-        return self.net(emb).clamp(-4.0, 4.0)
+        return self.net(emb).clamp(-6.0, 6.0)
 
 
-# ---- Phase B Discriminators (GroupNorm-normalized 4-scale + DEM gradient + decoupled f-distill BCE) ----
+# ---- Phase B Discriminators ----
 
 class MultiScaleDiscHead(nn.Module):
     """GroupNorm + spectral-normed multi-scale PatchGAN heads across all 4 U-Net taps [128, 64, 32, 16]."""
@@ -136,11 +135,7 @@ class MultiScaleDiscHead(nn.Module):
 
 
 class DemGradDiscHead(nn.Module):
-    """2-scale spectral-normed patch discriminator on log-compressed DEM derivatives.
-
-    Uses `asinh(· / 5.0)` + `log1p(slope/2, |lap|/2)` so 2 m vs 10 m flat-floor grain on deserts,
-    alluvial valleys, and mesas has the same crisp contrast as 300 m alpine cliffs.
-    """
+    """2-scale spectral-normed patch discriminator on log-compressed DEM derivatives."""
 
     def __init__(self, hidden: int = 64):
         super().__init__()
@@ -161,7 +156,6 @@ class DemGradDiscHead(nn.Module):
 
     @staticmethod
     def dem_features(h: torch.Tensor, sea_mask: torch.Tensor | None = None) -> torch.Tensor:
-        """Build 6-channel log-compressed terrain derivatives [B, 6, H, W] from elevation metres [B, H, W]."""
         hf = h.float()
         hp = hf - G.gauss_t(hf, 4.0)
         p = F.pad(hf[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
@@ -210,14 +204,12 @@ class FDistillBCEHead(nn.Module):
 
     @staticmethod
     def js_weight(d_fake_at_xgen: torch.Tensor, lo: float = 0.25, hi: float = 2.0) -> torch.Tensor:
-        """Exact JS f-distill weight w_JS = sigmoid(+D_bce), mean-normalized to 1.0."""
         w = torch.sigmoid(d_fake_at_xgen.detach().float()).mean(dim=(1, 2, 3), keepdim=True)
         return (w / w.mean().clamp(min=1e-4)).clamp(lo, hi)
 
 
 def r3gan_d_loss(disc_head: nn.Module, feats_r: list[torch.Tensor], feats_f: list[torch.Tensor],
                  gamma_r12: float = 0.5, eps_std: float = 0.05) -> torch.Tensor:
-    """Relativistic R3GAN D-loss with feature-space approximated R1/R2."""
     lr_list = disc_head(feats_r)
     lf_list = disc_head(feats_f)
     loss_rel = sum(F.softplus(-(lr - lf)).mean() for lr, lf in zip(lr_list, lf_list)) / len(lr_list)
@@ -239,42 +231,6 @@ def r3gan_g_loss(lr_list: list[torch.Tensor], lf_list: list[torch.Tensor]) -> to
 
 
 # ---- Differentiable Physical DEM Regularizers (Phase B G-step) ----
-
-_DETREND_PT: dict[str, tuple[torch.Tensor, torch.Tensor, float, float]] = {}
-
-
-def _detrend_spread_t(h: torch.Tensor) -> torch.Tensor:
-    """Differentiable 4x4 plane-detrended spread [B, H//4, W//4] matching geometry.detrended_spread_240_to_plan."""
-    dev_key = str(h.device)
-    if dev_key not in _DETREND_PT:
-        coord = torch.arange(G.COARSE_FACTOR, device=h.device, dtype=torch.float32) - 0.5 * (G.COARSE_FACTOR - 1.0)
-        yy, xx = torch.meshgrid(coord, coord, indexing="ij")
-        _DETREND_PT[dev_key] = (yy, xx, float((yy ** 2).sum()), float((xx ** 2).sum()))
-    yy, xx, ny, nx = _DETREND_PT[dev_key]
-    B, H, W = h.shape
-    c = G.COARSE_FACTOR
-    mh, mw = H // c, W // c
-    blk = h.float().reshape(B, mh, c, mw, c).permute(0, 1, 3, 2, 4)
-    mean = blk.mean(dim=(-2, -1), keepdim=True)
-    bx = (blk * xx).sum(dim=(-2, -1), keepdim=True) / nx
-    by = (blk * yy).sum(dim=(-2, -1), keepdim=True) / ny
-    res = blk - (mean + by * yy + bx * xx)
-    return torch.sqrt(res.pow(2).mean(dim=(-2, -1)) + 1e-4)
-
-
-def spread_consistency_loss(h_gen: torch.Tensor, ps_target_240: torch.Tensor, sea_mask: torch.Tensor,
-                            valid_mask: torch.Tensor | None = None) -> torch.Tensor:
-    """Lock 4x4 plane-detrended spread of decoded `h_gen` to target `S_m` on clean spread-told land samples."""
-    sp_gen = _detrend_spread_t(h_gen)
-    sp_tgt = F.avg_pool2d(ps_target_240.float()[:, None], G.COARSE_FACTOR)[:, 0]
-    land = (F.avg_pool2d(sea_mask.float()[:, None], G.COARSE_FACTOR)[:, 0] < 0.25).float()
-    if valid_mask is not None:
-        land = land * valid_mask.float().view(-1, 1, 1)
-    if float(land.sum()) < 1.0:
-        return h_gen.new_zeros(())
-    diff = (torch.log(sp_gen.clamp(min=G.S_M_FLOOR)) - torch.log(sp_tgt.clamp(min=G.S_M_FLOOR))).abs()
-    return (diff * land).sum() / land.sum().clamp(min=1.0)
-
 
 def spectral_6band_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: torch.Tensor) -> torch.Tensor:
     """Match up to 6 Gaussian octave bands on interior land (2x weight on band0 = 0.48-1.0 km for lv30)."""
@@ -301,10 +257,7 @@ _FFT_BANDS_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, torch.
 
 
 def nyquist_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: torch.Tensor) -> torch.Tensor:
-    """Match fine radial Fourier energy (0.48-0.70 km & 0.70-1.00 km) and 1-px Laplacian crest sharpness.
-
-    Replaces blur-rewarding soft-sink / coherence penalties so distillation never softens 2-3 px ridges.
-    """
+    """Match fine radial Fourier energy (0.48-0.70 km & 0.70-1.00 km) and 1-px Laplacian crest sharpness."""
     hg = h_gen.float()[:, 16:-16, 16:-16]
     hr = h_real.float().detach()[:, 16:-16, 16:-16]
     land = (sea_mask[:, 16:-16, 16:-16] < 0.5).float()
@@ -322,7 +275,6 @@ def nyquist_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: 
         _FFT_BANDS_CACHE[key] = (win, m48, m70)
     win, m48, m70 = _FFT_BANDS_CACHE[key]
 
-    # Zero-mean windowed FFT power in the two finest radial bands
     ag = (hg - hg.mean(dim=(1, 2), keepdim=True)) * win[None]
     ar = (hr - hr.mean(dim=(1, 2), keepdim=True)) * win[None]
     Fg = torch.fft.rfft2(ag)
@@ -338,7 +290,6 @@ def nyquist_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: 
         loss_fft = loss_fft + w_b * (torch.log(eg + 1.0) - torch.log(er + 1.0)).abs().mean()
     loss_fft = loss_fft / 3.0
 
-    # 1-px discrete Laplacian RMS on interior land (preserves crisp ridge/canyon creases)
     def _lap_rms(x: torch.Tensor) -> torch.Tensor:
         p = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
         lap = p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2] + p[:, 1:-1, 2:] - 4.0 * x
@@ -366,7 +317,7 @@ def selftest():
     torch.manual_seed(0)
     net = N.build_g2_net(N.default_arch_meta(dry_run=True))
     unc = PerChannelUncertainty(G.OUT_CH)
-    opt = build_g2_optimizer(net, unc, adam_lr=2e-4, wd=0.01)
+    opt = build_g2_optimizer(net, unc, adam_lr=2e-4, wd=0.0)
 
     B = 4
     y = torch.randn(B, G.OUT_CH, 128, 128)
@@ -381,7 +332,6 @@ def selftest():
     loss.backward()
     opt.step()
 
-    # Phase B heads + physical losses
     tap_ch = [f.shape[1] for f in feats]
     disc = MultiScaleDiscHead(tap_ch, hidden=32)
     dem_disc = DemGradDiscHead(hidden=16)
@@ -396,12 +346,9 @@ def selftest():
 
     hg = (torch.randn(B, 256, 256) * 40.0 + 400.0).requires_grad_(True)
     hr = torch.randn(B, 256, 256) * 40.0 + 400.0
-    ps = torch.full((B, 256, 256), 35.0)
     sea = torch.zeros(B, 256, 256)
-    vm = torch.tensor([1.0, 1.0, 0.0, 0.0])
     phys = (
-        spread_consistency_loss(hg, ps, sea, valid_mask=vm)
-        + spectral_6band_loss(hg, hr, sea)
+        spectral_6band_loss(hg, hr, sea)
         + nyquist_sharpness_loss(hg, hr, sea)
         + overlap_consistency_loss(hg, hg.detach(), 16, 16)
         + sum(o.mean() for o in dem_disc(dem_disc.dem_features(hg, sea))) * 0.01

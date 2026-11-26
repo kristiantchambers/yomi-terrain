@@ -1,19 +1,11 @@
 #!/usr/bin/env python3
-"""Production Stage G 1-Step / 2-Step Distiller (`g2_distill.py`):
-Phase A (Heun ECT, r/sigma: 0.75 -> 0.95) -> Phase B (5:1 TTUR DMD2 + GroupNorm R3GAN + f-distill + Crisp DEM Losses).
-
-All 5 forensic distillation bugs fixed:
-  1. Forward Heun ECT schedule (`q_step = 0.25 * (0.20 ** prog)` -> `r/sigma: 0.75 -> 0.95`, 2nd-order Heun teacher step).
-  2. Snapshots `student_ema` (never raw `student`) into `anchor_net` and `ect_done.pt` at ECT completion.
-  3. GroupNorm(8, c) input normalization on every `MultiScaleDiscHead` and `FDistillBCEHead` branch.
-  4. Removes blur-rewarding `soft_sink` / `coherence` penalties; replaces with explicit Nyquist `0.48-1.0 km`
-     radial PSD + 1-px Laplacian sharpness loss and masks `spread_consistency_loss` strictly to clean `spread_told=1`.
-  5. Supports both `--student-steps 1` and `--student-steps 2` (2-step half-stride lattice fusion at `sigma_mid=1.5`).
+"""Production Stage G2 1-Step / 2-Step Distiller (`g2_distill.py`, exact Pilgrim lv30-v2 mirror + 2-scale log DemGrad):
+Phase A (Heun ECT, r/sigma: 0.75 -> 0.95) -> Phase B (5:1 TTUR DMD2 + GroupNorm R3GAN + log DemGrad + f-distill).
 
 Usage:
   ~/Code/Pilgrim/build/td-venv/bin/python stage_g/g2_distill.py \
       --teacher-ckpt build/g2_train_dry/ema-0.05.pt --pack build/g2-check5-pack \
-      --fixture build/exam240_fixture.npz --out build/g2_distill_dry --student-steps 2 --dry-run
+      --fixture build/exam240_fixture.npz --out build/g2_distill_dry --student-steps 1 --dry-run
 """
 from __future__ import annotations
 
@@ -45,12 +37,12 @@ def _worker_init(_):
 
 class _RawPrefetchDS(torch.utils.data.IterableDataset):
     def __init__(self, ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int,
-                 family_share: float = 0.65, clean_share: float = 0.75):
+                 family_share: float = 0.65, blur_prob: float = 0.30):
         self.ds = ds
         self.train_idx = train_idx
         self.fam_pools, self.other_pool = ds.build_sampler_pools(train_idx)
         self.family_share = float(family_share)
-        self.clean_share = float(clean_share)
+        self.blur_prob = float(blur_prob)
         self.bs = int(bs)
         self.seed = int(seed)
 
@@ -62,19 +54,19 @@ class _RawPrefetchDS(torch.utils.data.IterableDataset):
             sel = P.G2ShardDataset.sample_balanced_indices(
                 self.train_idx, self.fam_pools, self.other_pool, self.bs, rng, self.family_share
             )
-            yield self.ds.make_cpu_raw(sel, rng, clean_share=self.clean_share)
+            yield self.ds.make_cpu_raw(sel, rng, blur_prob=self.blur_prob)
 
 
 def _make_raw_stream(ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int, workers: int,
-                     family_share: float = 0.65, clean_share: float = 0.75):
+                     family_share: float = 0.65, blur_prob: float = 0.30):
     if workers <= 0:
         rng = np.random.default_rng(seed)
         fam_pools, other_pool = ds.build_sampler_pools(train_idx)
         while True:
             sel = P.G2ShardDataset.sample_balanced_indices(train_idx, fam_pools, other_pool, bs, rng, family_share)
-            yield ds.make_cpu_raw(sel, rng, clean_share=clean_share)
+            yield ds.make_cpu_raw(sel, rng, blur_prob=blur_prob)
     loader = torch.utils.data.DataLoader(
-        _RawPrefetchDS(ds, train_idx, bs, seed, family_share=family_share, clean_share=clean_share),
+        _RawPrefetchDS(ds, train_idx, bs, seed, family_share=family_share, blur_prob=blur_prob),
         batch_size=None,
         num_workers=workers,
         prefetch_factor=4,
@@ -108,7 +100,7 @@ def _teacher_denoise(
     amp: bool,
     dev: torch.device,
 ) -> torch.Tensor:
-    """Teacher denoiser with optional Guidance Interval ([0.4, 25.0]) + APG autoguidance."""
+    """Teacher denoiser with Guidance Interval ([0.4, 25.0]) + optional APG autoguidance."""
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
         d_c = N.denoise_g2(run_t, x, sigma, csp, cv).float()
         if guide == 1.0 or run_guide is None:
@@ -122,7 +114,7 @@ def _teacher_denoise(
 
 
 def _exam_composite_score(rep: dict) -> float:
-    """Hardened composite score (lower is better): Nyquist PSD, 960 m drift, non-karst pit>10m, ridges, seam, dial."""
+    """Hardened composite score (lower is better): Nyquist PSD, flat-floor |lap|, non-karst hydro, ridges, seam, dial."""
     b60 = rep.get("below_60") or {}
     a60 = rep.get("above_60") or {}
     nk = rep.get("below_60_nonkarst_hydro") or {}
@@ -131,6 +123,7 @@ def _exam_composite_score(rep: dict) -> float:
     hp_err = abs(float(b60.get("hp_ratio_med", 1.5)) - 1.0) + 0.5 * abs(float(a60.get("hp_ratio_med", 1.5)) - 1.0)
     b0_err = abs(float(b60.get("band0_ratio_med", 1.5)) - 1.0) + 0.5 * abs(float(a60.get("band0_ratio_med", 1.5)) - 1.0)
     psd48_err = abs(float(b60.get("psd_048_070_med", 0.5)) - 1.0)
+    flat_err = abs(float(b60.get("flat_lap_ratio_med", 3.0)) - 1.0)
     drift_err = float(b60.get("plan_mean_drift_med_m", 20.0)) / 10.0
     pit_pair = nk.get("flood_pit_gt10m_pct_drawn_vs_truth", [5.0, 0.7])
     pit_err = max(0.0, float(pit_pair[0]) - float(pit_pair[1])) / 2.0
@@ -138,21 +131,21 @@ def _exam_composite_score(rep: dict) -> float:
     rdg_err = max(0.0, float(rdg_pair[1]) - float(rdg_pair[0])) / 20.0
     skid = max(0.0, float(b60.get("struct_kid", 50.0)))
     seam_err = abs(float(seam.get("seam_ratio", 1.2)) - 1.0)
-    dial_err = abs(float(dial.get("log_slope", 0.5)) - 1.0) + (0.0 if dial.get("monotonic", False) else 0.5)
+    dial_err = 0.0 if dial.get("monotonic", False) else 0.5
     return round(
-        2.0 * hp_err + 2.5 * b0_err + 3.0 * psd48_err + 0.4 * drift_err
-        + 0.8 * pit_err + 0.6 * rdg_err + 0.25 * skid + 1.5 * seam_err + 0.5 * dial_err,
+        2.0 * hp_err + 2.5 * b0_err + 3.0 * psd48_err + 0.8 * flat_err + 0.4 * drift_err
+        + 0.8 * pit_err + 0.6 * rdg_err + 0.25 * skid + 1.5 * seam_err + dial_err,
         5,
     )
 
 
-def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, amp: bool,
+def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, scale_meta: dict, amp: bool,
                   student_steps: int = 1, sheet_path: Path | None = None, title: str = "") -> dict:
     import exam240 as EX
     t0 = time.time()
     rep, vis, bvis = EX.evaluate_model(
-        "g2", g2_net=net.eval(), g2_dev=dev, g2_steps=student_steps, g2_guide=1.0,
-        amp=amp, fixture_path=fixture_path, skip_lv30=True, return_buyer_vis=True,
+        "g2", g2_net=net.eval(), g2_dev=dev, g2_scale_meta=scale_meta, g2_steps=student_steps,
+        g2_guide=1.0, amp=amp, fixture_path=fixture_path, skip_lv30=True, return_buyer_vis=True,
     )
     if sheet_path is not None:
         EX.render_g2_sheet(fixture_path, vis, bvis, sheet_path, title=title)
@@ -166,17 +159,17 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, a
         "below_60": {k: b60.get(k) for k in (
             "hp_ratio_med", "hp_within_20", "band0_ratio_med", "band0_within_10",
             "psd_048_070_med", "plan_mean_drift_med_m", "hs_corr_med", "hs_corr_7km_med",
-            "rdg_ge4km_drawn_vs_truth_pct", "patch_kid", "struct_kid",
+            "flat_lap_ratio_med", "rdg_ge4km_drawn_vs_truth_pct", "patch_kid", "struct_kid",
             "coherence_drawn_vs_truth", "soft_sink_m_drawn_vs_truth", "flood_pit_gt10m_pct_drawn_vs_truth",
         )},
         "nk_hydro": rep.get("below_60_nonkarst_hydro"),
-        "above_60": {k: a60.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "struct_kid", "flood_pit_gt10m_pct_drawn_vs_truth")},
+        "above_60": {k: a60.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "flat_lap_ratio_med", "struct_kid", "flood_pit_gt10m_pct_drawn_vs_truth")},
         "lidar_240": {k: lid.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "struct_kid")},
         "coastal": {k: cst.get(k) for k in ("hp_ratio_med", "band0_ratio_med")},
         "seam": rep.get("seam"),
         "dial": rep.get("dial_probe"),
-        "sketch": rep.get("sketch_probe"),
-        "untold": rep.get("untold_spread_probe"),
+        "blur": rep.get("blur_probe"),
+        "drain_drop": rep.get("drain_drop_probe"),
         "family_swap": rep.get("family_swap_probe"),
     }
 
@@ -184,7 +177,6 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, a
 def _sample_student_train(run_s: torch.nn.Module, y_shape: tuple, csp: torch.Tensor, cv: torch.Tensor,
                           gen: torch.Generator, dev: torch.device, amp: bool,
                           student_steps: int, sigma_mid: float, detach_first: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Generate student output `x_gen` for 1-step or 2-step distillation (returns x_gen, x_in_last, sig_last)."""
     bs = y_shape[0]
     z1 = torch.randn(y_shape, generator=gen).to(dev)
     s_max = torch.full((bs,), N.SMAX, device=dev)
@@ -242,6 +234,7 @@ def distill(args):
 
     teacher, info = N.load_g2_from_ckpt(Path(args.teacher_ckpt), dev)
     meta = dict(info["meta"])
+    scale_meta = N.extract_scale_meta(meta)
     meta["student_steps"] = int(args.student_steps)
     meta["sigma_mid"] = float(args.sigma_mid)
     teacher.eval().requires_grad_(False)
@@ -250,47 +243,44 @@ def distill(args):
         guide_net, _ = N.load_g2_from_ckpt(Path(args.guide_ckpt), dev)
         guide_net.eval().requires_grad_(False)
 
-    student = copy.deepcopy(teacher).train().requires_grad_(True)
+    student = N.build_g2_net(meta).to(dev)
+    student.load_state_dict(teacher.state_dict())
     student_ema = copy.deepcopy(student).eval().requires_grad_(False)
     target_ema = copy.deepcopy(student).eval().requires_grad_(False)
     anchor_net = copy.deepcopy(student).eval().requires_grad_(False)
-    fake_net = copy.deepcopy(teacher).train().requires_grad_(True)
-
-    with torch.no_grad():
-        _, probe_f = N.denoise_g2(
-            teacher,
-            torch.zeros(1, G.OUT_CH, 256, 256, device=dev),
-            torch.tensor([1.0], device=dev),
-            torch.zeros(1, G.COND_SP_CH, 256, 256, device=dev),
-            torch.zeros(1, G.COND_DIM, device=dev),
-            return_feats=True,
-        )
-    tap_ch = [int(f.shape[1]) for f in probe_f]
-    disc_head = O.MultiScaleDiscHead(tap_ch, hidden=192 if tap_ch[-1] >= 256 else 48).to(dev)
-    dem_disc = O.DemGradDiscHead(hidden=64 if tap_ch[-1] >= 256 else 24).to(dev)
-    bce_head = O.FDistillBCEHead(tap_ch[-1], hidden=192 if tap_ch[-1] >= 256 else 48).to(dev)
+    fake_net = N.build_g2_net(meta).to(dev)
+    fake_net.load_state_dict(teacher.state_dict())
     unc = O.PerChannelUncertainty(G.OUT_CH).to(dev)
 
-    opt_ect = torch.optim.AdamW(list(student.parameters()) + list(unc.parameters()), lr=args.ect_lr, betas=(0.9, 0.99))
-    opt_g = torch.optim.AdamW(student.parameters(), lr=args.g_lr, betas=(0.5, 0.99))
-    opt_fake = torch.optim.AdamW(fake_net.parameters(), lr=args.d_lr, betas=(0.9, 0.99))
+    with torch.no_grad():
+        _, tap_sample = N.denoise_g2(
+            teacher,
+            torch.zeros((1, G.OUT_CH, 128, 128), device=dev),
+            torch.ones((1,), device=dev),
+            torch.zeros((1, G.COND_SP_CH, 128, 128), device=dev),
+            torch.zeros((1, G.COND_DIM), device=dev),
+            return_feats=True,
+        )
+    tap_ch = [int(f.shape[1]) for f in tap_sample]
+    disc_head = O.MultiScaleDiscHead(tap_ch, hidden=192 if not args.dry_run else 32).to(dev)
+    dem_disc = O.DemGradDiscHead(hidden=64 if not args.dry_run else 16).to(dev)
+    bce_head = O.FDistillBCEHead(tap_ch[-1], hidden=192 if not args.dry_run else 32).to(dev)
+
+    opt_ect = torch.optim.AdamW(list(student.parameters()) + list(unc.parameters()), lr=args.lr_ect, betas=(0.9, 0.99))
+    opt_g = torch.optim.AdamW(student.parameters(), lr=args.lr_g, betas=(0.9, 0.99))
+    opt_fake = torch.optim.AdamW(fake_net.parameters(), lr=args.lr_fake, betas=(0.9, 0.99))
     opt_disc = torch.optim.AdamW(
         list(disc_head.parameters()) + list(dem_disc.parameters()) + list(bce_head.parameters()),
-        lr=args.d_lr, betas=(0.5, 0.99),
+        lr=args.lr_disc, betas=(0.5, 0.99),
     )
-
-    ect_done = 0
-    d_warm_done = 0
-    g_done = 0
-    best_score = 1e9
 
     ckpt_path = out_dir / "ckpt_distill.pt"
     ect_path = out_dir / "ect_done.pt"
     if args.resume and not ckpt_path.is_file() and sync_dir:
-        n_pulled = HFS.pull_resume_target(sync_dir, out_dir, ("ckpt_distill.pt", "ect_done.pt", "student_ema.pt", "best.pt", "distill.jsonl", "eval_distill.jsonl"))
-        if n_pulled:
-            print(f"Pulled {n_pulled} distill resume files from {sync_dir}", flush=True)
+        HFS.pull_resume_target(sync_dir, out_dir, ("ckpt_distill.pt", "ect_done.pt", "student_ema.pt", "best.pt", "distill.jsonl", "eval_distill.jsonl"))
 
+    ect_done, d_warm_done, g_done = 0, 0, 0
+    best_score = float("inf")
     if args.resume and ckpt_path.is_file():
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         student.load_state_dict(ck["student"])
@@ -309,74 +299,51 @@ def distill(args):
         ect_done = int(ck["ect_done"])
         d_warm_done = int(ck["d_warm_done"])
         g_done = int(ck["g_done"])
-        best_score = float(ck.get("best_score", 1e9))
-        print(f"Resumed distill: ect={ect_done} d_warm={d_warm_done} g={g_done} best_score={best_score}", flush=True)
+        best_score = float(ck.get("best_score", float("inf")))
+        print(f"Resumed distill: ect={ect_done}/{args.ect_steps} d_warm={d_warm_done}/{args.d_warmup} g={g_done}/{args.g_steps} best={best_score}", flush=True)
 
-    run_t = torch.compile(teacher) if (dev.type == "cuda" and args.speed == "compile") else teacher
-    run_guide = (torch.compile(guide_net) if (dev.type == "cuda" and args.speed == "compile") else guide_net) if guide_net is not None else None
     run_s = torch.compile(student) if (dev.type == "cuda" and args.speed == "compile") else student
+    run_t = torch.compile(teacher) if (dev.type == "cuda" and args.speed == "compile") else teacher
+    run_guide = torch.compile(guide_net) if (guide_net is not None and dev.type == "cuda" and args.speed == "compile") else guide_net
     run_tgt = torch.compile(target_ema) if (dev.type == "cuda" and args.speed == "compile") else target_ema
     run_anc = torch.compile(anchor_net) if (dev.type == "cuda" and args.speed == "compile") else anchor_net
     run_fake = torch.compile(fake_net) if (dev.type == "cuda" and args.speed == "compile") else fake_net
 
-    workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(2, min(8, (os.cpu_count() or 4) - 2)))
-    sync_names = ("ckpt_distill.pt", "ect_done.pt", "student_ema.pt", "best.pt", "distill.jsonl", "eval_distill.jsonl")
+    drop_distill = {**P.DEFAULT_DROP, "all": 0.0}
+    workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(4, min(10, (os.cpu_count() or 8) - 2)))
+    print(json.dumps({
+        "recipe": meta.get("recipe"), "device": str(dev), "student_steps": args.student_steps,
+        "sigma_mid": args.sigma_mid, "tap_ch": tap_ch, "ect_steps": args.ect_steps,
+        "d_warmup": args.d_warmup, "g_steps": args.g_steps, "ttur": args.ttur,
+        "teacher_guide": args.teacher_guide, "teacher_apg_eta": args.teacher_apg_eta,
+        "has_guide_net": guide_net is not None, "w_gan": args.w_gan, "w_anc": args.w_anc,
+        "blur_prob": args.blur_prob, "scale": scale_meta,
+    }), flush=True)
+
+    sync_files = ("ckpt_distill.pt", "ect_done.pt", "student_ema.pt", "best.pt", "distill.jsonl", "eval_distill.jsonl")
 
     def save_ckpt(wait_sync: bool = False):
         _atomic_save({
-            "student": student.state_dict(),
-            "student_ema": student_ema.state_dict(),
-            "target_ema": target_ema.state_dict(),
-            "anchor_net": anchor_net.state_dict(),
-            "fake_net": fake_net.state_dict(),
-            "disc_head": disc_head.state_dict(),
-            "dem_disc": dem_disc.state_dict(),
-            "bce_head": bce_head.state_dict(),
-            "unc": unc.state_dict(),
-            "opt_ect": opt_ect.state_dict(),
-            "opt_g": opt_g.state_dict(),
-            "opt_fake": opt_fake.state_dict(),
-            "opt_disc": opt_disc.state_dict(),
-            "ect_done": ect_done,
-            "d_warm_done": d_warm_done,
-            "g_done": g_done,
-            "best_score": best_score,
-            "meta": meta,
+            "student": student.state_dict(), "student_ema": student_ema.state_dict(),
+            "target_ema": target_ema.state_dict(), "anchor_net": anchor_net.state_dict(),
+            "fake_net": fake_net.state_dict(), "disc_head": disc_head.state_dict(),
+            "dem_disc": dem_disc.state_dict(), "bce_head": bce_head.state_dict(),
+            "unc": unc.state_dict(), "opt_ect": opt_ect.state_dict(), "opt_g": opt_g.state_dict(),
+            "opt_fake": opt_fake.state_dict(), "opt_disc": opt_disc.state_dict(),
+            "ect_done": ect_done, "d_warm_done": d_warm_done, "g_done": g_done,
+            "best_score": best_score, "meta": meta,
         }, ckpt_path)
-        _atomic_save({"ema": student_ema.state_dict(), "g_step": g_done, "ect_step": ect_done, "meta": meta}, out_dir / "student_ema.pt")
-        sync_async(out_dir, sync_dir, sync_names, wait=wait_sync)
-
-    print(
-        json.dumps({
-            "arch": meta.get("arch"),
-            "device": str(dev),
-            "tap_ch": tap_ch,
-            "student_steps": args.student_steps,
-            "sigma_mid": args.sigma_mid,
-            "teacher_guide": args.teacher_guide,
-            "teacher_apg_eta": args.teacher_apg_eta,
-            "has_guide_net": guide_net is not None,
-            "ect_steps": args.ect_steps,
-            "bs_ect": args.bs_ect,
-            "d_warmup": args.d_warmup,
-            "g_steps": args.g_steps,
-            "ttur": args.ttur,
-            "bs_b": args.bs_b,
-            "family_share": args.family_share,
-            "clean_share": args.clean_share,
-        }),
-        flush=True,
-    )
+        _atomic_save({"ema": student_ema.state_dict(), "ect_done": ect_done, "g_done": g_done, "meta": meta}, out_dir / "student_ema.pt")
+        sync_async(out_dir, sync_dir, sync_files, wait=wait_sync)
 
     stop_for_time = False
 
-    # ==== PHASE A: Forward 2nd-Order Heun ECT Warm-Start (q_step: 0.25 -> 0.05, r/sigma: 0.75 -> 0.95) ====
+    # ==== PHASE A: Forward 2nd-Order Heun ECT Warm-Start ====
     if ect_done < args.ect_steps:
         print(f"\n=== Phase A (Heun ECT): {ect_done} -> {args.ect_steps} (bs={args.bs_ect}) ===", flush=True)
-        rng = np.random.default_rng(args.seed + 101 + ect_done)
         gen = torch.Generator(device="cpu").manual_seed(args.seed + 202 + ect_done)
         stream = _make_raw_stream(ds, train_idx, args.bs_ect, seed=args.seed + 303 + ect_done,
-                                  workers=workers, family_share=args.family_share, clean_share=args.clean_share)
+                                  workers=workers, family_share=args.family_share, blur_prob=args.blur_prob)
         losses = []
 
         while ect_done < args.ect_steps:
@@ -385,11 +352,10 @@ def distill(args):
                 break
             t0 = time.perf_counter()
             raw = next(stream)
-            b = P.assemble_g2_batch(raw, dev, crop_sz=256, rng=rng)
+            b = P.assemble_g2_batch(raw, dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.10, gen=gen, crop_sz=G.WIN)
             y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
-            bs = args.bs_ect
+            bs = y.shape[0]
 
-            # Pilgrim's exact proven ECT annealing: q_step 0.25 -> 0.05 (r/sigma: 0.75 -> 0.95) + 2nd-order Heun!
             prog = min(1.0, float(ect_done) / float(max(args.ect_steps, 1)))
             q_step = 0.25 * (0.20 ** prog)
             ratio = 1.0 - q_step
@@ -416,12 +382,10 @@ def distill(args):
                 stu = N.denoise_g2(run_s, x_t, sigma, csp, cv).float()
             diff = stu - tgt
             huber = (torch.sqrt(diff.pow(2) + 0.03 ** 2) - 0.03) * mask
-            m_sum = mask.sum(dim=(2, 3))
-            active = (m_sum > 0.5).float()
-            cm_ch = huber.sum(dim=(2, 3)) / m_sum.clamp(min=1.0)
-            cm_ch = cm_ch / (sigma - r_sig).clamp(min=1e-3).view(bs, 1) * sigma.clamp(max=10.0).view(bs, 1)
+            cm = huber.sum(dim=(2, 3)) / mask.sum(dim=(2, 3)).clamp(min=1.0)
+            cm = cm / (sigma - r_sig).clamp(min=1e-3).view(bs, 1) * sigma.clamp(max=10.0).view(bs, 1)
             uw = unc(sigma)
-            loss_cm = ((cm_ch / torch.exp(uw) + uw) * active).sum() / active.sum().clamp(min=1.0)
+            loss_cm = (cm / torch.exp(uw) + uw).mean()
             assert torch.isfinite(loss_cm), f"Non-finite ECT loss at step {ect_done}"
 
             opt_ect.zero_grad(set_to_none=True)
@@ -453,13 +417,12 @@ def distill(args):
                 save_ckpt(wait_sync=False)
 
         if not stop_for_time and ect_done >= args.ect_steps:
-            # Snapshot clean `student_ema` (never raw noisy `student`) into anchor & starting student!
             student.load_state_dict(student_ema.state_dict())
             anchor_net.load_state_dict(student_ema.state_dict())
             _atomic_save({"ema": student_ema.state_dict(), "ect_step": ect_done, "meta": meta}, ect_path)
             if fixture_path is not None and fixture_path.is_file():
                 ev = _eval_student(
-                    student_ema, dev, fixture_path, args.amp, student_steps=args.student_steps,
+                    student_ema, dev, fixture_path, scale_meta, args.amp, student_steps=args.student_steps,
                     sheet_path=out_dir / "eval_ect.jpg", title=f"ECT {args.student_steps}-step",
                 )
                 with open(out_dir / "eval_distill.jsonl", "a") as f:
@@ -474,24 +437,22 @@ def distill(args):
 
     if stop_for_time:
         save_ckpt(wait_sync=True)
-        print("Stopped cleanly at max-minutes during Phase A.", flush=True)
         return
 
     if ect_path.is_file() and g_done == 0 and d_warm_done == 0:
         anchor_net.load_state_dict(torch.load(ect_path, map_location="cpu", weights_only=False)["ema"])
 
-    # ==== PHASE B: 5:1 TTUR DMD2 + GroupNorm R3GAN + Decoupled BCE f-distill + Crisp Physical Losses ====
+    # ==== PHASE B: 5:1 TTUR DMD2 + GroupNorm R3GAN + 2-scale log DemGrad + Crisp Physical Losses ====
     print(f"\n=== Phase B (5:1 TTUR, {args.student_steps}-step): d_warm={d_warm_done}/{args.d_warmup}, g={g_done}/{args.g_steps} (bs={args.bs_b}) ===", flush=True)
-    rng_b = np.random.default_rng(args.seed + 701 + g_done)
     gen_b = torch.Generator(device="cpu").manual_seed(args.seed + 809 + g_done)
     stream_b = _make_raw_stream(ds, train_idx, args.bs_b, seed=args.seed + 907 + g_done,
-                                workers=workers, family_share=args.family_share, clean_share=args.clean_share)
-    bs = args.bs_b
+                                workers=workers, family_share=args.family_share, blur_prob=args.blur_prob)
 
     def _d_step() -> dict[str, float]:
         raw = next(stream_b)
-        b = P.assemble_g2_batch(raw, dev, crop_sz=256, rng=rng_b)
+        b = P.assemble_g2_batch(raw, dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.10, gen=gen_b, crop_sz=G.WIN)
         y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
+        bs = y.shape[0]
 
         for m in (fake_net, disc_head, dem_disc, bce_head):
             for p in m.parameters():
@@ -529,15 +490,13 @@ def distill(args):
             ff = [f.detach().float() for f in ff]
             fmid_r_dm = fr_dm[-1].detach().float()
             fmid_f_dm = f_dm_feats[-1].detach().float()
-            h_gen_det = G.decode_targets_t(x_gen_det, b["pm"], b["ps"], spread_told=b["st"], strength_s=b["s"])
+            h_gen_det = G.decode_target_t(x_gen_det, b["sk"], b["sc"], scale_meta)
             dg_r = dem_disc.dem_features(b["h"], b["sea"]).detach()
             dg_f = dem_disc.dem_features(h_gen_det, b["sea"]).detach()
 
         l_r3 = O.r3gan_d_loss(disc_head, fr, ff, gamma_r12=0.5, eps_std=0.05)
         l_dem = O.r3gan_d_loss(lambda xs: dem_disc(xs[0]), [dg_r], [dg_f], gamma_r12=0.5, eps_std=0.05)
-        dr_bce = bce_head(fmid_r_dm)
-        df_bce = bce_head(fmid_f_dm)
-        l_bce = bce_head.bce_d_loss(dr_bce, df_bce)
+        l_bce = bce_head.bce_d_loss(bce_head(fmid_r_dm), bce_head(fmid_f_dm))
         d_tot = l_r3 + 0.75 * l_dem + l_bce
 
         opt_disc.zero_grad(set_to_none=True)
@@ -546,12 +505,7 @@ def distill(args):
             list(disc_head.parameters()) + list(dem_disc.parameters()) + list(bce_head.parameters()), 1.0
         )
         opt_disc.step()
-        return {
-            "f_loss": float(f_loss.detach()),
-            "d_r3": float(l_r3.detach()),
-            "d_dem": float(l_dem.detach()),
-            "d_bce": float(l_bce.detach()),
-        }
+        return {"f_loss": float(f_loss.detach()), "d_r3": float(l_r3.detach()), "d_dem": float(l_dem.detach()), "d_bce": float(l_bce.detach())}
 
     while d_warm_done < args.d_warmup:
         if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
@@ -566,7 +520,7 @@ def distill(args):
         save_ckpt(wait_sync=True)
         return
 
-    hist: dict[str, list[float]] = {k: [] for k in ("dmd", "gan", "anc", "sp", "spec", "nyq", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce", "ms")}
+    hist: dict[str, list[float]] = {k: [] for k in ("dmd", "gan", "anc", "spec", "nyq", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce", "ms")}
     while g_done < args.g_steps:
         if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
             stop_for_time = True
@@ -578,14 +532,14 @@ def distill(args):
             last_d = _d_step()
 
         raw = next(stream_b)
-        b = P.assemble_g2_batch(raw, dev, crop_sz=256, rng=rng_b)
+        b = P.assemble_g2_batch(raw, dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.10, gen=gen_b, crop_sz=G.WIN)
         y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
+        bs = y.shape[0]
 
         for m in (fake_net, disc_head, dem_disc, bce_head):
             for p in m.parameters():
                 p.requires_grad_(False)
 
-        # For 2-step students, alternate refining step 2 (75% of G-steps) and step 1 (25%) so both sigmas stay sharp
         use_step2 = (args.student_steps >= 2) and (g_done % 4 != 3)
         s_max = torch.full((bs,), N.SMAX, device=dev)
         x_gen, x_in_anc, sig_anc = _sample_student_train(
@@ -593,7 +547,7 @@ def distill(args):
             student_steps=(2 if use_step2 else 1), sigma_mid=args.sigma_mid, detach_first=True,
         )
 
-        # 1) Per-channel DMD2 weighted by exact decoupled JS f-distill w_JS = sigmoid(+D_bce)
+        # 1) DMD2 weighted by decoupled JS f-distill w_JS
         with torch.no_grad():
             u_dm = torch.rand(bs, generator=gen_b).to(dev)
             s_dm = torch.exp(math.log(0.4) + u_dm * (math.log(25.0) - math.log(0.4)))
@@ -608,7 +562,7 @@ def distill(args):
             dmd_tgt = (x_gen.detach() - grad_dm).detach()
         loss_dmd = 0.5 * (w_js * mask * (x_gen - dmd_tgt).pow(2)).sum() / mask.sum().clamp(min=1.0)
 
-        # 2) GroupNorm R3GAN generator loss on 4-scale features + decoded DEM gradient
+        # 2) GroupNorm R3GAN on 4-scale features + 2-scale log-compressed DEM derivatives
         with torch.no_grad():
             u_g = torch.rand(bs, generator=gen_b).to(dev)
             s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
@@ -621,19 +575,17 @@ def distill(args):
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
             _, fg_g = N.denoise_g2(fake_net, x_gen + s_g.view(bs, 1, 1, 1) * zg, s_g, csp, cv, return_feats=True)
         lf_g = disc_head([f.float() for f in fg_g])
-        h_gen = G.decode_targets_t(x_gen, b["pm"], b["ps"], spread_told=b["st"], strength_s=b["s"])
+        h_gen = G.decode_target_t(x_gen, b["sk"], b["sc"], scale_meta)
         lf_dem = dem_disc(dem_disc.dem_features(h_gen, b["sea"]))
         loss_gan = O.r3gan_g_loss(lr_g, lf_g) + 1.0 * O.r3gan_g_loss(lr_dem, lf_dem)
 
-        # 3) Clean EMA ECT anchor tether (evaluated at exact matching step & input)
+        # 3) Clean EMA ECT anchor tether
         with torch.no_grad():
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
                 x_anc = N.denoise_g2(run_anc, x_in_anc, sig_anc, csp, cv).float()
         loss_anc = ((torch.sqrt((x_gen - x_anc).pow(2) + 0.03 ** 2) - 0.03) * mask).sum() / mask.sum().clamp(min=1.0)
 
-        # 4) Masked clean spread + 6-band spectral + Nyquist 0.48-1.0 km sharpness + overlap consistency
-        clean_sp_mask = (b["st"] > 0.5) & (b["s"] < 0.05)
-        l_sp = O.spread_consistency_loss(h_gen, b["ps"], b["sea"], valid_mask=clean_sp_mask)
+        # 4) 6-band spectral + Nyquist sharpness + overlap consistency
         l_spec = O.spectral_6band_loss(h_gen, b["h"], b["sea"])
         l_nyq = O.nyquist_sharpness_loss(h_gen, b["h"], b["sea"])
         l_ov = h_gen.new_zeros(())
@@ -645,17 +597,15 @@ def distill(args):
             with torch.no_grad():
                 with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
                     xa = N.denoise_g2(run_s, za * N.SMAX, s_max, b["csp_pad"][:, :, 32:288, 32:288], cv).float()
-                ha = G.decode_targets_t(xa, b["pm_pad"][:, 32:288, 32:288], b["ps_pad"][:, 32:288, 32:288],
-                                        spread_told=b["st"], strength_s=b["s"]).detach()
+                ha = G.decode_target_t(xa, b["sk_pad"][:, 32:288, 32:288], b["sc_pad"][:, 32:288, 32:288], scale_meta).detach()
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
                 xb = N.denoise_g2(run_s, zb * N.SMAX, s_max, b["csp_pad"][:, :, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s], cv).float()
-            hb = G.decode_targets_t(xb, b["pm_pad"][:, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s],
-                                    b["ps_pad"][:, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s],
-                                    spread_told=b["st"], strength_s=b["s"])
+            hb = G.decode_target_t(xb, b["sk_pad"][:, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s],
+                                   b["sc_pad"][:, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s], scale_meta)
             l_ov = O.overlap_consistency_loss(ha, hb, dy_s, dx_s) / 50.0
 
         gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
-        loss_phys = 0.08 * l_sp + 0.10 * l_spec + 0.10 * l_nyq + 0.05 * l_ov
+        loss_phys = 0.08 * l_spec + 0.08 * l_nyq + 0.05 * l_ov
         loss_g = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + loss_phys
         assert torch.isfinite(loss_g), f"Non-finite Phase B G-loss at g={g_done}: dmd={loss_dmd} gan={loss_gan}"
 
@@ -664,34 +614,29 @@ def distill(args):
         torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
         opt_g.step()
 
-        g_done += 1
-        ema_decay = min(0.995, float(1 + g_done) / float(10 + g_done))
         with torch.no_grad():
             for pe, ps in zip(student_ema.parameters(), student.parameters()):
-                pe.lerp_(ps, 1.0 - ema_decay)
+                pe.lerp_(ps, 0.005)
 
+        g_done += 1
         hist["dmd"].append(float(loss_dmd.detach()))
         hist["gan"].append(float(loss_gan.detach()))
         hist["anc"].append(float(loss_anc.detach()))
-        hist["sp"].append(float(l_sp.detach()))
         hist["spec"].append(float(l_spec.detach()))
         hist["nyq"].append(float(l_nyq.detach()))
         hist["ov"].append(float(l_ov.detach()))
         hist["wjs_std"].append(float(w_js.std()))
-        hist["f_loss"].append(last_d["f_loss"])
-        hist["d_r3"].append(last_d["d_r3"])
-        hist["d_dem"].append(last_d["d_dem"])
-        hist["d_bce"].append(last_d["d_bce"])
+        for k in ("f_loss", "d_r3", "d_dem", "d_bce"):
+            hist[k].append(last_d.get(k, 0.0))
         hist["ms"].append((time.perf_counter() - t0) * 1e3)
 
         if g_done % args.log_every == 0 or g_done == args.g_steps or g_done <= 2:
             vram = round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev.type == "cuda" else 0.0
             rec = {
                 "phase": "phase_b", "g_step": g_done,
-                **{k: round(float(np.mean(v)), 4) for k, v in hist.items() if k != "ms"},
+                **{k: round(float(np.mean(hist[k])), 4) for k in ("dmd", "gan", "anc", "spec", "nyq", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce")},
                 "ms_gstep": round(float(np.median(hist["ms"])), 1),
-                "vram_gb": vram,
-                "elapsed_min": round((time.time() - t_global) / 60.0, 2),
+                "vram_gb": vram, "elapsed_min": round((time.time() - t_global) / 60.0, 2),
             }
             with open(out_dir / "distill.jsonl", "a") as f:
                 f.write(json.dumps(rec) + "\n")
@@ -699,11 +644,10 @@ def distill(args):
             for v in hist.values():
                 v.clear()
 
-        if args.eval_every > 0 and fixture_path is not None and fixture_path.is_file() and (g_done % args.eval_every == 0 or g_done == args.g_steps):
-            jpg_name = f"eval_g{g_done:04d}.jpg"
+        if fixture_path is not None and fixture_path.is_file() and (g_done % args.eval_every == 0 or g_done == args.g_steps):
             ev = _eval_student(
-                student_ema, dev, fixture_path, args.amp, student_steps=args.student_steps,
-                sheet_path=out_dir / jpg_name, title=f"PhaseB {args.student_steps}-step g={g_done}",
+                student_ema, dev, fixture_path, scale_meta, args.amp, student_steps=args.student_steps,
+                sheet_path=out_dir / f"eval_g{g_done:04d}.jpg", title=f"PhaseB {args.student_steps}-step g={g_done}",
             )
             with open(out_dir / "eval_distill.jsonl", "a") as f:
                 f.write(json.dumps({"phase": "phase_b", "g_step": g_done, **ev}) + "\n")
@@ -712,42 +656,42 @@ def distill(args):
                 best_score = ev["score"]
                 _atomic_save({"ema": student_ema.state_dict(), "g_step": g_done, "score": best_score, "meta": meta}, out_dir / "best.pt")
                 print(f"  [NEW BEST] g={g_done} score={best_score}", flush=True)
-            student.train()
             if sync_dir is not None:
-                sync_async(out_dir, sync_dir, (jpg_name, "best.pt", "eval_distill.jsonl"), wait=False)
+                sync_async(out_dir, sync_dir, (f"eval_g{g_done:04d}.jpg", "best.pt", "eval_distill.jsonl"), wait=False)
 
         if args.save_every > 0 and (g_done % args.save_every == 0 or g_done == args.g_steps):
             save_ckpt(wait_sync=False)
 
     save_ckpt(wait_sync=True)
-    print(f"g2_distill finished in {(time.time() - t_global) / 60.0:.2f} min (g_done={g_done}, best_score={best_score})", flush=True)
+    print(f"g2_distill finished in {(time.time() - t_global) / 60.0:.2f} min (ect={ect_done}, g={g_done}, best={best_score})", flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--teacher-ckpt", required=True)
     ap.add_argument("--guide-ckpt", default="")
-    ap.add_argument("--teacher-guide", type=float, default=1.0)
-    ap.add_argument("--teacher-apg-eta", type=float, default=0.25)
-    ap.add_argument("--student-steps", type=int, choices=(1, 2), default=2)
-    ap.add_argument("--sigma-mid", type=float, default=N.SIGMA_MID_2STEP)
+    ap.add_argument("--teacher-guide", type=float, default=1.35)
+    ap.add_argument("--teacher-apg-eta", type=float, default=1.0)
     ap.add_argument("--pack", required=True)
     ap.add_argument("--fixture", default="")
     ap.add_argument("--out", required=True)
     ap.add_argument("--sync-dir", default="")
+    ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
+    ap.add_argument("--sigma-mid", type=float, default=N.SIGMA_MID_2STEP)
     ap.add_argument("--ect-steps", type=int, default=3000)
     ap.add_argument("--bs-ect", type=int, default=32)
-    ap.add_argument("--d-warmup", type=int, default=150)
-    ap.add_argument("--g-steps", type=int, default=3000)
+    ap.add_argument("--d-warmup", type=int, default=200)
+    ap.add_argument("--g-steps", type=int, default=2500)
     ap.add_argument("--ttur", type=int, default=5)
     ap.add_argument("--bs-b", type=int, default=16)
+    ap.add_argument("--lr-ect", type=float, default=1e-4)
+    ap.add_argument("--lr-g", type=float, default=1e-4)
+    ap.add_argument("--lr-fake", type=float, default=2e-4)
+    ap.add_argument("--lr-disc", type=float, default=2e-4)
+    ap.add_argument("--w-gan", type=float, default=0.03)
+    ap.add_argument("--w-anc", type=float, default=0.04)
     ap.add_argument("--family-share", type=float, default=0.65)
-    ap.add_argument("--clean-share", type=float, default=0.75)
-    ap.add_argument("--ect-lr", type=float, default=1e-4)
-    ap.add_argument("--g-lr", type=float, default=5e-5)
-    ap.add_argument("--d-lr", type=float, default=2e-4)
-    ap.add_argument("--w-gan", type=float, default=0.02)
-    ap.add_argument("--w-anc", type=float, default=0.05)
+    ap.add_argument("--blur-prob", type=float, default=0.30)
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--save-every", type=int, default=500)
@@ -756,10 +700,9 @@ def main():
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--max-minutes", type=float, default=0.0)
-    ap.add_argument("--seed", type=int, default=777)
+    ap.add_argument("--seed", type=int, default=101)
     ap.add_argument("--dry-run", action="store_true")
-    a = ap.parse_args()
-    distill(a)
+    distill(ap.parse_args())
 
 
 if __name__ == "__main__":

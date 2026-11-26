@@ -90,33 +90,32 @@ class BakedG2Step(torch.nn.Module):
         return self.c_skip * x0 + self.c_out * out
 
 
-def _real_earth_parity_check(mod: BakedG2Step, ml, oname: str, fixture_path: Path) -> dict:
+def _real_earth_parity_check(mod: BakedG2Step, ml, oname: str, fixture_path: Path,
+                             scale_meta: dict | None = None) -> dict:
     """Measure Core ML FP16 vs PyTorch FP32 parity on real held-out Alps and Grand Canyon terrain."""
     z = np.load(fixture_path, allow_pickle=True)
     metas = {m["name"]: m for m in json.loads(str(z["meta"].item()))}
+    sm = {**G.DEFAULT_SCALE_META, **(scale_meta or {})}
     out = {}
     for name in ("alps_bernese", "co_grand_canyon"):
         m = metas[name]
         i = m["idx"]
-        h448 = z[f"h448_{i}"]
-        pm_c, ps_c = G.detrended_spread_240_to_plan(h448)
-        sea_c = G.reconstruct_sea_plan_np(h448, z[f"sea56_{i}"])
-        pm_f = G.up_plan_np(pm_c).astype(np.float32)
-        ps_f = G.upsample_spread_np(ps_c).astype(np.float32)
-        oc_f = G.upsample_mask_np(sea_c).astype(np.float32)
-        csp_f = G.build_cond_sp_np(pm_f, ps_f, oc_f, strength_s=0.0, spread_told=1.0)
-        i0 = 96
+        h320 = z[f"h448_{i}"][64:384, 64:384]
+        c960 = G.coarse_mean_960(h320)
+        sea_c = G.reconstruct_sea_plan_np(z[f"h448_{i}"], z[f"sea56_{i}"])[16:96, 16:96]
+        sk_f, sc_f, csp_f = N.prepare_canvas_cond(c960, sea_c, sm, blur_s=0.0, drain_keep=True)
+        i0 = G.PAD_MARGIN
         csp = csp_f[:, i0:i0 + 256, i0:i0 + 256]
         fi = G.FAMILIES.index(G.norm_family(m["family"]))
-        cv = G.build_cond_vec_np(fi, True, 0.0, True)[None].astype(np.float32)
-        noise = G.world_noise(100 + i, i0, i0, 256, 256, G.OUT_CH)
+        cv = G.build_cond_vec_np(fi, True, 0.0, False)[None].astype(np.float32)
+        noise = G.world_noise(100 + i, 96, 96, 256, 256, G.OUT_CH)
         x_np = np.concatenate([noise, csp], axis=0)[None].astype(np.float32)
         with torch.no_grad():
             ref = mod(torch.from_numpy(x_np), torch.from_numpy(cv)).numpy()[0]
         got = np.asarray(ml.predict({"x": x_np.astype(np.float16), "cond_vec": cv.astype(np.float16)})[oname], np.float32)[0]
         rel = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
-        h_ref = G.decode_targets_np(ref, pm_f[i0:i0 + 256, i0:i0 + 256], ps_f[i0:i0 + 256, i0:i0 + 256], True, 1.0, 0.0)
-        h_got = G.decode_targets_np(got, pm_f[i0:i0 + 256, i0:i0 + 256], ps_f[i0:i0 + 256, i0:i0 + 256], True, 1.0, 0.0)
+        h_ref = G.decode_target_np(ref, sk_f[i0:i0 + 256, i0:i0 + 256], sc_f[i0:i0 + 256, i0:i0 + 256], sm)
+        h_got = G.decode_target_np(got, sk_f[i0:i0 + 256, i0:i0 + 256], sc_f[i0:i0 + 256, i0:i0 + 256], sm)
         diff = np.abs(h_got - h_ref)
         out[name] = {
             "y_rel_rms": round(rel, 5),
@@ -128,7 +127,7 @@ def _real_earth_parity_check(mod: BakedG2Step, ml, oname: str, fixture_path: Pat
 
 def export_coreml_ane(net: torch.nn.Module, hw: int, out_dir: Path, stem: str = "g2_ane_s1",
                       sigma: float = N.SMAX, unit_noise_input: bool = True, quant: str = "none",
-                      fixture_path: Path | None = None) -> dict:
+                      fixture_path: Path | None = None, scale_meta: dict | None = None) -> dict:
     """Export BakedG2Step to Core ML float16 mlprogram, verify 100% ANE placement, parity & latency."""
     import coremltools as ct
 
@@ -192,7 +191,7 @@ def export_coreml_ane(net: torch.nn.Module, hw: int, out_dir: Path, stem: str = 
 
         real_earth = {}
         if fixture_path is not None and fixture_path.is_file() and hw == 256 and unit_noise_input:
-            real_earth = _real_earth_parity_check(mod, ml, oname, fixture_path)
+            real_earth = _real_earth_parity_check(mod, ml, oname, fixture_path, scale_meta=scale_meta)
 
         dst = out_dir / f"{stem}.mlmodelc"
         if dst.exists():
@@ -338,11 +337,12 @@ def export_checkpoint(ckpt_path: Path, out_dir: Path, stem: str = "g2", hw: int 
     out_dir.mkdir(parents=True, exist_ok=True)
     net, ck_info = N.load_g2_from_ckpt(ckpt_path, "cpu")
     meta = ck_info["meta"]
+    scale_meta = N.extract_scale_meta(meta)
     steps = int(meta.get("student_steps", 1))
     sigma_mid = float(meta.get("sigma_mid", N.SIGMA_MID_2STEP))
 
     ane_s1 = export_coreml_ane(net, hw=hw, out_dir=out_dir, stem=f"{stem}_s1_ane", sigma=N.SMAX,
-                               unit_noise_input=True, quant=quant, fixture_path=fixture_path)
+                               unit_noise_input=True, quant=quant, fixture_path=fixture_path, scale_meta=scale_meta)
     ane_s2 = None
     if steps >= 2:
         ane_s2 = export_coreml_ane(net, hw=hw, out_dir=out_dir, stem=f"{stem}_s2_ane", sigma=sigma_mid,

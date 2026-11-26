@@ -502,11 +502,26 @@ def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray) -> 
     hs_full = _hillshade_corr(d, t, sea_mask, slice(16, -16))
     hs_7km = _hillshade_corr(d, t, sea_mask, slice(112, 144))
 
+    # Flat-floor |Laplacian| ratio on Truth's flat basins/mesas/valleys (slope < 2 deg & |lap| < 5 m)
+    sl_t_full = _slope_deg(t)[sl, sl]
+    lp_t_full = np.abs(ndimage.laplace(t))[sl, sl]
+    lp_d_full = np.abs(ndimage.laplace(d))[sl, sl]
+    flat_m = land & (sl_t_full < 2.0) & (lp_t_full < 5.0)
+    if flat_m.sum() < 50 and land.sum() >= 100:
+        flat_m = land & (sl_t_full <= np.percentile(sl_t_full[land], 20))
+    if flat_m.sum() >= 20:
+        flat_lap_t = float(lp_t_full[flat_m].mean())
+        flat_lap_d = float(lp_d_full[flat_m].mean())
+        flat_lap_ratio = round(flat_lap_d / max(flat_lap_t, 0.25), 4)
+    else:
+        flat_lap_ratio = 1.0
+
     return {
         "hypsometry_w1_m": round(hyp_w1, 2),
         "plan_mean_drift_m": drift_m,
         "hs_corr": hs_full,
         "hs_corr_7km": hs_7km,
+        "flat_lap_ratio": flat_lap_ratio,
         "hp_ratio": round(hp_ratio, 4),
         "band0_ratio": b_ratios[0],
         **psd_fft,
@@ -566,6 +581,7 @@ def _aggregate_group(scores: list[dict], drawn_feats: list[np.ndarray], truth_fe
         "plan_mean_drift_med_m": round(float(np.median([s["plan_mean_drift_m"] for s in scores])), 2),
         "hs_corr_med": round(float(np.median([s["hs_corr"] for s in scores])), 4),
         "hs_corr_7km_med": round(float(np.median([s["hs_corr_7km"] for s in scores])), 4),
+        "flat_lap_ratio_med": round(float(np.median([s["flat_lap_ratio"] for s in scores])), 4),
         "hp_ratio_med": round(float(np.median(hps)), 4),
         "hp_within_20": f"{sum(0.8 <= v <= 1.2 for v in hps)}/{len(hps)}",
         "band0_ratio_med": round(float(np.median(b0s)), 4),
@@ -904,7 +920,7 @@ def draw_fbm(pm_c: np.ndarray, ps_c: np.ndarray, sea_c: np.ndarray, out_n: int =
              crop_c0: int | None = None, seed: int = 11, **kwargs) -> np.ndarray:
     """Cubic B-spline + spread-scaled 1/f^beta multi-octave Gaussian fBm calibrated to match detrended spread."""
     up = G.up_plan_np(pm_c)
-    sp = G.upsample_spread_np(ps_c)
+    sp = np.maximum(ndimage.gaussian_filter(G.upsample_bilinear_np(ps_c), 1.0, mode="mirror"), 1.0)
     oc = G.upsample_mask_np(sea_c)
     H = up.shape[0]
     rng = np.random.default_rng(seed)
@@ -942,42 +958,61 @@ def _score_buyer_single(drawn: np.ndarray) -> dict:
     }
 
 
-def _make_g2_drawer(net, dev: torch.device, steps: int = 1, guide: float = 1.0,
-                    guide_net=None, apg_eta: float = 1.0, amp: bool = False):
+def _make_g2_drawer(net, dev: torch.device, scale_meta: dict | None = None, steps: int = 1,
+                    guide: float = 1.0, guide_net=None, apg_eta: float = 1.0, amp: bool = False):
     import g2_net as N
+    sm = {**G.DEFAULT_SCALE_META, **(scale_meta or {})}
 
-    def draw_padded(pm_c: np.ndarray, ps_c: np.ndarray, sea_c: np.ndarray, out_n: int = 256,
+    def draw_padded(pm_c: np.ndarray, sea_c: np.ndarray, out_n: int = 256,
                     crop_c0: int | None = None, seed: int = 11, fam_idx: int = -1,
-                    strength_s: float = 0.0, spread_told: bool = True) -> np.ndarray:
-        pm_f = G.up_plan_np(pm_c).astype(np.float32)
-        ps_f = G.upsample_spread_np(ps_c).astype(np.float32)
-        oc_f = G.upsample_mask_np(sea_c).astype(np.float32)
-        csp_f = G.build_cond_sp_np(pm_f, ps_f, oc_f, strength_s=strength_s, spread_told=(1.0 if spread_told else 0.0))
+                    amount: float = 0.0, amount_keep: bool = False,
+                    blur_s: float = 0.0, drain_keep: bool = True, apply_blur: bool = False) -> np.ndarray:
+        """Match training 80x80 coarse box (PAD_MARGIN=32 px) bit-for-bit before cropping out_n x out_n."""
         c0 = (96 // G.COARSE_FACTOR) if crop_c0 is None else crop_c0
-        i0 = c0 * G.COARSE_FACTOR
-        csp = torch.from_numpy(csp_f[:, i0:i0 + out_n, i0:i0 + out_n])[None].to(dev)
-        cv = torch.from_numpy(G.build_cond_vec_np(fam_idx, fam_idx >= 0, strength_s, spread_told))[None].to(dev)
-        z = torch.from_numpy(G.world_noise(seed, i0, i0, out_n, out_n, G.OUT_CH))[None].to(dev)
+        c_out = out_n // G.COARSE_FACTOR
+        c_pad = G.PAD_MARGIN // G.COARSE_FACTOR  # 8 coarse cells = 32 px
+        mh, mw = pm_c.shape
+        if c0 >= c_pad and (c0 + c_out + c_pad) <= mh and (c0 + c_out + c_pad) <= mw:
+            b0 = c0 - c_pad
+            b1 = c0 + c_out + c_pad
+            pm_box = pm_c[b0:b1, b0:b1]
+            sea_box = sea_c[b0:b1, b0:b1]
+            local_i0 = G.PAD_MARGIN
+        else:
+            pm_box = pm_c
+            sea_box = sea_c
+            local_i0 = c0 * G.COARSE_FACTOR
+
+        sk_f, sc_f, csp_f = N.prepare_canvas_cond(
+            pm_box, sea_box, sm, blur_s=blur_s, drain_keep=drain_keep, apply_blur=apply_blur,
+        )
+        i0_world = c0 * G.COARSE_FACTOR
+        csp = torch.from_numpy(csp_f[:, local_i0:local_i0 + out_n, local_i0:local_i0 + out_n])[None].to(dev)
+        cv = torch.from_numpy(G.build_cond_vec_np(fam_idx, fam_idx >= 0, amount, amount_keep))[None].to(dev)
+        z = torch.from_numpy(G.world_noise(seed, i0_world, i0_world, out_n, out_n, G.OUT_CH))[None].to(dev)
         y = N.sample_g2(net, csp, cv, steps=steps, noise=z, guide=guide, guide_net=guide_net,
                         apg_eta=apg_eta, amp=amp)[0].cpu().numpy()
-        return G.decode_targets_np(
-            y, pm_f[i0:i0 + out_n, i0:i0 + out_n], ps_f[i0:i0 + out_n, i0:i0 + out_n],
-            spread_told=spread_told, strength_s=strength_s,
+        return G.decode_target_np(
+            y,
+            sk_f[local_i0:local_i0 + out_n, local_i0:local_i0 + out_n],
+            sc_f[local_i0:local_i0 + out_n, local_i0:local_i0 + out_n],
+            scale_meta=sm,
         ).astype(np.float32)
 
-    def draw_tile_fn(pm_t, ps_t, oc_t, z_t, strength_s=0.0, spread_told=True, dial_mult=1.0, fam_idx=-1):
-        csp = torch.from_numpy(G.build_cond_sp_np(pm_t, ps_t, oc_t, strength_s, 1.0 if spread_told else 0.0))[None].to(dev)
-        cv = torch.from_numpy(G.build_cond_vec_np(fam_idx, fam_idx >= 0, strength_s, spread_told))[None].to(dev)
+    def draw_tile_fn(sk_t, sc_t, csp_t, z_t, fam_idx=-1, amount=0.0, amount_keep=False):
+        csp = torch.from_numpy(csp_t)[None].to(dev)
+        cv = torch.from_numpy(G.build_cond_vec_np(fam_idx, fam_idx >= 0, amount, amount_keep))[None].to(dev)
         y = N.sample_g2(net, csp, cv, steps=steps, noise=torch.from_numpy(z_t)[None].to(dev),
                         guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)[0].cpu().numpy()
-        return G.decode_targets_np(y, pm_t, ps_t, spread_told=spread_told, dial_mult=dial_mult, strength_s=strength_s)
+        return G.decode_target_np(y, sk_t, sc_t, scale_meta=sm)
 
     return draw_padded, draw_tile_fn
 
 
 # ---- Evaluation runner ----
 
-def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g2_steps: int = 1,
+def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
+                   g2_scale_meta: dict | None = None, g2_steps: int = 1,
                    g2_guide: float = 1.0, g2_guide_net=None, g2_apg_eta: float = 1.0, amp: bool = False,
                    fixture_path: Path | str = FIX_PATH, skip_lv30: bool = False,
                    return_buyer_vis: bool = False):
@@ -993,7 +1028,8 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
         assert g2_net is not None, "g2_net required for mode='g2'"
         g2_dev = g2_dev or next(g2_net.parameters()).device
         g2_draw_pad, g2_draw_tile = _make_g2_drawer(
-            g2_net, g2_dev, steps=g2_steps, guide=g2_guide, guide_net=g2_guide_net, apg_eta=g2_apg_eta, amp=amp
+            g2_net, g2_dev, scale_meta=g2_scale_meta, steps=g2_steps,
+            guide=g2_guide, guide_net=g2_guide_net, apg_eta=g2_apg_eta, amp=amp,
         )
 
     scores_le60, scores_le60_nk, scores_gt60, scores_lid, scores_coast = [], [], [], [], []
@@ -1006,7 +1042,7 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
     for m in metas:
         idx = m["idx"]
         if mode == "ref_fork240" and m["gt60"]:
-            continue   # fork240 was trained <= 60 deg only
+            continue
 
         truth = z[f"truth240_{idx}"].astype(np.float64)
         sea = z[f"sea240_{idx}"].astype(np.float64)
@@ -1022,7 +1058,7 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
         elif mode == "ref_fork240":
             drawn = fork_ref.draw_256(z[f"h448_{idx}"], m["lat"], m["lon"], family=m["family"], seed=11)
         elif mode == "g2":
-            drawn = g2_draw_pad(pm_c, ps_c, s_c, out_n=256, crop_c0=c0_448, seed=100 + idx, fam_idx=fi)
+            drawn = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=100 + idx, fam_idx=fi)
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
@@ -1073,23 +1109,20 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
     # Seam & order probe on Alps 384x384 (272x272 valid interior)
     c0_448 = 96 // G.COARSE_FACTOR
     c0_seam = G.HALO // G.COARSE_FACTOR
-    c0_dial = 64 // G.COARSE_FACTOR
     sp_pad = max(2, 16 // G.COARSE_FACTOR)
     seam_res = {}
     if mode in ("baseline_cubic", "baseline_fbm", "g2"):
         spm, sps, ss = _plan_from_h(z["seam_truth384"], z["seam_sea48"])
         if mode == "g2":
             import g2_net as N
-            pm384 = G.up_plan_np(spm).astype(np.float32)
-            ps384 = G.upsample_spread_np(sps).astype(np.float32)
-            oc384 = G.upsample_mask_np(ss).astype(np.float32)
+            sk384, sc384, csp384 = N.prepare_canvas_cond(spm, ss, g2_scale_meta, blur_s=0.0, drain_keep=True)
             fi_alps = G.FAMILIES.index("glacial")
             if g2_steps == 2 and g2_guide == 1.0 and g2_guide_net is None:
-                fwd_f = N.tile_stitch_g2_2step(g2_net, g2_dev, pm384, ps384, oc384, seed=77, fam_idx=fi_alps, reverse_order=False, amp=amp)
-                rev_f = N.tile_stitch_g2_2step(g2_net, g2_dev, pm384, ps384, oc384, seed=77, fam_idx=fi_alps, reverse_order=True, amp=amp)
+                fwd_f = N.tile_stitch_g2_2step(g2_net, g2_dev, sk384, sc384, csp384, g2_scale_meta, seed=77, fam_idx=fi_alps, reverse_order=False, amp=amp)
+                rev_f = N.tile_stitch_g2_2step(g2_net, g2_dev, sk384, sc384, csp384, g2_scale_meta, seed=77, fam_idx=fi_alps, reverse_order=True, amp=amp)
             else:
-                fwd_f = N.tile_stitch_g2(g2_draw_tile, pm384, ps384, oc384, seed=77, fam_idx=fi_alps, reverse_order=False)
-                rev_f = N.tile_stitch_g2(g2_draw_tile, pm384, ps384, oc384, seed=77, fam_idx=fi_alps, reverse_order=True)
+                fwd_f = N.tile_stitch_g2(g2_draw_tile, sk384, sc384, csp384, seed=77, fam_idx=fi_alps, reverse_order=False)
+                rev_f = N.tile_stitch_g2(g2_draw_tile, sk384, sc384, csp384, seed=77, fam_idx=fi_alps, reverse_order=True)
             fwd = fwd_f[G.HALO:384 - G.HALO, G.HALO:384 - G.HALO]
             rev = rev_f[G.HALO:384 - G.HALO, G.HALO:384 - G.HALO]
         else:
@@ -1109,86 +1142,79 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
             "order_error_max_m": float(np.abs(fwd - rev).max()),
         }
 
-    # Dial probe on smooth blockout across DIAL_SPREADS
-    dial_res = {}
-    if mode in ("baseline_cubic", "baseline_fbm", "g2"):
-        d_pm = z["dial_plan_mean48"]
-        if d_pm.shape[0] != 384 // G.COARSE_FACTOR:
-            yy, xx = np.mgrid[0:384, 0:384].astype(np.float64) * (G.DX / 1000.0)
-            dial_h = 300.0 + 700.0 * np.exp(-((xx - 46.0) ** 2 + (yy - 46.0) ** 2) / (2.0 * 18.0 ** 2)) + 200.0 * np.sin(xx * 0.08) * np.cos(yy * 0.08)
-            d_pm, _ = G.detrended_spread_240_to_plan(dial_h)
-            d_pm = d_pm.astype(np.float32)
-        d_sea = np.zeros_like(d_pm)
-        s_out = []
-        for s_in in DIAL_SPREADS:
-            ps_const = np.full_like(d_pm, float(s_in))
-            if mode == "g2":
-                out = g2_draw_pad(d_pm, ps_const, d_sea, out_n=256, crop_c0=c0_dial, seed=99)
-            else:
-                fn = draw_cubic if mode == "baseline_cubic" else draw_fbm
-                out = fn(d_pm, ps_const, d_sea, out_n=256, crop_c0=c0_dial, seed=99)
-            _, sp_out = G.detrended_spread_240_to_plan(out)
-            s_out.append(round(float(np.median(sp_out[sp_pad:-sp_pad, sp_pad:-sp_pad])), 2))
-        monotonic = all(s_out[i + 1] > s_out[i] for i in range(len(s_out) - 1))
-        log_slope = float(np.polyfit(np.log(DIAL_SPREADS), np.log(np.maximum(s_out, 0.1)), 1)[0])
-        dial_res = {"s_in": list(DIAL_SPREADS), "s_out_med": s_out, "monotonic": monotonic, "log_slope": round(log_slope, 3)}
-
-    # Sketch strength probe & untold-spread probe (G2 only)
-    sketch_res, untold_res = {}, {}
+    # Relief dial probe (`amount` sweep), `blur_s` probe, `drain_drop` probe, and `family_swap` (G2)
+    dial_res, blur_res, drain_drop_res, family_swap_res, sw_outs = {}, {}, {}, {}, {}
     if mode == "g2":
-        probe_names = ("co_grand_canyon", "alps_bernese", "karst_guilin", "andes_cordillera")
         by_name = {m["name"]: m for m in metas}
-        dev_by_s, hp_by_s = {0.0: [], 0.4: [], 0.8: []}, {0.0: [], 0.4: [], 0.8: []}
-        blur_sig = 1.5 * (8.0 / float(G.COARSE_FACTOR))
+        probe_names = ("co_grand_canyon", "alps_bernese", "karst_guilin", "andes_cordillera")
+
+        # 1) Relief dial probe: sweep amount in [-0.75, -0.35, 0.0, +0.35, +0.75] (exact lv30 dial test)
+        am_vals = (-0.75, -0.35, 0.0, 0.35, 0.75)
+        hp_by_am = {av: [] for av in am_vals}
         for pname in probe_names:
-            m = by_name[pname]
-            idx = m["idx"]
-            pm_c, ps_c, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
-            pm_blur = ndimage.gaussian_filter(pm_c.astype(np.float64), blur_sig, mode="nearest").astype(np.float32)
+            m = by_name[pname]; idx = m["idx"]
+            pm_c, _, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
             truth = z[f"truth240_{idx}"].astype(np.float64)
             sea = z[f"sea240_{idx}"].astype(np.float64)
-            up_blur = G.up_plan_np(pm_blur)[96:352, 96:352]
             fi = G.FAMILIES.index(G.norm_family(m["family"]))
-            for sv in (0.0, 0.4, 0.8):
-                out = g2_draw_pad(pm_blur, ps_c, s_c, out_n=256, crop_c0=c0_448, seed=200 + idx, fam_idx=fi, strength_s=sv, spread_told=True)
-                dev_by_s[sv].append(float(np.sqrt(np.mean((out - up_blur) ** 2))))
-                hp_by_s[sv].append(score_window(out, truth, sea)["hp_ratio"])
-        sketch_res = {
-            "s_vals": [0.0, 0.4, 0.8],
-            "plan_dev_rms_m": [round(float(np.median(dev_by_s[sv])), 2) for sv in (0.0, 0.4, 0.8)],
-            "hp_ratio_med": [round(float(np.median(hp_by_s[sv])), 4) for sv in (0.0, 0.4, 0.8)],
-        }
-        u_hps, u_b0s, u_sfd, u_sft = [], [], [], []
-        for pname in sorted(LV30_PICK):
-            m = by_name[pname]
-            idx = m["idx"]
-            fi = G.FAMILIES.index(G.norm_family(m["family"]))
-            pm_c, ps_c, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
-            out = g2_draw_pad(pm_c, ps_c, s_c, out_n=256, crop_c0=c0_448, seed=300 + idx, fam_idx=fi, strength_s=0.0, spread_told=False)
-            sea_u = z[f"sea240_{idx}"].astype(np.float64)
-            tr_u = z[f"truth240_{idx}"].astype(np.float64)
-            sc_u = score_window(out, tr_u, sea_u)
-            u_hps.append(sc_u["hp_ratio"])
-            u_b0s.append(sc_u["band0_ratio"])
-            sd_u, st_u = _struct_feats_240(out, sea_u), _struct_feats_240(tr_u, sea_u)
-            if len(sd_u) and len(st_u):
-                u_sfd.append(sd_u); u_sft.append(st_u)
-        untold_res = {
-            "n_windows": len(u_hps),
-            "hp_ratio_med": round(float(np.median(u_hps)), 4),
-            "band0_ratio_med": round(float(np.median(u_b0s)), 4),
-            "struct_kid": round(_kid_poly(np.vstack(u_sfd), np.vstack(u_sft)), 5) if u_sfd else None,
+            for av in am_vals:
+                out = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=200 + idx, fam_idx=fi, amount=av, amount_keep=True)
+                hp_by_am[av].append(score_window(out, truth, sea)["hp_ratio"])
+        hp_meds = [round(float(np.median(hp_by_am[av])), 4) for av in am_vals]
+        dial_res = {
+            "amount_vals": list(am_vals),
+            "hp_ratio_med": hp_meds,
+            "monotonic": all(hp_meds[i + 1] > hp_meds[i] for i in range(len(hp_meds) - 1)),
         }
 
-        # Family-swap probe on identical plan (spread_told=False, s=0.0) across 4 distinct landforms
+        # 2) Blur-compensation probe (blur_s = 0.65 on blurred 960 m inputs, matching G1 / soft blockout handoff)
+        bl_hp, bl_b0, bl_flat = [], [], []
+        for pname in probe_names:
+            m = by_name[pname]; idx = m["idx"]
+            pm_c, _, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
+            truth = z[f"truth240_{idx}"].astype(np.float64)
+            sea = z[f"sea240_{idx}"].astype(np.float64)
+            fi = G.FAMILIES.index(G.norm_family(m["family"]))
+            out = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=250 + idx, fam_idx=fi, blur_s=0.65, apply_blur=True)
+            sc_b = score_window(out, truth, sea)
+            bl_hp.append(sc_b["hp_ratio"])
+            bl_b0.append(sc_b["band0_ratio"])
+            bl_flat.append(sc_b["flat_lap_ratio"])
+        blur_res = {
+            "blur_s": 0.65,
+            "hp_ratio_med": round(float(np.median(bl_hp)), 4),
+            "band0_ratio_med": round(float(np.median(bl_b0)), 4),
+            "flat_lap_ratio_med": round(float(np.median(bl_flat)), 4),
+        }
+
+        # 3) Drainage-dropped probe (drain_keep=False, verifying standalone / blockout inference stays crisp)
+        dd_hp, dd_b0, dd_flat = [], [], []
+        for pname in sorted(LV30_PICK):
+            m = by_name[pname]; idx = m["idx"]
+            pm_c, _, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
+            truth = z[f"truth240_{idx}"].astype(np.float64)
+            sea = z[f"sea240_{idx}"].astype(np.float64)
+            fi = G.FAMILIES.index(G.norm_family(m["family"]))
+            out = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=300 + idx, fam_idx=fi, drain_keep=False)
+            sc_d = score_window(out, truth, sea)
+            dd_hp.append(sc_d["hp_ratio"])
+            dd_b0.append(sc_d["band0_ratio"])
+            dd_flat.append(sc_d["flat_lap_ratio"])
+        drain_drop_res = {
+            "n_windows": len(dd_hp),
+            "hp_ratio_med": round(float(np.median(dd_hp)), 4),
+            "band0_ratio_med": round(float(np.median(dd_b0)), 4),
+            "flat_lap_ratio_med": round(float(np.median(dd_flat)), 4),
+        }
+
+        # 4) Family-swap probe on Grand Canyon across 4 distinct landforms
         swap_fams = ("canyon", "glacial", "karst", "plains")
-        m_sw = by_name["co_grand_canyon"]
-        idx_sw = m_sw["idx"]
-        pm_sw, ps_sw, s_sw = _plan_from_h(z[f"h448_{idx_sw}"], z[f"sea56_{idx_sw}"])
-        sw_outs, sw_spreads = {}, {}
+        m_sw = by_name["co_grand_canyon"]; idx_sw = m_sw["idx"]
+        pm_sw, _, s_sw = _plan_from_h(z[f"h448_{idx_sw}"], z[f"sea56_{idx_sw}"])
+        sw_spreads = {}
         for fn in swap_fams:
             fi = G.FAMILIES.index(fn)
-            sw_h = g2_draw_pad(pm_sw, ps_sw, s_sw, out_n=256, crop_c0=c0_448, seed=555, fam_idx=fi, strength_s=0.0, spread_told=False)
+            sw_h = g2_draw_pad(pm_sw, s_sw, out_n=256, crop_c0=c0_448, seed=555, fam_idx=fi)
             sw_outs[fn] = sw_h.astype(np.float32)
             _, sp_sw = G.detrended_spread_240_to_plan(sw_h)
             sw_spreads[fn] = round(float(np.median(sp_sw[sp_pad:-sp_pad, sp_pad:-sp_pad])), 2)
@@ -1199,20 +1225,17 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
                 db = sw_outs[swap_fams[b_i]][16:-16, 16:-16]
                 pair_rms.append(float(np.sqrt(np.mean((da - db) ** 2))))
         family_swap_res = {
-            "site": "co_grand_canyon_untold",
+            "site": "co_grand_canyon",
             "families": list(swap_fams),
             "pairwise_rms_med_m": round(float(np.median(pair_rms)), 2),
             "spread_med_m": sw_spreads,
         }
-    else:
-        family_swap_res, sw_outs = {}, {}
 
-    # Buyer-style map probe (blockout, noise, azgaar, sketch)
+    # Buyer-style map probe (blockout, noise, azgaar, sketch; rendered with blur_s=0.65, drain_keep=False)
     buyer_res, buyer_vis = {}, {}
-    min_sp = 18.0 if G.COARSE_FACTOR == 4 else 25.0
     for bname in ("buyer_blockout", "buyer_noise", "buyer_azgaar", "buyer_sketch"):
         bpm, bps_raw, bsea = _plan_from_h(z[f"{bname}_h448"])
-        bps = np.maximum(bps_raw, min_sp).astype(np.float32)  # realistic mountain spread when smooth
+        bps = np.maximum(bps_raw, 18.0).astype(np.float32)
         if mode == "baseline_cubic":
             bd = draw_cubic(bpm, bps, bsea, out_n=256, crop_c0=c0_448)
         elif mode == "baseline_fbm":
@@ -1220,8 +1243,8 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
         elif mode == "ref_fork240":
             bd = fork_ref.draw_256(z[f"{bname}_h448"], 45.0, 8.0, family="glacial", seed=11)
         elif mode == "g2":
-            sv = 0.7 if bname in ("buyer_blockout", "buyer_azgaar", "buyer_sketch") else 0.6
-            bd = g2_draw_pad(bpm, bps, bsea, out_n=256, crop_c0=c0_448, seed=400, fam_idx=-1, strength_s=sv, spread_told=True)
+            bd = g2_draw_pad(bpm, bsea, out_n=256, crop_c0=c0_448, seed=400, fam_idx=-1,
+                             amount=0.5, amount_keep=True, blur_s=0.65, drain_keep=False)
         buyer_res[bname] = _score_buyer_single(bd)
         buyer_vis[bname] = bd.astype(np.float32)
     for fn, arr in sw_outs.items():
@@ -1253,8 +1276,8 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None, g
         "coastal": _aggregate_group(scores_coast, fd_c, ft_c, sfd_c, sft_c),
         "seam": seam_res,
         "dial_probe": dial_res,
-        "sketch_probe": sketch_res,
-        "untold_spread_probe": untold_res,
+        "blur_probe": blur_res,
+        "drain_drop_probe": drain_drop_res,
         "family_swap_probe": family_swap_res,
         "buyer_maps": buyer_res,
         "downstream_lv30": ds_lv30,
@@ -1394,10 +1417,11 @@ def main():
         assert a.g2_ckpt, "--g2-ckpt required for --run g2"
         dev = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
 
-        net, _ = N.load_g2_from_ckpt(a.g2_ckpt, dev)
+        net, info = N.load_g2_from_ckpt(a.g2_ckpt, dev)
+        sc_meta = N.extract_scale_meta(info["meta"])
         guide_net = N.load_g2_from_ckpt(a.g2_guide_ckpt, dev)[0] if a.g2_guide_ckpt else None
         rep, vis, bvis = evaluate_model(
-            "g2", g2_net=net, g2_dev=dev, g2_steps=a.g2_steps, g2_guide=a.g2_guide,
+            "g2", g2_net=net, g2_dev=dev, g2_scale_meta=sc_meta, g2_steps=a.g2_steps, g2_guide=a.g2_guide,
             g2_guide_net=guide_net, g2_apg_eta=a.g2_apg_eta, amp=a.amp,
             fixture_path=a.fixture, skip_lv30=a.skip_lv30, return_buyer_vis=True,
         )
@@ -1406,7 +1430,7 @@ def main():
         out_p.write_text(json.dumps(rep, indent=1) + "\n")
         if a.sheet:
             render_g2_sheet(a.fixture, vis, bvis, a.sheet, title=f"G2 s={a.g2_steps}")
-        print(json.dumps({k: rep[k] for k in ("mode", "below_60", "below_60_nonkarst_hydro", "above_60", "lidar_240", "coastal", "seam", "dial_probe", "sketch_probe", "untold_spread_probe", "family_swap_probe", "downstream_lv30")}, indent=1))
+        print(json.dumps({k: rep[k] for k in ("mode", "below_60", "below_60_nonkarst_hydro", "above_60", "lidar_240", "coastal", "seam", "dial_probe", "blur_probe", "drain_drop_probe", "family_swap_probe", "downstream_lv30")}, indent=1))
     elif a.run:
         OUT_EVIDENCE.mkdir(parents=True, exist_ok=True)
         rep, _ = evaluate_model(a.run, fixture_path=a.fixture, skip_lv30=a.skip_lv30)
