@@ -6,13 +6,13 @@ used in training or baked into shipped weights is recorded here with its licence
 **Clean-to-sell rule (`AGENTS.md`):** Train only on data whose licence allows commercial use. No copied non-commercial
 code (EDM2, DMD2, IMM); no Terrain Diffusion code or weights; no MERIT DEM, WorldClim, or Japan GSI in Stage G.
 
-## Stage G (G2, 240 m) — commercial-clean sources
+## Stage G (`G1` 960 m & `G2` 240 m) — commercial-clean sources
 
 | Name | Provider | Licence | Used for | Ships | Notice |
 |---|---|---|---|---|---|
-| Copernicus DEM GLO-30 (WorldDEM-30) | ESA and Airbus Defence and Space (TanDEM-X data © DLR), under the EU's Copernicus programme; AWS `copernicus-dem-30m` | Copernicus WorldDEM-30 licence: free; reproduction, distribution, modification and combination allowed, commercial use included | G2 240 m training and `exam240` ground via Pilgrim's bare-earth mosaic (`cop240_global.tif`, made by `lv30_mosaic.py` from bare-earth GLO-30 tiles) | Ships (derived) | **Mandatory**: N1 |
-| High Resolution Canopy Height Maps (CHM), global 0.00025° average | Meta and World Resources Institute (WRI), 2024; source imagery © 2016 Maxar | CC BY 4.0 (AWS Open Data registry) | Bare-earth adjustment subtracted from Copernicus GLO-30 before `cop240_global.tif` downsampling (`meta-canopy-curve-v1`) | Ships (derived) | **Mandatory** (CC BY 4.0): N2 (Meta/WRI line) |
-| ETOPO 2022 (60 arc-second surface global relief model) | NOAA NCEI | CC0 1.0 ("not subject to copyright protection in the United States"); NCEI asks for its citation | Ocean bathymetry and coastline join (`etopo_60s_surface.tif`) in G2 training and `exam240` | Ships (derived) | N3 (requested, not mandatory) |
+| Copernicus DEM GLO-30 (WorldDEM-30) | ESA and Airbus Defence and Space (TanDEM-X data © DLR), under the EU's Copernicus programme; AWS `copernicus-dem-30m` | Copernicus WorldDEM-30 licence: free; reproduction, distribution, modification and combination allowed, commercial use included | G2 240 m (`cop240_global.tif`), G1 960 m (`cop960_global_v2.tif`, 4× area-averaged from `cop240_global.tif`), and `exam240` / `exam960` ground via Pilgrim's bare-earth mosaic (`lv30_mosaic.py` from bare-earth GLO-30 tiles) | Ships (derived) | **Mandatory**: N1 |
+| High Resolution Canopy Height Maps (CHM), global 0.00025° average | Meta and World Resources Institute (WRI), 2024; source imagery © 2016 Maxar | CC BY 4.0 (AWS Open Data registry) | Bare-earth adjustment subtracted from Copernicus GLO-30 before `cop240_global.tif` / `cop960_global_v2.tif` downsampling (`meta-canopy-curve-v1`) | Ships (derived) | **Mandatory** (CC BY 4.0): N2 (Meta/WRI line) |
+| ETOPO 2022 (60 arc-second surface global relief model) | NOAA NCEI | CC0 1.0 ("not subject to copyright protection in the United States"); NCEI asks for its citation | Ocean bathymetry and coastline join (`etopo_60s_surface.tif`) in G1/G2 training and `exam960`/`exam240` | Ships (derived) | N3 (requested, not mandatory) |
 | USGS 3DEP 1/3 arc-second (~10 m) DEM | U.S. Geological Survey, National Geospatial Program | Public domain; credit requested | Downsampled to 240 m LAEA as held-out bare-earth reference windows in `exam240` only | Offline (`exam240` reference) | N3 (requested) |
 
 > **External evaluation reference only:** Terrain Diffusion's release / `fork240-models` and `skeleton-head-d8` in
@@ -51,7 +51,7 @@ flagged sources.
   outside git in Pilgrim (`build/karst-packs/`). Retain provenance before commercial release or fold cleanly into our own
   open training pipeline.
 
-> Stage G (`G2`) avoids **F1**, **F11**, and **F12** completely by training strictly on bare-earth Copernicus GLO-30 + Meta
+> Stage G (`G1` & `G2`) avoids **F1**, **F11**, and **F12** completely by training strictly on bare-earth Copernicus GLO-30 + Meta
 > CHM curve + NOAA ETOPO 2022 60s with zero climate inputs and zero Japan GSI or MERIT data.
 
 ## Notices, ready to paste

@@ -73,13 +73,13 @@ def export_g1(ckpt_path: Path | None, out_dir: Path, fixture_path: Path | None =
             import coremltools as ct
             net.set_ane_mode(True)
             mod = E2.BakedG2Step(net.eval(), sigma=N.SMAX, unit_noise_input=True).eval()
-            ml = ct.models.MLModel(cm["path"], compute_units=ct.ComputeUnit.CPU_AND_NE)
-            oname = ml.get_spec().description.output[0].name
+            ml = ct.models.CompiledMLModel(str(out_dir / "g1_ane_s1.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE)
+            oname = cm["output"]
             cm["real_earth_parity"] = _real_earth_g1_parity(mod, ml, oname, Path(fixture_path), scale_meta)
             net.set_ane_mode(False)
         rep["coreml_s1"] = cm
     if not skip_onnx:
-        rep["onnx_s1"] = E2.export_onnx_dynamic(net, out_dir=out_dir, stem="g1_s1", sigma=N.SMAX, unit_noise_input=True)
+        rep["onnx_s1"] = E2.export_onnx(net, out_dir / "g1_s1.onnx")
     (out_dir / "g1_export_report.json").write_text(json.dumps(rep, indent=2) + "\n")
     print(json.dumps(rep, indent=2), flush=True)
     return rep
