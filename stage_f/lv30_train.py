@@ -57,6 +57,8 @@ class Packs30:
         self.pool_pillars = []
         n_fam, n_coast, dropped_wins = 0, 0, 0
         for d in dirs:
+            if not ((d / "s240.npy").exists() and (d / "area240.npy").exists() and (d / "meta.json").exists()):
+                continue
             r = np.load(d / "res0.npy", mmap_mode="r")
             s = np.load(d / "s240.npy", mmap_mode="r")
             a = np.load(d / "area240.npy", mmap_mode="r")
@@ -91,7 +93,7 @@ class Packs30:
                     self.pool_cop_pair.append(pair)
                 else:
                     self.pool_cop_glob.append(pair)
-                if float(m.get("stats", {}).get("coast_frac", 0.0)) >= 0.08:
+                if float((m.get("stats") or {}).get("coast_frac", 0.0)) >= 0.08:
                     n_coast += 1
             self.cvec_base.append(cv)
             self.is_lid.append(il)

@@ -70,8 +70,19 @@ def _sample_laea_cop120_v2(
         oc = np.full((n, n), np.nan, dtype=np.float32) if want_wbm else None
         lk = np.full((n, n), np.nan, dtype=np.float32) if want_wbm else None
 
-        # Handle antimeridian wrap cleanly by clamping or splitting west/east
-        lon_ranges = [(-180.0, 180.0)] if (east - west) > 180.0 else [(max(-180.0, west - 0.15), min(180.0, east + 0.15))]
+        # Handle antimeridian & high-latitude longitude span safely without ever reading the full 360-deg strip
+        max_lat = min(84.5, max(abs(south), abs(north), abs(float(lat))))
+        dlon_est = min(45.0, (half / max(111320.0 * math.cos(math.radians(max_lat)), 10000.0)) * 1.45 + 0.5)
+        if (east - west) > 180.0:
+            lo_a, lo_b = float(lon) - dlon_est, float(lon) + dlon_est
+            if lo_a < -180.0:
+                lon_ranges = [(-180.0, min(180.0, lo_b)), (max(-180.0, lo_a + 360.0), 180.0)]
+            elif lo_b > 180.0:
+                lon_ranges = [(max(-180.0, lo_a), 180.0), (-180.0, min(180.0, lo_b - 360.0))]
+            else:
+                lon_ranges = [(max(-180.0, lo_a), min(180.0, lo_b))]
+        else:
+            lon_ranges = [(max(-180.0, west - 0.15), min(180.0, east + 0.15))]
         s_lat, n_lat = max(-60.0, south - 0.15), min(85.0, north + 0.15)
         if n_lat > s_lat:
             for lo0, lo1 in lon_ranges:
@@ -82,20 +93,18 @@ def _sample_laea_cop120_v2(
                 if c1 <= c0 or r1 <= r0:
                     continue
                 win = Window(c0, r0, c1 - c0, r1 - r0)
-                # For 7.68 km 96x96 context, downsample read moderately (~4x) to stay super fast (<15 ms) while anti-aliased!
-                out_h = min(r1 - r0, max(n * 4, 256)) if not want_wbm else (r1 - r0)
-                out_w = min(c1 - c0, max(n * 4, 256)) if not want_wbm else (c1 - c0)
-                if not want_wbm and (out_h < (r1 - r0) or out_w < (c1 - c0)):
-                    # Read integer stride / nearest? No, read full if small (<2048 px) else average after unscale
-                    if (r1 - r0) * (c1 - c0) <= 6_000_000:
-                        raw = cop_ds.read(1, window=win)
-                    else:
-                        # Subsample blockwise cleanly via rasterio out_shape (uint16 non-zero avg approx -> OK for 7.68 km outer ctx)
-                        raw = cop_ds.read(1, window=win, out_shape=(out_h, out_w), resampling=Resampling.nearest)
+                w_h, w_w = r1 - r0, c1 - c0
+                # Cap decoded window pixel count to keep RAM tiny even at 81N or 737km ctx
+                max_px = 16_000_000 if want_wbm else 2_000_000
+                if w_h * w_w > max_px:
+                    scale_f = math.sqrt(max_px / float(w_h * w_w))
+                    out_h = max(n, int(round(w_h * scale_f)))
+                    out_w = max(n, int(round(w_w * scale_f)))
+                    raw = cop_ds.read(1, window=win, out_shape=(out_h, out_w), resampling=Resampling.nearest)
                 else:
                     raw = cop_ds.read(1, window=win)
                 src_f = np.where(raw == 0, np.nan, raw.astype(np.float32) * sc + of)
-                src_tf = cop_ds.window_transform(win) * Affine.scale((c1 - c0) / src_f.shape[1], (r1 - r0) / src_f.shape[0])
+                src_tf = cop_ds.window_transform(win) * Affine.scale(w_w / src_f.shape[1], w_h / src_f.shape[0])
                 reproject(
                     source=src_f, destination=cop,
                     src_transform=src_tf, src_crs=cop_ds.crs, src_nodata=np.nan,
@@ -103,7 +112,10 @@ def _sample_laea_cop120_v2(
                     resampling=Resampling.average,
                 )
                 if want_wbm and wbm_ds is not None:
-                    wraw = wbm_ds.read(1, window=win)
+                    if raw.shape != (w_h, w_w):
+                        wraw = wbm_ds.read(1, window=win, out_shape=raw.shape, resampling=Resampling.nearest)
+                    else:
+                        wraw = wbm_ds.read(1, window=win)
                     oc_src = (wraw == 1).astype(np.float32)
                     lk_src = (wraw == 2).astype(np.float32)
                     if oc_src.any():
@@ -113,8 +125,6 @@ def _sample_laea_cop120_v2(
                             dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
                             resampling=Resampling.average,
                         )
-                    else:
-                        oc[:] = 0.0
                     if lk_src.any():
                         reproject(
                             source=lk_src, destination=lk,
@@ -122,8 +132,9 @@ def _sample_laea_cop120_v2(
                             dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
                             resampling=Resampling.average,
                         )
-                    else:
-                        lk[:] = 0.0
+        if want_wbm and wbm_ds is not None:
+            oc = np.where(np.isfinite(oc), oc, 0.0)
+            lk = np.where(np.isfinite(lk), lk, 0.0)
 
         etopo = np.full((n, n), np.nan, dtype=np.float32)
         reproject(
