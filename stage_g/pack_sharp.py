@@ -286,6 +286,55 @@ CONUS_DUNE_ANCHORS = [
     (43.75, -124.15, "sand_sea"),   # Oregon Dunes NRA, OR
 ]
 
+# Non-held CONUS sharp bare-earth canyon / mesa / badlands / sandstone rim anchors (strictly filtered outside HELD_BLOCKS + 50 km!)
+CONUS_CANYON_MESA_ANCHORS = [
+    # Idaho / Oregon / Nevada volcanic & incised plateau canyons
+    (45.55, -116.55, "canyon"),          # Hells Canyon / Snake River Gorge, ID/OR
+    (42.82, -115.68, "canyon"),          # Bruneau & Jarbidge Canyons, ID
+    (42.55, -117.15, "canyon"),          # Owyhee Canyonlands, OR/ID
+    (43.10, -117.35, "canyon"),          # Succor Creek / Leslie Gulch, OR
+    (42.60, -114.45, "canyon"),          # Twin Falls / Snake River Rim, ID
+    (44.55, -120.25, "badlands"),        # John Day / Painted Hills, OR
+    (45.65, -121.15, "canyon"),          # Columbia River Gorge / Deschutes, OR/WA
+    (47.65, -119.30, "canyon"),          # Grand Coulee / Dry Falls Scablands, WA
+    (46.70, -118.20, "canyon"),          # Palouse Falls / Channeled Scablands, WA
+    # New Mexico / Texas mesas, canyons, badlands, escarpments
+    (36.48, -105.73, "canyon"),          # Rio Grande Gorge / Taos Plateau, NM
+    (36.25, -106.65, "table_mountains"), # Chama / Abiquiu / Ghost Ranch Mesas, NM
+    (35.05, -107.90, "table_mountains"), # El Malpais / Acoma Mesa, NM
+    (33.25, -108.25, "canyon"),          # Gila Cliff Canyons, NM
+    (32.10, -104.70, "canyon"),          # Guadalupe Mountains / McKittrick Canyon, TX/NM
+    (34.95, -101.66, "canyon"),          # Palo Duro Canyon, TX
+    (34.42, -101.06, "canyon"),          # Caprock Canyons, TX
+    (29.18, -103.60, "canyon"),          # Big Bend / Santa Elena Canyon, TX
+    (29.22, -102.90, "canyon"),          # Big Bend / Boquillas Canyon, TX
+    (29.95, -101.00, "canyon"),          # Devils River / Pecos High Bridge Canyon, TX
+    # Wyoming / Montana / Colorado / South Dakota / North Dakota (strictly outside held blocks!)
+    (45.08, -108.15, "canyon"),          # Bighorn Canyon, WY/MT
+    (43.45, -108.18, "canyon"),          # Wind River Canyon, WY
+    (41.15, -109.50, "canyon"),          # Flaming Gorge North, WY
+    (44.58, -104.72, "table_mountains"), # Devils Tower / Bear Lodge, WY
+    (43.82, -102.35, "badlands"),        # Badlands NP (south of great_plains_steppe check), SD
+    (46.97, -103.45, "badlands"),        # Theodore Roosevelt Badlands, ND
+    (47.60, -103.35, "badlands"),        # Little Missouri Badlands North, ND
+    (38.58, -107.72, "canyon"),          # Black Canyon of the Gunnison, CO
+    (38.46, -105.33, "canyon"),          # Royal Gorge / Arkansas Canyon, CO
+    (37.65, -103.55, "canyon"),          # Purgatoire River Canyon / Comanche, CO
+    (40.95, -103.90, "table_mountains"), # Pawnee Buttes, CO
+    # Arizona / Nevada / California arid canyons, sandstone fins, deep gorges (outside Colorado Plateau!)
+    (33.80, -110.50, "canyon"),          # Salt River Canyon, AZ
+    (32.02, -109.35, "sandstone_pillars"), # Chiricahua Pinnacles, AZ
+    (34.30, -111.35, "canyon"),          # Mogollon Rim / Tonto Creek, AZ
+    (36.44, -114.53, "sandstone_hills"), # Valley of Fire, NV
+    (36.13, -115.42, "sandstone_hills"), # Red Rock Canyon, NV
+    (36.50, -117.00, "badlands"),        # Death Valley / Panamint Canyons, CA
+    (36.80, -118.65, "canyon"),          # Kings Canyon, CA
+    (37.55, -118.60, "canyon"),          # Owens River Gorge / Volcanic Tableland, CA
+    (39.95, -121.30, "canyon"),          # Feather River Canyon, CA
+    (37.60, -119.55, "granite_domes"),   # Yosemite / Merced Gorge, CA
+    (35.30, -118.55, "canyon"),          # Kern River Canyon, CA
+]
+
 
 def _ensure_etopo(etopo_path: Path) -> Path:
     etopo_path = Path(etopo_path)
@@ -1481,6 +1530,159 @@ def pack_g2_paired_lidar(
     return summary
 
 
+def pack_g2_canyon_lidar(
+    out_dir: Path,
+    n_pairs: int,
+    etopo_path: Path,
+    cache_dir: Path,
+    shard_size: int = 1024,
+    workers: int = 32,
+    seed: int = 202609,
+) -> dict:
+    """Pack `n_pairs` targeted non-held CONUS bare-earth 3DEP LiDAR + 2\" Cop canyon/mesa/badlands pairs
+    as `shard_canyon_XXXX` under `out_dir` (auto-discovered by `G2ShardDataset`!)."""
+    t0 = time.time()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    etopo_path = _ensure_etopo(etopo_path)
+
+    cop_tiles = BM.list_cop_tiles()
+    meta_index = BM.list_meta_chm_tiles()
+    usgs_tiles = _list_usgs_conus_hi_pr_tiles()
+    chm_cache = _ChmCache(cache_dir / "meta_chm", meta_index, keep_files=False)
+
+    assert all(la <= 49 for (la, _) in usgs_tiles), "BUG: lat > 49 tile slipped into USGS list!"
+
+    def _ok_pair(la: float, lo: float) -> bool:
+        if la > 49.6:
+            return False
+        if G.excluded_from_training(la, lo, buffer_km=50.0):
+            return False
+        if G.footprint_excluded_from_training(la, lo, half_side_km=38.4, azimuth_deg=0.0, margin_km=50.0):
+            return False
+        if G.footprint_excluded_from_training(la, lo, half_side_km=38.4, azimuth_deg=45.0, margin_km=50.0):
+            return False
+        needed = _needed_deg_tiles(la, lo, n=G.PAD_WIN, dx=G.DX)
+        return all((k in usgs_tiles and k in cop_tiles) for k in needed)
+
+    rng = np.random.default_rng(seed)
+    cands: list[tuple[float, float, str]] = []
+    # Dense jittered sampling around each non-held canyon/mesa/badlands/gorge anchor (up to 36 offsets per anchor)
+    for la0, lo0, fam in CONUS_CANYON_MESA_ANCHORS:
+        for _ in range(42):
+            la = la0 + float(rng.uniform(-0.45, 0.45))
+            lo = lo0 + float(rng.uniform(-0.45, 0.45))
+            if _ok_pair(la, lo):
+                cands.append((la, lo, fam))
+
+    # Deduplicate to >= ~0.08 deg (~9 km) spacing so every window gives fresh canyon/rim shifts without exact dupes
+    rng.shuffle(cands)
+    picked_cands: list[tuple[float, float, str]] = []
+    seen_grid: set[tuple[int, int]] = set()
+    for la, lo, fam in cands:
+        key = (int(round(la * 12.0)), int(round(lo * 12.0)))
+        if key in seen_grid:
+            continue
+        seen_grid.add(key)
+        picked_cands.append((la, lo, fam))
+        if len(picked_cands) >= int(n_pairs * 1.25):
+            break
+
+    blocks: dict[tuple[int, int], list[tuple[float, float, str]]] = {}
+    for c in picked_cands:
+        b10 = (int(math.floor(c[0] / 10.0)) * 10, int(math.floor(c[1] / 10.0)) * 10)
+        blocks.setdefault(b10, []).append(c)
+
+    print(f"pack_g2_canyon_lidar: {len(picked_cands)} eligible canyon/mesa locations across {len(blocks)} 10x10 blocks (target={n_pairs} pairs)", flush=True)
+    buf: list[dict] = []
+    shard_idx = 0
+    pairs_written = 0
+
+    with rasterio.open(etopo_path) as eds:
+        etopo_mem = {"arr": eds.read(1).astype(np.float32), "transform": eds.transform, "crs": eds.crs, "nodata": eds.nodata}
+    warp_threads = min(12, max(4, os.cpu_count() or 8))
+
+    for bi, b10 in enumerate(sorted(blocks.keys())):
+        if pairs_written + len(buf) // 2 >= n_pairs:
+            break
+        bjobs = blocks[b10]
+        b_tiles: set[tuple[int, int]] = set()
+        b_chm10: set[tuple[int, int]] = set()
+        for la, lo, _ in bjobs:
+            for k in _needed_deg_tiles(la, lo, n=G.PAD_WIN, dx=G.DX):
+                if k in usgs_tiles and k in cop_tiles:
+                    b_tiles.add(k)
+                    b_chm10.add(((k[0] // 10) * 10, (k[1] // 10) * 10))
+        chm_paths = chm_cache.ensure_blocks(b_chm10, workers=2)
+        cop_mem: dict[tuple[int, int], dict] = {}
+        lid_mem: dict[tuple[int, int], dict] = {}
+
+        def _get_cop(k):
+            la_i, lo_i = k
+            c10 = ((la_i // 10) * 10, (lo_i // 10) * 10)
+            return k, fetch_cop_tile_bare_earth(cop_tiles[k], la_i, lo_i, res_mode="2s", chm_path=chm_paths.get(c10))
+
+        with ThreadPoolExecutor(max_workers=min(workers, max(len(b_tiles), 1))) as ex:
+            for k, res in ex.map(_get_cop, sorted(b_tiles)):
+                if res is not None:
+                    cop_mem[k] = res
+        with ThreadPoolExecutor(max_workers=min(workers, max(len(b_tiles), 1))) as ex:
+            for k, res in ex.map(lambda kk: (kk, fetch_usgs_3dep_tile(kk[0], kk[1])), sorted(b_tiles)):
+                if res is not None:
+                    lid_mem[k] = res
+
+        def _warp_pair(job):
+            la, lo, fam = job
+            cres = warp_tiles_to_laea_240(cop_mem, etopo_mem, la, lo, n=G.PAD_WIN)
+            if cres is None:
+                return None
+            h_cop, sea, lake = cres
+            if float((sea >= 0.5).mean()) >= 0.85:
+                return None
+            h_lid = warp_lidar_to_laea_240(lid_mem, la, lo, n=G.PAD_WIN)
+            if h_lid is None:
+                return None
+            if (sea >= 0.5).any():
+                h_lid = np.where(sea >= 0.5, h_cop, h_lid)
+            if float(np.std((h_lid - h_cop)[sea < 0.5])) > 60.0:
+                return None
+            return (
+                _pack_one_window_dict(h_lid, sea, lake, la, lo, fam, "paired_lidar", source_is_lidar=1.0, is_paired=True),
+                _pack_one_window_dict(h_cop, sea, lake, la, lo, fam, "paired_cop", source_is_lidar=0.0, is_paired=True),
+            )
+
+        kept_b = 0
+        with ThreadPoolExecutor(max_workers=warp_threads) as ex:
+            for out_p in ex.map(_warp_pair, bjobs):
+                if out_p is None:
+                    continue
+                if pairs_written + len(buf) // 2 >= n_pairs:
+                    break
+                buf.append(out_p[0])
+                buf.append(out_p[1])
+                kept_b += 1
+                if len(buf) >= shard_size:
+                    _write_shard(out_dir / f"shard_canyon_{shard_idx:04d}", buf[:shard_size])
+                    pairs_written += shard_size // 2
+                    buf = buf[shard_size:]
+                    shard_idx += 1
+
+        del cop_mem, lid_mem
+        chm_cache.release_except(set())
+        gc.collect()
+        print(f"  [canyon block {bi+1:2d}/{len(blocks)} {b10}] kept_pairs={kept_b:3d} total_pairs={pairs_written+len(buf)//2}/{n_pairs} ({time.time()-t0:.0f}s)", flush=True)
+
+    if buf:
+        _write_shard(out_dir / f"shard_canyon_{shard_idx:04d}", buf)
+        pairs_written += len(buf) // 2
+        shard_idx += 1
+
+    summary = {"n_pairs": pairs_written, "n_windows": pairs_written * 2, "n_canyon_shards": shard_idx, "elapsed_s": round(time.time() - t0, 1)}
+    (out_dir / "canyon_lidar_summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+    print("pack_g2_canyon_lidar DONE:", json.dumps(summary), flush=True)
+    return summary
+
+
 # ---- Subcommand 4: Global 4" (900 px/deg, 0.25 m uint16) Bare-Earth + WBM Mosaic + exam960_v2_fixture.npz ----
 
 def build_cop120_and_exam960_v2(
@@ -1795,6 +1997,7 @@ def main():
     ap.add_argument("--build-exams", action="store_true")
     ap.add_argument("--pack-g2-global", action="store_true")
     ap.add_argument("--pack-g2-paired-lidar", action="store_true")
+    ap.add_argument("--pack-g2-canyon-lidar", action="store_true")
     ap.add_argument("--build-cop120", action="store_true")
     ap.add_argument("--out-dir", default=str(REPO / "build/v2_data"))
     ap.add_argument("--etopo", default=str(G.ETOPO60_DEFAULT))
@@ -1826,6 +2029,9 @@ def main():
     if a.pack_g2_paired_lidar:
         pack_g2_paired_lidar(out_dir / "g2_pack_v2", n_pairs=a.n_pairs, etopo_path=etopo_p, cache_dir=cache_dir,
                              shard_size=a.shard_size, workers=a.workers, seed=a.seed + 100)
+    if a.pack_g2_canyon_lidar:
+        pack_g2_canyon_lidar(out_dir / "g2_pack_v2", n_pairs=a.n_pairs, etopo_path=etopo_p, cache_dir=cache_dir,
+                             shard_size=a.shard_size, workers=a.workers, seed=a.seed + 200)
     if a.build_cop120:
         build_cop120_and_exam960_v2(out_dir, etopo_p, cache_dir, workers=a.workers)
 

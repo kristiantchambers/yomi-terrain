@@ -232,17 +232,21 @@ class LevelG2UNet(nn.Module):
 
 def default_arch_meta(dry_run: bool = False, scale_meta: dict | None = None) -> dict:
     sc = {**G.DEFAULT_SCALE_META, **(scale_meta or {})}
+    hp_c = float(sc.get("hp_cells", G.HP_CELLS))
+    bd_c = float(sc.get("band_cells", G.BAND_CELLS))
+    sc["hp_cells"] = hp_c
+    sc["band_cells"] = bd_c
     base = {
         "arch": "level_v2",
-        "recipe": "g2_v2_sharp_lake_lidar",
+        "recipe": "g2_v3_tight_scale_fresh" if (hp_c != G.HP_CELLS or bd_c != G.BAND_CELLS) else "g2_v2_sharp_lake_lidar",
         "plan_dx": G.PLAN_DX,
         "coarse_factor": G.COARSE_FACTOR,
         "spatial_in": G.SPATIAL_IN,
         "sp_slice": list(G.SP_SLICE),
         "out_ch": G.OUT_CH,
         "cond_dim": G.COND_DIM,
-        "hp_cells": G.HP_CELLS,
-        "band_cells": G.BAND_CELLS,
+        "hp_cells": hp_c,
+        "band_cells": bd_c,
         "s_floor": G.S_FLOOR,
         "scale": sc,
     }
@@ -298,7 +302,12 @@ def adapt_state_dict_for_warmstart(sd: dict[str, torch.Tensor], net: nn.Module, 
 
 def extract_scale_meta(meta: dict | None) -> dict:
     m = dict(meta or {})
-    return {**G.DEFAULT_SCALE_META, **(m.get("scale") or {})}
+    out = {**G.DEFAULT_SCALE_META, **(m.get("scale") or {})}
+    if "hp_cells" not in out and "hp_cells" in m:
+        out["hp_cells"] = float(m["hp_cells"])
+    if "band_cells" not in out and "band_cells" in m:
+        out["band_cells"] = float(m["band_cells"])
+    return out
 
 
 def load_g2_from_ckpt(ckpt_path: Path | str, dev: torch.device | str = "cpu") -> tuple[LevelG2UNet, dict]:

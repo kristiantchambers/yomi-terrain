@@ -409,9 +409,11 @@ def compute_scale_np(sk: np.ndarray, scale_meta: dict | None = None,
                      blur_s: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """Compute (scale_eff_m, hp_m) on 240 m grid from cubic-upsampled 960 m plan `sk`."""
     sm = {**DEFAULT_SCALE_META, **(scale_meta or {})}
+    hp_c = float(sm.get("hp_cells", HP_CELLS))
+    bd_c = float(sm.get("band_cells", BAND_CELLS))
     sk64 = np.asarray(sk, dtype=np.float64)
-    hp = sk64 - ndimage.gaussian_filter(sk64, HP_CELLS, mode="mirror")
-    h_rms = np.sqrt(np.maximum(ndimage.gaussian_filter(hp * hp, BAND_CELLS, mode="mirror"), S_FLOOR ** 2))
+    hp = sk64 - ndimage.gaussian_filter(sk64, hp_c, mode="mirror")
+    h_rms = np.sqrt(np.maximum(ndimage.gaussian_filter(hp * hp, bd_c, mode="mirror"), S_FLOOR ** 2))
     sc_raw = float(sm["a0"]) * (h_rms ** float(sm["beta"]))
     sc_eff = sc_raw * scale_eff_mult(float(blur_s), float(sm["blur_c1"]), float(sm["blur_c2"]))
     return sc_eff, hp
@@ -421,9 +423,11 @@ def compute_scale_t(sk: torch.Tensor, scale_meta: dict | None = None,
                     blur_s: float | torch.Tensor = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
     """PyTorch version of compute_scale for [B, H, W] -> (scale_eff [B, H, W], hp [B, H, W])."""
     sm = {**DEFAULT_SCALE_META, **(scale_meta or {})}
+    hp_c = float(sm.get("hp_cells", HP_CELLS))
+    bd_c = float(sm.get("band_cells", BAND_CELLS))
     skf = sk.float()
-    hp = skf - gauss_t(skf, HP_CELLS)
-    h_rms = torch.sqrt(gauss_t(hp * hp, BAND_CELLS).clamp(min=S_FLOOR ** 2))
+    hp = skf - gauss_t(skf, hp_c)
+    h_rms = torch.sqrt(gauss_t(hp * hp, bd_c).clamp(min=S_FLOOR ** 2))
     sc_raw = float(sm["a0"]) * (h_rms ** float(sm["beta"]))
     if torch.is_tensor(blur_s):
         bv = blur_s.float().view(-1, 1, 1) if blur_s.ndim == 1 else blur_s.float()

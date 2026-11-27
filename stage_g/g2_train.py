@@ -43,11 +43,12 @@ def _worker_init(_):
 
 class _RawPrefetchDS(torch.utils.data.IterableDataset):
     def __init__(self, ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int,
-                 family_share: float = 0.65, blur_prob: float = 0.30):
+                 family_share: float = 0.65, paired_share: float = 0.25, blur_prob: float = 0.30):
         self.ds = ds
         self.train_idx = train_idx
         self.fam_pools, self.other_pool = ds.build_sampler_pools(train_idx)
         self.family_share = float(family_share)
+        self.paired_share = float(paired_share)
         self.blur_prob = float(blur_prob)
         self.bs = int(bs)
         self.seed = int(seed)
@@ -58,21 +59,25 @@ class _RawPrefetchDS(torch.utils.data.IterableDataset):
         rng = np.random.default_rng(self.seed + 1009 * (wid + 1))
         while True:
             sel = self.ds.sample_balanced_indices(
-                self.train_idx, self.fam_pools, self.other_pool, self.bs, rng, self.family_share
+                self.train_idx, self.fam_pools, self.other_pool, self.bs, rng,
+                family_share=self.family_share, paired_share=self.paired_share,
             )
             yield self.ds.make_cpu_raw(sel, rng, blur_prob=self.blur_prob)
 
 
 def _make_raw_stream(ds: P.G2ShardDataset, train_idx: np.ndarray, bs: int, seed: int, workers: int,
-                     family_share: float = 0.65, blur_prob: float = 0.30):
+                     family_share: float = 0.65, paired_share: float = 0.25, blur_prob: float = 0.30):
     if workers <= 0:
         rng = np.random.default_rng(seed)
         fam_pools, other_pool = ds.build_sampler_pools(train_idx)
         while True:
-            sel = ds.sample_balanced_indices(train_idx, fam_pools, other_pool, bs, rng, family_share)
+            sel = ds.sample_balanced_indices(
+                train_idx, fam_pools, other_pool, bs, rng,
+                family_share=family_share, paired_share=paired_share,
+            )
             yield ds.make_cpu_raw(sel, rng, blur_prob=blur_prob)
     loader = torch.utils.data.DataLoader(
-        _RawPrefetchDS(ds, train_idx, bs, seed, family_share=family_share, blur_prob=blur_prob),
+        _RawPrefetchDS(ds, train_idx, bs, seed, family_share=family_share, paired_share=paired_share, blur_prob=blur_prob),
         batch_size=None,
         num_workers=workers,
         prefetch_factor=4,
@@ -318,7 +323,10 @@ def train(args):
         scale_meta = N.extract_scale_meta(json.loads(meta_path.read_text()))
     if scale_meta is None:
         n_fit = min(128, len(train_idx)) if args.dry_run else 1024
-        scale_meta = P.fit_scale_g2(ds, train_idx, dev, n_samples=n_fit, seed=args.seed)
+        scale_meta = P.fit_scale_g2(
+            ds, train_idx, dev, n_samples=n_fit, seed=args.seed,
+            hp_cells=args.hp_cells, band_cells=args.band_cells,
+        )
         print(f"Fitted lv30-mirror scale law ({n_fit} tiles): {json.dumps(scale_meta)}", flush=True)
 
     meta = N.default_arch_meta(dry_run=args.dry_run, scale_meta=scale_meta)
@@ -395,7 +403,7 @@ def train(args):
     gen = torch.Generator(device="cpu").manual_seed(args.seed + 31 * step_total)
     stream = _make_raw_stream(
         ds, train_idx, args.bs_256, seed=args.seed + 53 * step_total,
-        workers=workers, family_share=args.family_share, blur_prob=args.blur_prob,
+        workers=workers, family_share=args.family_share, paired_share=args.paired_share, blur_prob=args.blur_prob,
     )
 
     loss_acc, rms_acc, dt_acc = [], [], []
@@ -528,6 +536,9 @@ def main():
     ap.add_argument("--refit-scale", action="store_true", help="Re-fit scale_meta on the training pack even when --init-from is set")
     ap.add_argument("--guide-steps", default="10000,20000", help="Comma-separated guide milestone steps")
     ap.add_argument("--family-share", type=float, default=0.65)
+    ap.add_argument("--paired-share", type=float, default=0.25)
+    ap.add_argument("--hp-cells", type=float, default=G.HP_CELLS)
+    ap.add_argument("--band-cells", type=float, default=G.BAND_CELLS)
     ap.add_argument("--blur-prob", type=float, default=0.30)
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--val-every", type=int, default=2500)

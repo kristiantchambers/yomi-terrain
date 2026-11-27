@@ -656,8 +656,14 @@ DEFAULT_DROP: dict[str, float] = {
 
 @torch.no_grad()
 def fit_scale_g2(ds: G2ShardDataset, train_idx: np.ndarray, dev: torch.device,
-                 n_samples: int = 1024, seed: int = 7) -> dict[str, float]:
+                 n_samples: int = 1024, seed: int = 7,
+                 hp_cells: float = G.HP_CELLS, band_cells: float = G.BAND_CELLS) -> dict[str, float]:
     """Empirically fit (a0, beta, y_scale, blur_c1, blur_c2, amount_mean) on training shards (mirror of lv30_train)."""
+    hp_c = float(hp_cells)
+    bd_c = float(band_cells)
+    assert int(4.0 * hp_c + 0.5) + int(4.0 * bd_c + 0.5) <= G.PAD_MARGIN, (
+        f"Filter reach exceeds PAD_MARGIN={G.PAD_MARGIN}: hp={hp_c}, band={bd_c}"
+    )
     rng = np.random.default_rng(seed)
     # Prefer land-bearing windows so open ocean does not skew land roughness regression
     land_idx = np.array([int(i) for i in train_idx if float(ds.metas[int(i)].get("sea_frac", 0.0)) < 0.75], dtype=np.int64)
@@ -688,10 +694,10 @@ def fit_scale_g2(ds: G2ShardDataset, train_idx: np.ndarray, dev: torch.device,
         oc_t = F.interpolate(torch.from_numpy(sea_all[k0:k0 + bs])[:, None].to(dev),
                              scale_factor=G.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
         sk = G.up_plan_t(c_t)
-        hp = sk - G.gauss_t(sk, G.HP_CELLS)
-        h_rms = torch.sqrt(G.gauss_t(hp * hp, G.BAND_CELLS).clamp(min=G.S_FLOOR ** 2))[:, sl, sl]
+        hp = sk - G.gauss_t(sk, hp_c)
+        h_rms = torch.sqrt(G.gauss_t(hp * hp, bd_c).clamp(min=G.S_FLOOR ** 2))[:, sl, sl]
         tgt = (h_t - sk)[:, sl, sl]
-        r_rms = torch.sqrt(G.gauss_t(tgt * tgt, G.BAND_CELLS).clamp(min=G.S_FLOOR ** 2))
+        r_rms = torch.sqrt(G.gauss_t(tgt * tgt, bd_c).clamp(min=G.S_FLOOR ** 2))
         land = (oc_t[:, sl, sl] < 0.25)
         hs = h_rms[:, 8:-8:8, 8:-8:8].reshape(-1).cpu().numpy()
         rr = r_rms[:, 8:-8:8, 8:-8:8].reshape(-1).cpu().numpy()
@@ -719,8 +725,8 @@ def fit_scale_g2(ds: G2ShardDataset, train_idx: np.ndarray, dev: torch.device,
                                  scale_factor=G.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
             c_b = G.gauss_t(c_t, bl) if bl > 0.0 else c_t
             sk = G.up_plan_t(c_b)
-            hp = sk - G.gauss_t(sk, G.HP_CELLS)
-            sc_raw = a0 * torch.sqrt(G.gauss_t(hp * hp, G.BAND_CELLS).clamp(min=G.S_FLOOR ** 2)) ** beta
+            hp = sk - G.gauss_t(sk, hp_c)
+            sc_raw = a0 * torch.sqrt(G.gauss_t(hp * hp, bd_c).clamp(min=G.S_FLOOR ** 2)) ** beta
             sc_w = sc_raw[:, sl, sl]
             tgt = (h_t - sk)[:, sl, sl]
             land = (oc_t[:, sl, sl] < 0.25)
@@ -757,6 +763,8 @@ def fit_scale_g2(ds: G2ShardDataset, train_idx: np.ndarray, dev: torch.device,
         "blur_c1": round(c1, 4),
         "blur_c2": round(c2, 4),
         "amount_mean": round(am_mu, 4),
+        "hp_cells": round(hp_c, 3),
+        "band_cells": round(bd_c, 3),
     }
 
 
