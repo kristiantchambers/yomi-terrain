@@ -64,13 +64,16 @@ def load_weights(path):
 
 def exam_walk_score(rec: dict) -> float:
     s = rec["summary"]
-    am2 = float(s["dx_2m"].get("amount_med", 0.5))
-    fl2 = float(s["dx_2m"].get("flats_med", 1.5))
-    am05 = float(s["dx_05m"].get("amount_med", 0.5))
-    fl05 = float(s["dx_05m"].get("flats_med", 1.5))
-    kid05 = max(0.0, float(s["dx_05m"].get("kid", 1.0)))
-    amc = float(s["cascade_2pass"].get("amount_med", 0.5))
-    kidc = max(0.0, float(s["cascade_2pass"].get("kid", 1.0)))
+    def _f(d: dict, k: str, default: float) -> float:
+        v = d.get(k)
+        return float(default if v is None else v)
+    am2 = _f(s["dx_2m"], "amount_med", 0.5)
+    fl2 = _f(s["dx_2m"], "flats_med", 1.0)
+    am05 = _f(s["dx_05m"], "amount_med", 0.5)
+    fl05 = _f(s["dx_05m"], "flats_med", 1.0)
+    kid05 = max(0.0, _f(s["dx_05m"], "kid", 1.0))
+    amc = _f(s["cascade_2pass"], "amount_med", 0.5)
+    kidc = max(0.0, _f(s["cascade_2pass"], "kid", 1.0))
     floor95 = max(0.0, 0.95 - am2) + max(0.0, 0.95 - am05) + 1.5 * max(0.0, 0.95 - amc)
     return round(
         1.5 * abs(am2 - 1.0) + 1.5 * abs(am05 - 1.0) + 2.0 * abs(amc - 1.0)
