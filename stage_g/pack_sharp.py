@@ -1538,7 +1538,7 @@ def build_cop120_and_exam960_v2(
         with rasterio.open(wbm_tif, "w", **prof_wbm):
             pass
 
-    def _fetch_4s(item, chm_p: Path | None):
+    def _fetch_4s(item, chm_block: np.ndarray | None, lat10: int, lon10: int):
         la, lo, name = item
         dem_url = BM.COP_COG_URL.format(n=name)
         wbm_url = COP_WBM_URL.format(n=name, w=name.replace("_DEM", "_WBM"))
@@ -1556,9 +1556,11 @@ def build_cop120_and_exam960_v2(
                             wbm = ws.read(1, out_shape=(ppd, ppd), resampling=Resampling.nearest).astype(np.uint8)
                     except Exception:
                         wbm = np.where(~np.isfinite(dem), 1, 0).astype(np.uint8)
-                if chm_p is not None and chm_p.is_file():
-                    chm_m = _read_chm_deg_from_file(chm_p, la, lo, ppd, ppd)
-                    dem = _apply_guarded_chm(dem, wbm, chm_m)
+                if chm_block is not None:
+                    r0 = (lat10 + 10 - (la + 1)) * ppd
+                    c0 = (lo - lon10) * ppd
+                    if 0 <= r0 and r0 + ppd <= chm_block.shape[0] and 0 <= c0 and c0 + ppd <= chm_block.shape[1]:
+                        dem = _apply_guarded_chm(dem, wbm, chm_block[r0:r0 + ppd, c0:c0 + ppd])
                 # Quantize to 0.25 m uint16 (offset=-1000 -> range -999.75..+15383.75 m, 0=nodata!)
                 valid = np.isfinite(dem)
                 q = np.where(valid, np.clip(np.rint((dem + 1000.0) * 4.0), 1, 65535), 0).astype(np.uint16)
@@ -1578,10 +1580,11 @@ def build_cop120_and_exam960_v2(
             if b10 in done_b10:
                 continue
             items = by_b10[b10]
-            chm_paths = chm_cache.ensure_blocks({b10}, workers=2)
+            chm_paths = chm_cache.ensure_blocks({b10}, workers=1)
             chm_p = chm_paths.get(b10)
+            chm_block = BM._load_meta_block(chm_p, b10[0], b10[1], ppd=ppd) if (chm_p is not None and chm_p.is_file()) else None
             with ThreadPoolExecutor(max_workers=min(workers, len(items))) as ex:
-                for res in ex.map(lambda it: _fetch_4s(it, chm_p), items):
+                for res in ex.map(lambda it: _fetch_4s(it, chm_block, b10[0], b10[1]), items):
                     if res is None:
                         continue
                     la, lo, q, wbm = res
@@ -1590,11 +1593,12 @@ def build_cop120_and_exam960_v2(
                     win = Window(col0, row0, ppd, ppd)
                     ds_dem.write(q, 1, window=win)
                     ds_wbm.write(wbm, 1, window=win)
+            del chm_block
             done_b10.add(b10)
             done_file.write_text(json.dumps([list(x) for x in sorted(done_b10)]))
             chm_cache.release_except(set())
-            if (bi + 1) % 10 == 0 or bi + 1 == len(b10_list):
-                print(f"  [cop120 block {bi+1:3d}/{len(b10_list)}] ({time.time()-t0:.0f}s)", flush=True)
+            if (bi + 1) % 5 == 0 or bi + 1 == len(b10_list):
+                print(f"  [cop120 block {bi+1:3d}/{len(b10_list)} {b10}] tiles={len(items)} ({time.time()-t0:.0f}s)", flush=True)
 
     # Build centered exam960_v2_fixture.npz (ZERO block overhangs across all 11 HELD_BLOCKS!)
     print(f"Building {ex9_path} from 4\" bare-earth mosaic (centered windows, zero overhangs)...", flush=True)
