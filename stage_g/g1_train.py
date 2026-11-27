@@ -35,40 +35,64 @@ import g2_train as T2  # noqa: E402
 import hf_sync as HFS  # noqa: E402
 
 
+def _g1_worker_init(_):
+    import gc
+    gc.disable()
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+
+
+class _G1RawPrefetchDS(torch.utils.data.IterableDataset):
+    def __init__(self, ds: P1.G1ShardDataset, indices: np.ndarray, bs: int, seed: int,
+                 family_share: float = 0.55, sketch_prob: float = 0.50):
+        self.ds = ds
+        self.indices = np.asarray(indices, dtype=np.int64)
+        self.fam_pool = self.indices[ds.has_fam[self.indices]]
+        self.glob_pool = self.indices[~ds.has_fam[self.indices]]
+        self.use_split = bool(len(self.fam_pool) > 0 and len(self.glob_pool) > 0 and family_share > 0.0)
+        self.family_share = float(family_share)
+        self.sketch_prob = float(sketch_prob)
+        self.bs = int(bs)
+        self.seed = int(seed)
+
+    def _draw_indices(self, rng: np.random.Generator) -> np.ndarray:
+        if self.use_split:
+            n_f = int(round(self.bs * self.family_share))
+            n_g = self.bs - n_f
+            return np.concatenate([
+                rng.choice(self.fam_pool, size=n_f, replace=True),
+                rng.choice(self.glob_pool, size=n_g, replace=True),
+            ])
+        return rng.choice(self.indices, size=self.bs, replace=True)
+
+    def __iter__(self):
+        info = torch.utils.data.get_worker_info()
+        wid = info.id if info is not None else 0
+        rng = np.random.default_rng(self.seed + 1009 * (wid + 1) + 17)
+        while True:
+            yield self.ds.make_cpu_raw(self._draw_indices(rng), rng, sketch_prob=self.sketch_prob)
+
+
 def _make_g1_raw_stream(ds: P1.G1ShardDataset, indices: np.ndarray, bs: int, seed: int,
                         workers: int, family_share: float = 0.55, sketch_prob: float = 0.50):
-    fam_pool = indices[ds.has_fam[indices]]
-    glob_pool = indices[~ds.has_fam[indices]]
-    use_split = (len(fam_pool) > 0 and len(glob_pool) > 0 and family_share > 0.0)
-
-    def _draw_indices(rng: np.random.Generator) -> np.ndarray:
-        if use_split:
-            n_f = int(round(bs * family_share))
-            n_g = bs - n_f
-            return np.concatenate([
-                rng.choice(fam_pool, size=n_f, replace=True),
-                rng.choice(glob_pool, size=n_g, replace=True),
-            ])
-        return rng.choice(indices, size=bs, replace=True)
-
+    pref_ds = _G1RawPrefetchDS(ds, indices, bs, seed, family_share=family_share, sketch_prob=sketch_prob)
     if workers <= 0:
-        rng = np.random.default_rng(seed)
-        while True:
-            yield ds.make_cpu_raw(_draw_indices(rng), rng, sketch_prob=sketch_prob)
+        for raw in pref_ds:
+            yield raw
         return
-
-    import queue, threading
-    q: queue.Queue = queue.Queue(maxsize=max(4, workers * 2))
-
-    def _worker(wid: int):
-        rng = np.random.default_rng(seed + 1009 * wid + 17)
-        while True:
-            q.put(ds.make_cpu_raw(_draw_indices(rng), rng, sketch_prob=sketch_prob))
-
-    for wid in range(workers):
-        threading.Thread(target=_worker, args=(wid,), daemon=True).start()
-    while True:
-        yield q.get()
+    # True multiprocessing DataLoader eliminates Python GIL stall on 96x96 breached Priority-Flood!
+    n_w = min(int(workers), 12)
+    loader = torch.utils.data.DataLoader(
+        pref_ds,
+        batch_size=None,
+        num_workers=n_w,
+        prefetch_factor=4,
+        pin_memory=True,
+        worker_init_fn=_g1_worker_init,
+    )
+    for raw in loader:
+        yield raw
 
 
 @torch.no_grad()
