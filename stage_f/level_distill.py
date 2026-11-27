@@ -114,22 +114,55 @@ def draw_fewstep(net, meta, g30, label, clim, n, nsteps, mid_sigma, dev, seed=11
     return ground
 
 
+def _bare_c30(w):
+    r7 = np.asarray(w["real7"], np.float64)
+    g30 = np.asarray(w["g30"], np.float64).copy()
+    m = r7.shape[0] // 4
+    c_in = r7.reshape(m, 4, m, 4).mean(axis=(1, 3))
+    off = (g30.shape[0] - m) // 2
+    g30[off:off + m, off:off + m] = c_in
+    return g30.astype(np.float32)
+
+
+def _lap_crest_ratios(grounds: dict, sel: list) -> dict:
+    from scipy.ndimage import laplace
+    laps, crests = [], []
+    for w in sel:
+        k = w["key"]
+        if k not in grounds:
+            continue
+        lp = laplace(np.asarray(grounds[k], np.float64))[4:-4, 4:-4]
+        lt = laplace(np.asarray(w["real7"], np.float64))[4:-4, 4:-4]
+        r_rms = float(np.sqrt(np.mean(lp ** 2)) / max(np.sqrt(np.mean(lt ** 2)), 1e-9))
+        r_p98 = float(np.percentile(np.abs(lp), 98) / max(np.percentile(np.abs(lt), 98), 1e-9))
+        laps.append(r_rms)
+        crests.append(r_p98)
+    return {
+        "lap_1px": round(float(np.median(laps)), 3) if laps else 0.0,
+        "crest_p98": round(float(np.median(crests)), 3) if crests else 0.0,
+    }
+
+
 def sit_exam_fewstep(net, meta, dev, nsteps, mid_sigma, tile=256, quick=False, amp=False):
     wins, canyon = E.fixture()
     sel = wins[:2] if quick else wins
+    use_bare = bool(meta.get("bare_earth_c30", False))
     grounds = {}
     for w in sel:
-        grounds[w["key"]] = draw_fewstep(net, meta, w["g30"], w["label"], w["climate_T_sigma_P"], 640, nsteps, mid_sigma, dev, tile=tile, amp=amp)[E.SQ, E.SQ].astype(np.float32)
+        g30_in = _bare_c30(w) if use_bare else w["g30"]
+        grounds[w["key"]] = draw_fewstep(net, meta, g30_in, w["label"], w["climate_T_sigma_P"], 640, nsteps, mid_sigma, dev, tile=tile, amp=amp)[E.SQ, E.SQ].astype(np.float32)
     if not quick:
         g = draw_fewstep(net, meta, canyon["cop30"], canyon["label"], canyon["climate_T_sigma_P"], 1728, nsteps, mid_sigma, dev, tile=tile, amp=amp)
         grounds["canyon"] = g[64:1792, 64:1792][E.BOX, E.BOX].astype(np.float32)
     rec = E.score(grounds, sel, canyon)
+    rec["sharp_1px"] = _lap_crest_ratios(grounds, sel)
     probe_wins = sel[:4] if len(sel) >= 4 else sel
     dial = {}
     for av in (-0.5, 0.0, 0.5):
         ams = []
         for w in probe_wins:
-            dg = draw_fewstep(net, meta, w["g30"], w["label"], w["climate_T_sigma_P"], 640, nsteps, mid_sigma, dev, tile=tile, amount_val=av, amp=amp)[E.SQ, E.SQ]
+            g30_in = _bare_c30(w) if use_bare else w["g30"]
+            dg = draw_fewstep(net, meta, g30_in, w["label"], w["climate_T_sigma_P"], 640, nsteps, mid_sigma, dev, tile=tile, amount_val=av, amp=amp)[E.SQ, E.SQ]
             ams.append(E.window_scores(dg, w["real7"])["amount"])
         dial[f"{av:+.1f}"] = round(float(np.median(ams)), 3)
     rec["dial_probe"] = dial
@@ -143,8 +176,18 @@ def exam75_score(rec: dict) -> float:
     sm = float(q["amount"]["patches"]["smoothest_quarter"])
     rg = float(q["amount"]["patches"]["roughest_quarter"])
     kid = max(0.0, float(q["look"]["kid"]))
-    floor95 = max(0.0, 0.95 - am) + max(0.0, 0.95 - sm) + max(0.0, 0.95 - rg)
-    return round(2.0 * abs(am - 1.0) + 1.5 * abs(fl - 1.0) + 1.0 * abs(sm - 1.0) + 1.0 * abs(rg - 1.0) + 0.5 * kid + 8.0 * floor95, 5)
+    s1 = rec.get("sharp_1px") or {}
+    lap1 = float(s1.get("lap_1px", am))
+    cr98 = float(s1.get("crest_p98", am))
+    floor98 = (
+        max(0.0, 0.98 - am) + max(0.0, 0.98 - lap1) + max(0.0, 0.98 - cr98)
+        + 0.5 * max(0.0, 0.95 - sm) + 0.5 * max(0.0, 0.95 - rg)
+    )
+    return round(
+        2.0 * abs(am - 1.0) + 2.0 * abs(lap1 - 1.0) + 2.0 * abs(cr98 - 1.0)
+        + 1.5 * abs(fl - 1.0) + 0.8 * abs(sm - 1.0) + 0.8 * abs(rg - 1.0) + 0.5 * kid + 10.0 * floor98,
+        5,
+    )
 
 
 def set_requires_grad(mod, flag):
@@ -186,6 +229,7 @@ def main():
     ap.add_argument("--disc-lr", type=float, default=2e-4)
     ap.add_argument("--gan-w", type=float, default=0.02)
     ap.add_argument("--demgrad-w", type=float, default=0.02)
+    ap.add_argument("--sharp-w", type=float, default=0.12, help="Asymmetric 1-pixel edge/crest sharpness weight (unpaired-safe)")
     ap.add_argument("--anchor-w", type=float, default=0.05)
     ap.add_argument("--huber-c", type=float, default=0.03)
     ap.add_argument("--mid-sigma", type=float, default=1.8)
@@ -294,15 +338,21 @@ def main():
         eval_ema.net.load_state_dict(st["ema"])
         fake_net.load_state_dict(st["fake"])
         disc_head.load_state_dict(st["disc"])
-        dem_disc.load_state_dict(st["dem_disc"])
         unc.load_state_dict(st["unc"])
         opt_g.load_state_dict(st["opt_g"])
         opt_fake.load_state_dict(st["opt_fake"])
-        opt_disc.load_state_dict(st["opt_disc"])
         ect_done = int(st["ect_done"])
         dmd_done = int(st["dmd_done"])
         d_warmed = bool(st.get("d_warmed", False))
         best_score = float(st.get("best_score", float("inf")))
+        try:
+            dem_disc.load_state_dict(st["dem_disc"])
+            opt_disc.load_state_dict(st["opt_disc"])
+        except Exception as _e:
+            print(f"Upgraded DemGradDiscHead detected on resume ({_e}) -> re-warming Phase B from ECT cleanly!", flush=True)
+            d_warmed = False
+            dmd_done = 0
+            best_score = float("inf")
         print(f"resumed lv75 distill: ect={ect_done}/{a.ect_steps} dmd={dmd_done}/{a.dmd_steps} d_warmed={d_warmed} best={best_score}", flush=True)
 
     student, run_s = cuda_speed(student, a.speed)
@@ -392,7 +442,7 @@ def main():
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
                 x_gen_det = LN.denoise(run_s, z_gen * LN.SMAX, s_max, cond_sp, cond_vec).float()
             u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.12) + u_dm * (math.log(25.0) - math.log(0.12)))
+            s_dm = torch.exp(math.log(0.03) + u_dm * (math.log(25.0) - math.log(0.03)))
             x_dm = x_gen_det + s_dm.view(-1, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
 
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
@@ -557,7 +607,7 @@ def main():
 
         with torch.no_grad():
             u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.12) + u_dm * (math.log(25.0) - math.log(0.12)))
+            s_dm = torch.exp(math.log(0.03) + u_dm * (math.log(25.0) - math.log(0.03)))
             z_dm = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
             x_dm = x_gen.detach() + s_dm.view(-1, 1, 1, 1) * z_dm
             d_real = teacher_guided(run_t, run_g, x_dm, s_dm, cond_sp, cond_vec, a.guide, amp=a.amp)
@@ -576,20 +626,24 @@ def main():
             cv_l = cond_vec[real_mask]
             Bl = xg_l.shape[0]
             u_g = torch.rand(Bl, generator=gen).to(dev, non_blocking=True)
-            s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
+            s_g = torch.exp(math.log(0.03) + u_g * (math.log(1.5) - math.log(0.03)))
             zg = torch.randn(xg_l.shape, generator=gen).to(dev, non_blocking=True)
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
                 _, feats_g = LN.denoise(fake_net, xg_l + s_g.view(-1, 1, 1, 1) * zg, s_g, csp_l, cv_l, return_feats=True)
             lg_list = disc_head([f.float() for f in feats_g])
             loss_gan = sum(-lg.mean() for lg in lg_list) / len(lg_list)
 
+        h_gen_r = _decode_rel_h75(x_gen, cond_sp, meta) if (a.demgrad_w > 0 or a.sharp_w > 0) else None
         loss_dem = torch.zeros((), device=dev)
         if a.demgrad_w > 0:
             with torch.no_grad():
                 lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(h_real_clean))]
-            h_gen_r = _decode_rel_h75(x_gen, cond_sp, meta)
             lf_dem = dem_disc(dem_disc.dem_features(h_gen_r))
             loss_dem = OP.r3gan_g_loss(lr_dem, lf_dem)
+
+        loss_sharp = torch.zeros((), device=dev)
+        if a.sharp_w > 0:
+            loss_sharp = OP.pixel_sharpness_loss(h_gen_r, h_real_clean, scale_ref=1.5, deficit_mult=1.8)
 
         with torch.no_grad():
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
@@ -597,7 +651,7 @@ def main():
         da = x_gen - x_anc
         loss_anc = ((torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c) * rim_w).mean()
 
-        loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.anchor_w * loss_anc
+        loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.sharp_w * loss_sharp + a.anchor_w * loss_anc
         if not torch.isfinite(loss_g):
             continue
         opt_g.zero_grad(set_to_none=True)
@@ -645,6 +699,7 @@ def main():
                 print(f"EXAM75 [1-step G={dmd_done}] " + json.dumps({
                     "score": sc, "best": best_score,
                     "am": q["amount"]["median"], "w20": q["amount"]["windows_within_20_percent"], "of": q["windows"],
+                    "sharp_1px": rec.get("sharp_1px"),
                     "sm": q["amount"]["patches"]["smoothest_quarter"], "rg": q["amount"]["patches"]["roughest_quarter"],
                     "flats": q["flats"]["median"], "kid": q["look"]["kid"],
                     "dial": rec.get("dial_probe"), "sec": rec["seconds"],

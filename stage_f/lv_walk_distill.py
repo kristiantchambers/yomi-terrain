@@ -107,10 +107,12 @@ def main():
     ap.add_argument("--disc-lr", type=float, default=2e-4)
     ap.add_argument("--gan-w", type=float, default=0.02)
     ap.add_argument("--demgrad-w", type=float, default=0.02)
+    ap.add_argument("--sharp-w", type=float, default=0.15, help="Asymmetric 1-pixel edge/crest sharpness weight (unpaired-safe)")
     ap.add_argument("--anchor-w", type=float, default=0.05)
     ap.add_argument("--huber-c", type=float, default=0.03)
     ap.add_argument("--pass1-ckpt", default="", help="Optional frozen 1-step Pass-1 ckpt (or 'ect' to use Phase A anchor)")
-    ap.add_argument("--pass1-prob", type=float, default=0.25, help="Fraction of 0.5 m samples conditioned on Pass-1 rollout")
+    ap.add_argument("--pass1-prob", type=float, default=0.35, help="Fraction of 0.5 m samples conditioned on Pass-1 rollout")
+    ap.add_argument("--also-eval-2step", action="store_true", help="Also run & save 2-step exam alongside 1-step")
     ap.add_argument("--exam-every", type=int, default=500)
     ap.add_argument("--exam-quick", action="store_true")
     ap.add_argument("--log-every", type=int, default=50)
@@ -211,17 +213,25 @@ def main():
         eval_ema.net.load_state_dict(st["ema"])
         fake_net.load_state_dict(st["fake"])
         disc_head.load_state_dict(st["disc"])
-        if "dem_disc" in st:
-            dem_disc.load_state_dict(st["dem_disc"])
         unc.load_state_dict(st["unc"])
         opt_g.load_state_dict(st["opt_g"])
         opt_fake.load_state_dict(st["opt_fake"])
-        if "opt_disc" in st and "dem_disc" in st:
-            opt_disc.load_state_dict(st["opt_disc"])
         ect_done = int(st["ect_done"])
         dmd_done = int(st["dmd_done"])
         d_warmed = bool(st.get("d_warmed", False))
         best_score = float(st.get("best_score", float("inf")))
+        try:
+            if "dem_disc" in st:
+                dem_disc.load_state_dict(st["dem_disc"])
+                if "opt_disc" in st:
+                    opt_disc.load_state_dict(st["opt_disc"])
+            else:
+                raise RuntimeError("legacy ckpt without dem_disc")
+        except Exception as _e:
+            print(f"Upgraded DemGradDiscHead detected on resume ({_e}) -> re-warming Phase B cleanly!", flush=True)
+            d_warmed = False
+            dmd_done = 0
+            best_score = float("inf")
         print(f"resumed lv-walk: ect={ect_done}/{a.ect_steps} dmd={dmd_done}/{a.dmd_steps} d_warmed={d_warmed} best={best_score}", flush=True)
 
     student, run_s = cuda_speed(student, a.speed)
@@ -300,7 +310,7 @@ def main():
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
                 x_gen_det = LN.denoise(run_s, z_gen * LN.SMAX, s_max, cond_sp, cond_vec).float()
             u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.12) + u_dm * (math.log(25.0) - math.log(0.12)))
+            s_dm = torch.exp(math.log(0.03) + u_dm * (math.log(25.0) - math.log(0.03)))
             x_dm = x_gen_det + s_dm.view(-1, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
 
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
@@ -337,7 +347,7 @@ def main():
             d_loss_val = float(d_loss.detach())
 
         if a.demgrad_w > 0:
-            sref = (5.0 * dx_t / 30.0).clamp(min=0.15)
+            sref = (5.0 * dx_t / 30.0).clamp(min=0.04)
             with torch.no_grad():
                 h_gen_det = _decode_rel_walk(x_gen_det, cond_sp, dx_t, meta)
                 dg_r = dem_disc.dem_features(h_real_clean, scale_ref=sref).detach()
@@ -471,7 +481,7 @@ def main():
 
         with torch.no_grad():
             u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.12) + u_dm * (math.log(25.0) - math.log(0.12)))
+            s_dm = torch.exp(math.log(0.03) + u_dm * (math.log(25.0) - math.log(0.03)))
             z_dm = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
             x_dm = x_gen.detach() + s_dm.view(-1, 1, 1, 1) * z_dm
             d_real = teacher_guided(run_t, run_g, x_dm, s_dm, cond_sp, cond_vec, a.guide, amp=a.amp)
@@ -490,21 +500,25 @@ def main():
             cv_r = cond_vec[real_mask]
             Br = xg_r.shape[0]
             u_g = torch.rand(Br, generator=gen).to(dev, non_blocking=True)
-            s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
+            s_g = torch.exp(math.log(0.03) + u_g * (math.log(1.5) - math.log(0.03)))
             zg = torch.randn(xg_r.shape, generator=gen).to(dev, non_blocking=True)
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
                 _, feats_g = LN.denoise(fake_net, xg_r + s_g.view(-1, 1, 1, 1) * zg, s_g, csp_r, cv_r, return_feats=True)
             lg_list = disc_head([f.float() for f in feats_g])
             loss_gan = sum(-lg.mean() for lg in lg_list) / len(lg_list)
 
+        sref = (5.0 * dx_t / 30.0).clamp(min=0.04)
+        h_gen_r = _decode_rel_walk(x_gen, cond_sp, dx_t, meta) if (a.demgrad_w > 0 or a.sharp_w > 0) else None
         loss_dem = torch.zeros((), device=dev)
         if a.demgrad_w > 0:
-            sref = (5.0 * dx_t / 30.0).clamp(min=0.15)
             with torch.no_grad():
                 lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(h_real_clean, scale_ref=sref))]
-            h_gen_r = _decode_rel_walk(x_gen, cond_sp, dx_t, meta)
             lf_dem = dem_disc(dem_disc.dem_features(h_gen_r, scale_ref=sref))
             loss_dem = OP.r3gan_g_loss(lr_dem, lf_dem)
+
+        loss_sharp = torch.zeros((), device=dev)
+        if a.sharp_w > 0:
+            loss_sharp = OP.pixel_sharpness_loss(h_gen_r, h_real_clean, scale_ref=sref, deficit_mult=1.8)
 
         with torch.no_grad():
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
@@ -512,7 +526,7 @@ def main():
         da = x_gen - x_anc
         loss_anc = (torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c).mean()
 
-        loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.anchor_w * loss_anc
+        loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.sharp_w * loss_sharp + a.anchor_w * loss_anc
         if not torch.isfinite(loss_g):
             continue
         opt_g.zero_grad(set_to_none=True)
