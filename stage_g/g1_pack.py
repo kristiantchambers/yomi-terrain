@@ -133,7 +133,10 @@ def _sample_laea_cop120_v2(
                             resampling=Resampling.average,
                         )
         if want_wbm and wbm_ds is not None:
-            oc = np.where(np.isfinite(oc), oc, 0.0)
+            # Only zero WBM ocean/lake where Copernicus DEM actually has coverage; leave open ocean as NaN
+            # so `sea_f` cleanly falls back to `et64 <= 5.0` offshore (fixes coastal offshore sea_c=0 bug!).
+            cop_has = np.isfinite(cop)
+            oc = np.where(np.isfinite(oc), oc, np.where(cop_has, 0.0, np.nan))
             lk = np.where(np.isfinite(lk), lk, 0.0)
 
         etopo = np.full((n, n), np.nan, dtype=np.float32)
@@ -650,6 +653,18 @@ class G1ShardDataset:
             deep = np.unpackbits(db[li])[: P * P].reshape(P, P).astype(np.float32)
             c0 = np.array(c7[li], dtype=np.float32)
             sc0 = np.array(sea[li], dtype=np.float32)
+            # Repair legacy g1_pack_v2 shards where offshore open ocean (>1 deg from coast) had sea_c=0:
+            # flood-fill c0 < -0.5 m strictly from existing WBM coastal ocean (sc0 > 0.25) or abyssal cells (< -450 m,
+            # deeper than Earth's lowest dry land, Dead Sea -430.5 m) so inland basins are never touched.
+            if float(c0.min()) < -1.0 and (float(sc0.max()) > 0.25 or float(c0.min()) < -450.0):
+                below = c0 < -0.5
+                seed = (sc0 > 0.25) | (c0 < -450.0)
+                if seed.any() and below.any():
+                    offshore = ndimage.binary_propagation(seed, mask=below)
+                    if offshore.any():
+                        sc0 = np.where(offshore, 1.0, sc0).astype(np.float32)
+                        sea_hi = np.repeat(np.repeat(sc0 >= 0.5, G1.COARSE_FACTOR, axis=0), G1.COARSE_FACTOR, axis=1)
+                        deep = np.where((h < -50.0) & sea_hi, 1.0, deep).astype(np.float32)
             ctx0 = np.array(ctx_arr[li], dtype=np.float32) if (self.v2_channels and ctx_arr is not None) else None
             lk0 = (lk_arr[li].astype(np.float32) / 255.0) if (self.v2_channels and lk_arr is not None) else None
 

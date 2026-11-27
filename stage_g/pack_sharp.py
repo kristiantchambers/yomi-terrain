@@ -1621,30 +1621,35 @@ def build_cop120_and_exam960_v2(
     arrays: dict[str, np.ndarray] = {}
     meta_list = []
     with rasterio.open(dem_tif) as cds, rasterio.open(etopo_path) as eds:
-        for name, blk, lat, lon, fam, gt60, coastal, split in ex9_specs:
-            # sample_laea_960 reads scaled float via band — wrap uint16 scale/offset cleanly!
-            res = _sample_laea_960_scaled(cds, eds, lat, lon, n=G1.PAD_WIN)
-            assert res is not None, f"Failed to sample exam960_v2 window {name} ({lat},{lon})"
-            h_pad, sea_pad = res
-            c7 = G1.coarse_mean_7680(h_pad)
-            c_sz = G1.PAD_WIN // G1.COARSE_FACTOR
-            sea_c = sea_pad.reshape(c_sz, G1.COARSE_FACTOR, c_sz, G1.COARSE_FACTOR).mean(axis=(1, 3)).astype(np.float32)
-            sl = slice(G1.PAD_MARGIN, G1.PAD_MARGIN + G1.WIN)
-            arrays[f"w_{name}_h"] = h_pad[sl, sl].astype(np.float32)
-            arrays[f"w_{name}_sea"] = sea_pad[sl, sl].astype(np.float32)
-            arrays[f"w_{name}_c7680"] = c7.astype(np.float32)
-            arrays[f"w_{name}_sea_c"] = sea_c.astype(np.float32)
-            meta_list.append({"name": name, "block": blk, "lat": lat, "lon": lon, "family": fam, "gt60": gt60, "coastal": coastal, "split": split})
+        wds = rasterio.open(wbm_tif) if wbm_tif.is_file() else None
+        try:
+            for name, blk, lat, lon, fam, gt60, coastal, split in ex9_specs:
+                # sample_laea_960 reads scaled float via band + WBM ocean mask (code 1)!
+                res = _sample_laea_960_scaled(cds, eds, lat, lon, n=G1.PAD_WIN, wbm_ds=wds)
+                assert res is not None, f"Failed to sample exam960_v2 window {name} ({lat},{lon})"
+                h_pad, sea_pad = res
+                c7 = G1.coarse_mean_7680(h_pad)
+                c_sz = G1.PAD_WIN // G1.COARSE_FACTOR
+                sea_c = sea_pad.reshape(c_sz, G1.COARSE_FACTOR, c_sz, G1.COARSE_FACTOR).mean(axis=(1, 3)).astype(np.float32)
+                sl = slice(G1.PAD_MARGIN, G1.PAD_MARGIN + G1.WIN)
+                arrays[f"w_{name}_h"] = h_pad[sl, sl].astype(np.float32)
+                arrays[f"w_{name}_sea"] = sea_pad[sl, sl].astype(np.float32)
+                arrays[f"w_{name}_c7680"] = c7.astype(np.float32)
+                arrays[f"w_{name}_sea_c"] = sea_c.astype(np.float32)
+                meta_list.append({"name": name, "block": blk, "lat": lat, "lon": lon, "family": fam, "gt60": gt60, "coastal": coastal, "split": split})
 
-        seam_pad = 384 + 2 * G1.PAD_MARGIN
-        sh, ssea = _sample_laea_960_scaled(cds, eds, 46.25, 9.25, n=seam_pad)
-        sc7 = G1.coarse_mean_7680(sh)
-        sc_sz = seam_pad // G1.COARSE_FACTOR
-        ssea_c = ssea.reshape(sc_sz, G1.COARSE_FACTOR, sc_sz, G1.COARSE_FACTOR).mean(axis=(1, 3)).astype(np.float32)
-        sl_s = slice(G1.PAD_MARGIN, G1.PAD_MARGIN + 384)
-        arrays["seam_h"] = sh[sl_s, sl_s].astype(np.float32)
-        arrays["seam_c7680"] = sc7.astype(np.float32)
-        arrays["seam_sea_c"] = ssea_c.astype(np.float32)
+            seam_pad = 384 + 2 * G1.PAD_MARGIN
+            sh, ssea = _sample_laea_960_scaled(cds, eds, 46.25, 9.25, n=seam_pad, wbm_ds=wds)
+            sc7 = G1.coarse_mean_7680(sh)
+            sc_sz = seam_pad // G1.COARSE_FACTOR
+            ssea_c = ssea.reshape(sc_sz, G1.COARSE_FACTOR, sc_sz, G1.COARSE_FACTOR).mean(axis=(1, 3)).astype(np.float32)
+            sl_s = slice(G1.PAD_MARGIN, G1.PAD_MARGIN + 384)
+            arrays["seam_h"] = sh[sl_s, sl_s].astype(np.float32)
+            arrays["seam_c7680"] = sc7.astype(np.float32)
+            arrays["seam_sea_c"] = ssea_c.astype(np.float32)
+        finally:
+            if wds is not None:
+                wds.close()
 
     buyers = EX9._make_macro_buyer_maps(c_sz=G1.PAD_WIN // G1.COARSE_FACTOR)
     for bname, (bc7, bsea) in buyers.items():
@@ -1656,8 +1661,8 @@ def build_cop120_and_exam960_v2(
     return dem_tif, ex9_path
 
 
-def _sample_laea_960_scaled(cop_ds, etopo_ds, lat: float, lon: float, n: int = G1.PAD_WIN) -> tuple[np.ndarray, np.ndarray] | None:
-    """Sample 960 m LAEA window from 0.25 m scaled uint16 `cop120_global_dm.tif` + ETOPO."""
+def _sample_laea_960_scaled(cop_ds, etopo_ds, lat: float, lon: float, n: int = G1.PAD_WIN, wbm_ds=None) -> tuple[np.ndarray, np.ndarray] | None:
+    """Sample 960 m LAEA window from 0.25 m scaled uint16 `cop120_global_dm.tif` + `cop120_wbm.tif` + ETOPO."""
     dst_crs = f"+proj=laea +lat_0={float(lat)} +lon_0={float(lon)} +datum=WGS84 +units=m +no_defs"
     half = 0.5 * n * G1.DX
     dst_tf = from_origin(-half, half, G1.DX, G1.DX)
@@ -1682,6 +1687,18 @@ def _sample_laea_960_scaled(cop_ds, etopo_ds, lat: float, lon: float, n: int = G
         dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
         resampling=Resampling.average,
     )
+    oc = None
+    if wbm_ds is not None:
+        wraw = wbm_ds.read(1, window=win)
+        oc_src = (wraw == 1).astype(np.float32)
+        oc = np.full((n, n), np.nan, dtype=np.float32)
+        if oc_src.any():
+            reproject(
+                source=oc_src, destination=oc,
+                src_transform=src_tf, src_crs=wbm_ds.crs, src_nodata=np.nan,
+                dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
+                resampling=Resampling.average,
+            )
     etopo = np.full((n, n), np.nan, dtype=np.float32)
     reproject(
         source=rasterio.band(etopo_ds, 1), destination=etopo,
@@ -1693,8 +1710,21 @@ def _sample_laea_960_scaled(cop_ds, etopo_ds, lat: float, lon: float, n: int = G
     cop_v = np.isfinite(cop)
     if float(((~cop_v) & (et64 > 5.0)).mean()) > 0.01:
         return None
-    sea = (~cop_v) & (et64 <= 5.0)
-    h_out = np.where(sea, np.minimum(et64, 0.0), np.where(cop_v, cop, et64))
+    if oc is not None:
+        oc_clean = np.where(np.isfinite(oc), oc, np.where(cop_v, 0.0, np.nan))
+        sea_f = np.where(np.isfinite(oc_clean), oc_clean, np.where(et64 <= 5.0, 1.0, 0.0))
+        sea = sea_f >= 0.5
+    else:
+        sea = (~cop_v) & (et64 <= 5.0)
+    cop_clean = np.where(cop_v, cop, et64)
+    if sea.any():
+        dist = ndimage.distance_transform_edt(sea)
+        w = np.clip((dist - 1.0) / 3.0, 0.0, 1.0)
+        sw = w * w * (3.0 - 2.0 * w)
+        h_out = np.where(sea, np.minimum(et64, 0.0) * sw, cop_clean)
+    else:
+        h_out = cop_clean
+    h_out = np.where((~cop_v) & (~sea), et64, h_out)
     return h_out.astype(np.float32), sea.astype(np.float32)
 
 
