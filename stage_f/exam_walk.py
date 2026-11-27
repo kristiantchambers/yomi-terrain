@@ -43,7 +43,7 @@ import numpy as np
 from scipy import ndimage as nd
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[3] if len(HERE.parents) > 3 else HERE
+REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
 import edge_measures  # noqa: E402

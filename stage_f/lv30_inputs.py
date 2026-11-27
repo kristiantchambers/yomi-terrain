@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from scipy import ndimage
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[3]
+REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
 WIN = 256

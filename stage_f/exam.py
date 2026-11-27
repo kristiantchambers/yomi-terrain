@@ -42,7 +42,7 @@ import numpy as np
 from scipy import ndimage as nd
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[3]
+REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 import edge_measures  # noqa: E402
 import hygiene as HYG  # noqa: E402
