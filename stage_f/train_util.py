@@ -240,9 +240,13 @@ def workers_for(streams, gb_each=2.5, keep_gb=24.0, most=12):
 
 def _quiet_gc(_):
     """A batch maker's collector off: the data it shares with the trainer is never garbage, and each collection's pass
-    over it would write every object's header into the maker's own copy of its page."""
+    over it would write every object's header into the maker's own copy of its page. Also pin to 1 CPU thread per worker."""
     import gc
     gc.disable()
+    try:
+        torch.set_num_threads(1)
+    except Exception:
+        pass
 
 
 def batch_stream(make, seed, workers=None, recycle=2000):
