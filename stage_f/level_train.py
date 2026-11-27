@@ -337,24 +337,52 @@ def draw(net, meta, g30, label, clim, n, steps, dev, seed=11, i0=64, tile=256,
     return ground
 
 
+def _bare_c30_win(w):
+    r7 = np.asarray(w["real7"], np.float64)
+    g30 = np.asarray(w["g30"], np.float64).copy()
+    m = r7.shape[0] // 4
+    c_in = r7.reshape(m, 4, m, 4).mean(axis=(1, 3))
+    off = (g30.shape[0] - m) // 2
+    g30[off:off + m, off:off + m] = c_in
+    return g30.astype(np.float32)
+
+
 def sit_exam(net, meta, dev, steps, tile=256, quick=False, amp=False, guide=1.0, guide_net=None):
-    """Run full exam + dial responsiveness probe + beds responsiveness probe."""
+    """Run full exam on bare-earth c30 (when bare_earth_c30=True) + 1-px edge/crest audit + dial & beds probes."""
+    from scipy.ndimage import laplace
     wins, canyon = E.fixture()
     grounds = {}
     sel = wins[:2] if quick else wins
+    use_bare = bool(meta.get("bare_earth_c30", False))
     for w in sel:
-        grounds[w["key"]] = draw(net, meta, w["g30"], w["label"], w["climate_T_sigma_P"], 640, steps, dev, tile=tile, guide=guide, guide_net=guide_net, amp=amp)[E.SQ, E.SQ].astype(np.float32)
+        g30_in = _bare_c30_win(w) if use_bare else w["g30"]
+        grounds[w["key"]] = draw(net, meta, g30_in, w["label"], w["climate_T_sigma_P"], 640, steps, dev, tile=tile, guide=guide, guide_net=guide_net, amp=amp)[E.SQ, E.SQ].astype(np.float32)
     if not quick:
         g = draw(net, meta, canyon["cop30"], canyon["label"], canyon["climate_T_sigma_P"], 1728, steps, dev, tile=tile, guide=guide, guide_net=guide_net, amp=amp)
         grounds["canyon"] = g[64:1792, 64:1792][E.BOX, E.BOX].astype(np.float32)
     rec = E.score(grounds, sel, canyon)
+    laps, crests = [], []
+    by_fam = {}
+    for w in sel:
+        lp = laplace(np.asarray(grounds[w["key"]], np.float64))[4:-4, 4:-4]
+        lt = laplace(np.asarray(w["real7"], np.float64))[4:-4, 4:-4]
+        r_l = float(np.sqrt(np.mean(lp ** 2)) / max(np.sqrt(np.mean(lt ** 2)), 1e-9))
+        r_c = float(np.percentile(np.abs(lp), 98) / max(np.percentile(np.abs(lt), 98), 1e-9))
+        laps.append(r_l); crests.append(r_c)
+        by_fam.setdefault(w["label"], []).append((r_l, r_c))
+    rec["sharp_1px"] = {
+        "lap_1px": round(float(np.median(laps)), 3) if laps else 0.0,
+        "crest_p98": round(float(np.median(crests)), 3) if crests else 0.0,
+        "by_family": {f: {"lap": round(float(np.mean([x[0] for x in v])), 3), "crest": round(float(np.mean([x[1] for x in v])), 3)} for f, v in sorted(by_fam.items())},
+    }
 
     probe_wins = sel[:4] if len(sel) >= 4 else sel
     dial = {}
     for av in (-0.5, 0.0, 0.5):
         ams, fls = [], []
         for w in probe_wins:
-            dg = draw(net, meta, w["g30"], w["label"], w["climate_T_sigma_P"], 640, steps, dev, tile=tile, amount_val=av, guide=guide, guide_net=guide_net, amp=amp)[E.SQ, E.SQ]
+            g30_in = _bare_c30_win(w) if use_bare else w["g30"]
+            dg = draw(net, meta, g30_in, w["label"], w["climate_T_sigma_P"], 640, steps, dev, tile=tile, amount_val=av, guide=guide, guide_net=guide_net, amp=amp)[E.SQ, E.SQ]
             ws = E.window_scores(dg, w["real7"])
             ams.append(ws["amount"])
             if "flats" in ws:
@@ -667,6 +695,7 @@ def main():
                 print("EXAM " + json.dumps({
                     "step": step, "ema": s, "amount_median": q["amount"]["median"],
                     "within_20": q["amount"]["windows_within_20_percent"], "of": q["windows"],
+                    "sharp_1px": rec.get("sharp_1px"),
                     "slope": q["amount"]["slope_in_logs"], "patch_slope": q["amount"]["patches"]["slope_in_logs"],
                     "smoothest": q["amount"]["patches"]["smoothest_quarter"],
                     "roughest": q["amount"]["patches"]["roughest_quarter"],
