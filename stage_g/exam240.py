@@ -1122,8 +1122,17 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
 
         truth = z[f"truth240_{idx}"].astype(np.float64)
         sea = z[f"sea240_{idx}"].astype(np.float64)
-        lake240 = z[f"lake240_{idx}"].astype(np.float64) if f"lake240_{idx}" in z.files else None
-        lake448 = z[f"lake448_{idx}"].astype(np.float32) if f"lake448_{idx}" in z.files else None
+        lake448 = None
+        if f"lake448_{idx}" in z.files:
+            raw_lk = z[f"lake448_{idx}"]
+            lake448 = (raw_lk.astype(np.float32) / 255.0) if (raw_lk.dtype == np.uint8 or float(raw_lk.max()) > 1.5) else np.clip(raw_lk.astype(np.float32), 0.0, 1.0)
+        if f"lake240_{idx}" in z.files:
+            raw_lk2 = z[f"lake240_{idx}"]
+            lake240 = (raw_lk2.astype(np.float64) / 255.0) if (raw_lk2.dtype == np.uint8 or float(raw_lk2.max()) > 1.5) else np.clip(raw_lk2.astype(np.float64), 0.0, 1.0)
+        elif lake448 is not None:
+            lake240 = lake448[96:352, 96:352].astype(np.float64)
+        else:
+            lake240 = None
         pm_c, ps_c, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
         c0_448 = 96 // G.COARSE_FACTOR
         fam = G.norm_family(m["family"])
@@ -1211,7 +1220,14 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
         spm, sps, ss = _plan_from_h(z["seam_truth384"], z["seam_sea48"])
         if mode == "g2":
             import g2_net as N
-            sk384, sc384, csp384 = N.prepare_canvas_cond(spm, ss, g2_scale_meta, blur_s=0.0, drain_keep=True)
+            slk384 = None
+            if "seam_lake384" in z.files:
+                raw_slk = z["seam_lake384"]
+                slk384 = (raw_slk.astype(np.float32) / 255.0) if (raw_slk.dtype == np.uint8 or float(raw_slk.max()) > 1.5) else np.clip(raw_slk.astype(np.float32), 0.0, 1.0)
+            sk384, sc384, csp384 = N.prepare_canvas_cond(
+                spm, ss, g2_scale_meta, blur_s=0.0, drain_keep=True,
+                lake_240=slk384, lake_keep=(1.0 if slk384 is not None else 0.0),
+            )
             fi_alps = G.FAMILIES.index("glacial")
             if g2_steps == 2 and g2_guide == 1.0 and g2_guide_net is None:
                 fwd_f = N.tile_stitch_g2_2step(g2_net, g2_dev, sk384, sc384, csp384, g2_scale_meta, seed=77, fam_idx=fi_alps, reverse_order=False, amp=amp)
@@ -1280,7 +1296,7 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
 
         if is_v2_g2:
             # Non-LiDAR biome preservation probe (source_is_lidar: 0 -> 1 on Everest, Guilin, Sahara, Andes, Amazon)
-            pres_names = [n for n in ("him_everest", "karst_guilin", "sahara_tassili", "andes_iquique", "amazon_central") if n in by_name]
+            pres_names = [n for n in ("him_everest", "karst_guilin", "sahara_tassili", "andes_iquique", "amz_manaus_w") if n in by_name]
             if not pres_names:
                 pres_names = [m["name"] for m in metas if not m.get("has_lidar")][:4]
             d_hp, d_p48, d_flat = [], [], []
@@ -1289,8 +1305,11 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
                 pm_c, _, s_c = _plan_from_h(z[f"h448_{idx}"], z[f"sea56_{idx}"])
                 truth = z[f"truth240_{idx}"].astype(np.float64)
                 sea = z[f"sea240_{idx}"].astype(np.float64)
-                lake240 = z[f"lake240_{idx}"].astype(np.float64) if f"lake240_{idx}" in z.files else None
-                lake448 = z[f"lake448_{idx}"].astype(np.float32) if f"lake448_{idx}" in z.files else None
+                lake448 = None
+                if f"lake448_{idx}" in z.files:
+                    raw_lk = z[f"lake448_{idx}"]
+                    lake448 = (raw_lk.astype(np.float32) / 255.0) if (raw_lk.dtype == np.uint8 or float(raw_lk.max()) > 1.5) else np.clip(raw_lk.astype(np.float32), 0.0, 1.0)
+                lake240 = lake448[96:352, 96:352].astype(np.float64) if lake448 is not None else None
                 fi = G.FAMILIES.index(G.norm_family(m["family"])) if G.norm_family(m["family"]) else -1
                 o0 = g2_draw_pad(pm_c, s_c, out_n=256, crop_c0=c0_448, seed=210 + idx, fam_idx=fi,
                                  lake_448=lake448, lake_keep=(lake448 is not None), source_is_lidar=0.0, source_told=True)
