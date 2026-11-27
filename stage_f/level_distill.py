@@ -143,7 +143,8 @@ def exam75_score(rec: dict) -> float:
     sm = float(q["amount"]["patches"]["smoothest_quarter"])
     rg = float(q["amount"]["patches"]["roughest_quarter"])
     kid = max(0.0, float(q["look"]["kid"]))
-    return round(2.0 * abs(am - 1.0) + 1.5 * abs(fl - 1.0) + 1.0 * abs(sm - 1.0) + 1.0 * abs(rg - 1.0) + 0.5 * kid, 5)
+    floor95 = max(0.0, 0.95 - am) + max(0.0, 0.95 - sm) + max(0.0, 0.95 - rg)
+    return round(2.0 * abs(am - 1.0) + 1.5 * abs(fl - 1.0) + 1.0 * abs(sm - 1.0) + 1.0 * abs(rg - 1.0) + 0.5 * kid + 8.0 * floor95, 5)
 
 
 def set_requires_grad(mod, flag):
@@ -391,7 +392,7 @@ def main():
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
                 x_gen_det = LN.denoise(run_s, z_gen * LN.SMAX, s_max, cond_sp, cond_vec).float()
             u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.4) + u_dm * (math.log(25.0) - math.log(0.4)))
+            s_dm = torch.exp(math.log(0.12) + u_dm * (math.log(25.0) - math.log(0.12)))
             x_dm = x_gen_det + s_dm.view(-1, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
 
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
@@ -556,7 +557,7 @@ def main():
 
         with torch.no_grad():
             u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.4) + u_dm * (math.log(25.0) - math.log(0.4)))
+            s_dm = torch.exp(math.log(0.12) + u_dm * (math.log(25.0) - math.log(0.12)))
             z_dm = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
             x_dm = x_gen.detach() + s_dm.view(-1, 1, 1, 1) * z_dm
             d_real = teacher_guided(run_t, run_g, x_dm, s_dm, cond_sp, cond_vec, a.guide, amp=a.amp)

@@ -71,9 +71,10 @@ def exam_walk_score(rec: dict) -> float:
     kid05 = max(0.0, float(s["dx_05m"].get("kid", 1.0)))
     amc = float(s["cascade_2pass"].get("amount_med", 0.5))
     kidc = max(0.0, float(s["cascade_2pass"].get("kid", 1.0)))
+    floor95 = max(0.0, 0.95 - am2) + max(0.0, 0.95 - am05) + 1.5 * max(0.0, 0.95 - amc)
     return round(
         1.5 * abs(am2 - 1.0) + 1.5 * abs(am05 - 1.0) + 2.0 * abs(amc - 1.0)
-        + 1.0 * abs(fl2 - 1.0) + 1.0 * abs(fl05 - 1.0) + 0.5 * kidc + 0.3 * kid05,
+        + 1.0 * abs(fl2 - 1.0) + 1.0 * abs(fl05 - 1.0) + 0.5 * kidc + 0.3 * kid05 + 8.0 * floor95,
         5,
     )
 
@@ -296,7 +297,7 @@ def main():
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
                 x_gen_det = LN.denoise(run_s, z_gen * LN.SMAX, s_max, cond_sp, cond_vec).float()
             u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.4) + u_dm * (math.log(25.0) - math.log(0.4)))
+            s_dm = torch.exp(math.log(0.12) + u_dm * (math.log(25.0) - math.log(0.12)))
             x_dm = x_gen_det + s_dm.view(-1, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
 
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
@@ -467,7 +468,7 @@ def main():
 
         with torch.no_grad():
             u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.4) + u_dm * (math.log(25.0) - math.log(0.4)))
+            s_dm = torch.exp(math.log(0.12) + u_dm * (math.log(25.0) - math.log(0.12)))
             z_dm = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
             x_dm = x_gen.detach() + s_dm.view(-1, 1, 1, 1) * z_dm
             d_real = teacher_guided(run_t, run_g, x_dm, s_dm, cond_sp, cond_vec, a.guide, amp=a.amp)
