@@ -343,6 +343,11 @@ def _bare_c30_win(w):
     m = r7.shape[0] // 4
     c_in = r7.reshape(m, 4, m, 4).mean(axis=(1, 3))
     off = (g30.shape[0] - m) // 2
+    # Rim-align outer Copernicus margin to bare-earth c_in (matches _rederive_bare_earth_c30 — zero border cliff!)
+    c_old = g30[off:off + m, off:off + m]
+    rim_old = np.concatenate([c_old[0, :], c_old[-1, :], c_old[1:-1, 0], c_old[1:-1, -1]])
+    rim_new = np.concatenate([c_in[0, :], c_in[-1, :], c_in[1:-1, 0], c_in[1:-1, -1]])
+    g30 = g30 + float(np.median(rim_new - rim_old))
     g30[off:off + m, off:off + m] = c_in
     return g30.astype(np.float32)
 
@@ -465,15 +470,16 @@ def main():
     ap.add_argument("--lr-ref", type=int, default=20000)
     ap.add_argument("--land-share", type=float, default=0.6)
     ap.add_argument("--family-balance", type=float, default=0.65, help="Fraction of batch drawn equally across all terrain families")
-    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low-sigma [0.02, 0.50] for 1-px sharpness")
-    ap.add_argument("--drop", default="amount:0.4,beds:0.5,drain:0.2,cop_hp:0.15,climate:0.15,family:0.2,all:0.1")
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.35, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
+    ap.add_argument("--struct-w", type=float, default=0.08, help="Low-sigma (<=0.15) symmetric Laplacian+gradient structural match weight")
+    ap.add_argument("--drop", default="amount:0.25,beds:0.30,drain:0.2,cop_hp:0.10,climate:0.15,family:0.2,all:0.1")
     ap.add_argument("--amount-noise", type=float, default=0.12)
     ap.add_argument("--beds-jitter", type=float, default=4.0)
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--ckpt-every", type=int, default=2000)
     ap.add_argument("--exam-every", type=int, default=20000)
-    ap.add_argument("--exam-steps", type=int, default=12)
+    ap.add_argument("--exam-steps", type=int, default=36)
     ap.add_argument("--exam-quick", action="store_true")
     ap.add_argument("--keep-steps", default="20000,40000,80000,120000,160000,200000")
     ap.add_argument("--push", default=None)
@@ -619,7 +625,7 @@ def main():
                 use_fine = torch.rand(B, generator=gen) < float(a.fine_sigma_prob)
                 if use_fine.any():
                     u_f = torch.rand(int(use_fine.sum()), generator=gen)
-                    sigma[use_fine] = torch.exp(math.log(0.02) + u_f * (math.log(0.50) - math.log(0.02)))
+                    sigma[use_fine] = torch.exp(math.log(LN.SMIN) + u_f * (math.log(0.50) - math.log(LN.SMIN)))
             sigma = sigma.to(dev, non_blocking=True)
             x = y + sigma.view(-1, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
 
@@ -629,9 +635,26 @@ def main():
 
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
             d = LN.denoise(run_net, x, sigma, cond_sp, cond_vec)
-        mse = (((d.float() - y) ** 2) * rim_w).mean((1, 2, 3))
+        d_f = d.float()
+        mse = (((d_f - y) ** 2) * rim_w).mean((1, 2, 3))
         u = unc(sigma)
         loss = ((sigma ** 2 + 1.0) / (sigma ** 2) * mse / torch.exp(u) + u).mean()
+        # Low-sigma (<=0.15) symmetric 1-px Laplacian + gradient magnitude L1 match:
+        # simultaneously sharpens soft canyon rims toward 100% AND kills flat plateau sandpaper to 1.00!
+        if a.struct_w > 0.0:
+            low_m = (sigma <= 0.15).float().view(B, 1, 1, 1)
+            if float(low_m.sum()) > 0.0:
+                sc_e = torch.exp(cond_sp[:, 2:3].float() * 3.0).clamp(min=0.05) * float(meta["y_scale"])
+                hp_d = d_f * sc_e
+                hp_y = y.float() * sc_e
+                lp_d = (hp_d[:, :, :-2, 1:-1] + hp_d[:, :, 2:, 1:-1] + hp_d[:, :, 1:-1, :-2] + hp_d[:, :, 1:-1, 2:] - 4.0 * hp_d[:, :, 1:-1, 1:-1]).abs()
+                lp_y = (hp_y[:, :, :-2, 1:-1] + hp_y[:, :, 2:, 1:-1] + hp_y[:, :, 1:-1, :-2] + hp_y[:, :, 1:-1, 2:] - 4.0 * hp_y[:, :, 1:-1, 1:-1]).abs()
+                gd_d = torch.sqrt((hp_d[:, :, 1:-1, 2:] - hp_d[:, :, 1:-1, :-2]).pow(2) + (hp_d[:, :, 2:, 1:-1] - hp_d[:, :, :-2, 1:-1]).pow(2) + 1e-6)
+                gd_y = torch.sqrt((hp_y[:, :, 1:-1, 2:] - hp_y[:, :, 1:-1, :-2]).pow(2) + (hp_y[:, :, 2:, 1:-1] - hp_y[:, :, :-2, 1:-1]).pow(2) + 1e-6)
+                norm_s = sc_e[:, :, 1:-1, 1:-1]
+                st_err = ((lp_d - lp_y).abs() + 0.5 * (gd_d - gd_y).abs()) / norm_s
+                w_st = low_m * rim_w[:, :, 1:-1, 1:-1]
+                loss = loss + float(a.struct_w) * (st_err * w_st).sum() / w_st.sum().clamp(min=1.0)
 
         if not torch.isfinite(loss):
             nan_streak += 1

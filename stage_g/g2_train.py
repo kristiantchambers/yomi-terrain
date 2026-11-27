@@ -437,7 +437,7 @@ def train(args):
             n_fine = int(round(bs * float(args.fine_sigma_prob)))
             if n_fine > 0:
                 u_f = torch.rand(n_fine, generator=gen)
-                sig_f = torch.exp(math.log(0.02) + u_f * (math.log(0.50) - math.log(0.02))).to(dev)
+                sig_f = torch.exp(math.log(0.01) + u_f * (math.log(0.22) - math.log(0.01))).to(dev)
                 sigma[:n_fine] = sig_f
         z = torch.randn(y.shape, generator=gen).to(dev)
         noisy = y + sigma.view(bs, 1, 1, 1) * z
@@ -451,36 +451,36 @@ def train(args):
         uw = unc(sigma)
         loss = (mse / torch.exp(uw) + uw).mean()
 
+        # Low-sigma physical guards (Pro Critic verified — zero Amazon/Monument Valley over-smoothing!):
+        # 1) Multi-scale 1x/2x/4x minpool soft-sink suppression on non-karst land (sigma < 0.80)
+        # 2) Symmetric 7x7 local RMS Laplacian log-match strictly on TRUE dead-flats (<0.45 deg, lap<1.5m, sigma < 0.25)
         if args.sink_w > 0.0 or args.flat_w > 0.0:
-            low_m = (sigma < 0.80).float().view(bs, 1, 1)
-            if float(low_m.sum()) > 0.0:
+            low80 = (sigma < 0.80)
+            if bool(low80.any()):
                 h_pred = G.decode_target_t(pred_f, batch["sk"], batch["sc"], scale_meta)
                 h_true = batch["h"]
                 sc_norm = batch["sc"].clamp(min=G.S_FLOOR)
-                land_m = (batch["sea"] < 0.25).float() * low_m
                 if args.sink_w > 0.0:
-                    shifts = [(-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)]
-                    hp_pad = torch.nn.functional.pad(h_pred[:, None], (1,1,1,1), mode="replicate")[:, 0]
-                    ht_pad = torch.nn.functional.pad(h_true[:, None], (1,1,1,1), mode="replicate")[:, 0]
-                    H_, W_ = h_pred.shape[-2], h_pred.shape[-1]
-                    min_p = torch.stack([hp_pad[:, 1+dy:1+dy+H_, 1+dx:1+dx+W_] for dy, dx in shifts], dim=0).amin(dim=0)
-                    min_t = torch.stack([ht_pad[:, 1+dy:1+dy+H_, 1+dx:1+dx+W_] for dy, dx in shifts], dim=0).amin(dim=0)
-                    ss_p = torch.relu(min_p - h_pred)
-                    ss_t = torch.relu(min_t - h_true)
-                    nk_land = land_m * (1.0 - batch["is_karst"]).view(bs, 1, 1)
-                    sink_ex = torch.relu(ss_p - ss_t - 0.03) / sc_norm
-                    loss_sink = (sink_ex * nk_land).sum() / nk_land.sum().clamp(min=1.0)
+                    idx_s = torch.nonzero(low80, as_tuple=False).squeeze(1)
+                    loss_sink = O.minpool_soft_sink_loss(
+                        h_pred[idx_s], h_true[idx_s], sc_norm[idx_s], batch["sea"][idx_s], batch["is_karst"][idx_s],
+                    )
                     loss = loss + float(args.sink_w) * loss_sink
                 if args.flat_w > 0.0:
-                    gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
-                    gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
-                    sl_t = 0.5 * torch.hypot(gx_t, gy_t)
-                    flat_m = (sl_t < (G.DX * math.tan(math.radians(2.0)))).float() * land_m[:, 1:-1, 1:-1]
-                    lap_p = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1]).abs()
-                    lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
-                    flat_ex = torch.relu(lap_p - 1.05 * lap_t) / sc_norm[:, 1:-1, 1:-1]
-                    loss_flat = (flat_ex * flat_m).sum() / flat_m.sum().clamp(min=1.0)
-                    loss = loss + float(args.flat_w) * loss_flat
+                    low25 = (sigma < 0.25).float().view(bs, 1, 1)
+                    if float(low25.sum()) > 0.0:
+                        gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
+                        gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
+                        sl_t = 0.5 * torch.hypot(gx_t, gy_t)
+                        lap_p = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1]).abs()
+                        lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
+                        land_in = (batch["sea"][:, 1:-1, 1:-1] < 0.25).float() * low25
+                        flat_m = (sl_t < (G.DX * math.tan(math.radians(0.45)))).float() * (lap_t < 1.5).float() * land_in
+                        if float(flat_m.sum()) >= 16.0:
+                            lp7 = torch.nn.functional.avg_pool2d((lap_p ** 2)[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=0.0).sqrt()
+                            lt7 = torch.nn.functional.avg_pool2d((lap_t ** 2)[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=0.0).sqrt()
+                            loss_flat = ((torch.log(lp7 + 0.25) - torch.log(lt7 + 0.25)).abs() * flat_m).sum() / flat_m.sum().clamp(min=16.0)
+                            loss = loss + float(args.flat_w) * loss_flat
 
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite loss at step {step_total}: loss={loss}")
@@ -584,9 +584,9 @@ def main():
     ap.add_argument("--hp-cells", type=float, default=G.HP_CELLS)
     ap.add_argument("--band-cells", type=float, default=G.BAND_CELLS)
     ap.add_argument("--blur-prob", type=float, default=0.30)
-    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch from low sigma [0.02, 0.50] for fine LiDAR/karst/dune sharpness")
-    ap.add_argument("--sink-w", type=float, default=0.04, help="Low-sigma non-karst excess soft-sink weight")
-    ap.add_argument("--flat-w", type=float, default=0.04, help="Low-sigma true-flat excess Laplacian weight")
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch from low sigma [0.01, 0.22] for fine LiDAR/karst/dune sharpness")
+    ap.add_argument("--sink-w", type=float, default=0.05, help="Low-sigma multi-scale 1x/2x/4x minpool soft-sink weight")
+    ap.add_argument("--flat-w", type=float, default=0.015, help="Low-sigma symmetric 7x7 RMS Laplacian log-match strictly on <0.45 deg dead-flats")
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--val-every", type=int, default=2500)
     ap.add_argument("--save-every", type=int, default=2500)

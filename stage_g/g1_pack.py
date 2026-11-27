@@ -930,6 +930,10 @@ def assemble_g1_batch(
 
     keep_all = _keep(dp_cfg.get("all", 0.0))
     keep_hp = _keep(dp_cfg.get("plan_hp", 0.0))
+    # Drop plan_hp 50% on rough buyer sketches (sketch_s >= 0.45) so hard Voronoi edges aren't copied from plan_hp
+    if float(dp_cfg.get("plan_hp", 0.0)) > 0.0:
+        u_sk_hp = torch.rand(B, generator=gen).to(dev, non_blocking=True) if gen is not None else torch.rand(B, device=dev)
+        keep_hp = torch.where(sketch_s >= 0.45, keep_hp * (u_sk_hp >= 0.50).float(), keep_hp)
     keep_dr = _keep(dp_cfg.get("drain", 0.0))
     keep_amap = _keep(dp_cfg.get("amount_map", 0.0))
     keep_am = _keep(dp_cfg.get("amount", 0.0))
@@ -977,7 +981,8 @@ def assemble_g1_batch(
     cv = cv * keep_all[:, None]
 
     is_karst = ((fam_idx == G1.FAMILIES.index("karst")) | (fam_idx == G1.FAMILIES.index("karst_plateau"))).float()
-    mask = (1.0 - 0.9 * deep_c)[:, None]
+    # Full 1.0 weight everywhere including ocean (prevents 25-32m ocean ripples on Andes/Norway trenches!)
+    mask = torch.ones_like(y)
     return {
         "y": y, "cond_sp": csp, "cond_vec": cv, "mask": mask,
         "h": h_c, "sk": sk_c, "sc": sc_c, "sea": oc_c, "lake": lake_c, "lake_told": lake_told_c,

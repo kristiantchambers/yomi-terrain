@@ -226,24 +226,25 @@ class LevelUNet(nn.Module):
 
 def denoise(net, x, sigma, cond_sp, cond_vec, sd=1.0, return_mid=False, return_feats=False):
     """EDM preconditioned denoiser: x [B, 1, H, W], sigma [B], cond_sp [B, 7, H, W], cond_vec [B, cond_dim]."""
-    s = sigma.view(-1, 1, 1, 1)
+    xf = x.float()
+    s = sigma.float().view(-1, 1, 1, 1)
     c_skip = sd ** 2 / (s ** 2 + sd ** 2)
     c_out = s * sd / torch.sqrt(s ** 2 + sd ** 2)
     c_in = 1.0 / torch.sqrt(s ** 2 + sd ** 2)
-    xin = torch.cat([c_in * x, cond_sp], 1)
-    t = torch.log(sigma) / 4.0
+    xin = torch.cat([c_in * xf, cond_sp.float()], 1)
+    t = torch.log(sigma.float()) / 4.0
     if return_feats:
         f, feats = net(xin, t, cond_vec, return_feats=True)
-        return c_skip * x + c_out * f, feats
+        return c_skip * xf + c_out * f.float(), feats
     if return_mid:
         f, h_mid = net(xin, t, cond_vec, return_mid=True)
-        return c_skip * x + c_out * f, h_mid
-    return c_skip * x + c_out * net(xin, t, cond_vec)
+        return c_skip * xf + c_out * f.float(), h_mid
+    return c_skip * xf + c_out * net(xin, t, cond_vec).float()
 
 
 @torch.no_grad()
 def sample(net, cond_sp, cond_vec, steps, seed, noise=None, guide=1.0, guide_net=None, amp=False):
-    """Karras Heun sampler. guide != 1 uses CFG (zeroing cond_sp & cond_vec) unless guide_net is given (autoguidance)."""
+    """Karras Heun sampler. Always runs FP32 below sigma<0.25 to eliminate 7-bit bfloat16 flat-ground sandpaper."""
     dev = cond_sp.device
     g = torch.Generator(device="cpu").manual_seed(seed)
     ts = ((SMAX ** (1 / 7) + torch.arange(steps, dtype=torch.float32) / (steps - 1) * (SMIN ** (1 / 7) - SMAX ** (1 / 7))) ** 7
@@ -257,7 +258,8 @@ def sample(net, cond_sp, cond_vec, steps, seed, noise=None, guide=1.0, guide_net
 
     def step_fn(xi, ti):
         sig = ti.expand(xi.shape[0])
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
+        use_amp = bool(amp and (float(ti) >= 0.25) and dev.type in ("cuda", "cpu"))
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp):
             d = denoise(net, xi, sig, cond_sp, cond_vec).float()
             if guide != 1.0:
                 if guide_net is not None:

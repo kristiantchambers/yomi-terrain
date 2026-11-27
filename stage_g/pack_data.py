@@ -525,8 +525,17 @@ class G2ShardDataset:
         self._paired_cop_pool = tr[p_tr & (self.source_is_lidar[tr] <= 0.5)]
         non_p = tr[~p_tr] if (len(self._paired_lid_pool) > 0 and len(self._paired_cop_pool) > 0) else tr
         f_tr = self.fam_idx[non_p]
-        fam_pools = [non_p[f_tr == fi] for fi in range(len(G.FAMILIES))]
-        fam_pools = [p for p in fam_pools if len(p) > 0]
+        hard_fams = {G.FAMILIES.index(fn) for fn in ("karst", "karst_plateau", "table_mountains", "granite_domes") if fn in G.FAMILIES}
+        fam_pools = []
+        fam_weights = []
+        for fi in range(len(G.FAMILIES)):
+            pool = non_p[f_tr == fi]
+            if len(pool) > 0:
+                fam_pools.append(pool)
+                fam_weights.append(2.0 if fi in hard_fams else 1.0)
+        self._fam_probs = np.array(fam_weights, dtype=np.float64)
+        if len(self._fam_probs) > 0:
+            self._fam_probs /= self._fam_probs.sum()
         other_pool = non_p[f_tr < 0]
         return fam_pools, other_pool
 
@@ -561,7 +570,11 @@ class G2ShardDataset:
                 n_fam = rem if len(other_pool) == 0 else int(round(rem * float(family_share)))
                 n_other = rem - n_fam
                 if n_fam > 0:
-                    f_picks = rng.integers(0, len(fam_pools), size=n_fam)
+                    probs = getattr(self, "_fam_probs", None)
+                    if probs is not None and len(probs) == len(fam_pools):
+                        f_picks = rng.choice(len(fam_pools), size=n_fam, p=probs)
+                    else:
+                        f_picks = rng.integers(0, len(fam_pools), size=n_fam)
                     for k, fp in enumerate(f_picks):
                         pool = fam_pools[int(fp)]
                         out[n_pair + k] = pool[int(rng.integers(0, len(pool)))]
@@ -646,7 +659,7 @@ class G2ShardDataset:
 
 DEFAULT_DROP: dict[str, float] = {
     "all": 0.10,
-    "plan_hp": 0.15,
+    "plan_hp": 0.05,
     "drain": 0.25,
     "source": 0.15,
     "lake": 0.50,
@@ -854,7 +867,7 @@ def assemble_g2_batch(
 
     karst_ids = (G.FAMILIES.index("karst"), G.FAMILIES.index("karst_plateau"))
     is_karst = ((fam_idx == karst_ids[0]) | (fam_idx == karst_ids[1])).float()
-    mask = (1.0 - 0.9 * deep_c)[:, None]
+    mask = torch.ones_like(y)
 
     return {
         "y": y, "cond_sp": csp, "cond_vec": cv, "mask": mask,

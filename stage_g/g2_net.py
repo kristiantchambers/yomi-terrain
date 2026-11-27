@@ -431,7 +431,8 @@ def sample_g2(net: nn.Module, cond_sp: torch.Tensor, cond_vec: torch.Tensor, ste
 
     def step_fn(xi, ti):
         sig = ti.expand(B)
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
+        use_amp = bool(amp and (float(ti) >= 0.25) and dev.type in ("cuda", "cpu"))
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp):
             d = denoise_g2(net, xi, sig, cond_sp, cond_vec).float()
             if guide != 1.0 and (sig_lo <= float(ti) <= sig_hi):
                 u = (denoise_g2(guide_net, xi, sig, cond_sp, cond_vec).float() if guide_net is not None
