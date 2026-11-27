@@ -45,12 +45,15 @@ def _g1_worker_init(_):
 
 class _G1RawPrefetchDS(torch.utils.data.IterableDataset):
     def __init__(self, ds: P1.G1ShardDataset, indices: np.ndarray, bs: int, seed: int,
-                 family_share: float = 0.55, sketch_prob: float = 0.50):
+                 family_share: float = 0.65, sketch_prob: float = 0.50):
         self.ds = ds
         self.indices = np.asarray(indices, dtype=np.int64)
-        self.fam_pool = self.indices[ds.has_fam[self.indices]]
-        self.glob_pool = self.indices[~ds.has_fam[self.indices]]
-        self.use_split = bool(len(self.fam_pool) > 0 and len(self.glob_pool) > 0 and family_share > 0.0)
+        # Equal per-family pools so scarce biomes (karst, sand_sea, table_mountains, fjords) get equal updates!
+        f_idx = ds.fam_idx[self.indices]
+        self.fam_pools = [self.indices[f_idx == fi] for fi in range(len(G1.FAMILIES))]
+        self.fam_pools = [p for p in self.fam_pools if len(p) > 0]
+        self.glob_pool = self.indices[f_idx < 0]
+        self.use_split = bool(len(self.fam_pools) > 0 and len(self.glob_pool) > 0 and family_share > 0.0)
         self.family_share = float(family_share)
         self.sketch_prob = float(sketch_prob)
         self.bs = int(bs)
@@ -60,10 +63,16 @@ class _G1RawPrefetchDS(torch.utils.data.IterableDataset):
         if self.use_split:
             n_f = int(round(self.bs * self.family_share))
             n_g = self.bs - n_f
-            return np.concatenate([
-                rng.choice(self.fam_pool, size=n_f, replace=True),
-                rng.choice(self.glob_pool, size=n_g, replace=True),
-            ])
+            out = np.empty(self.bs, dtype=np.int64)
+            if n_f > 0:
+                picks = rng.integers(0, len(self.fam_pools), size=n_f)
+                for k, fp in enumerate(picks):
+                    pool = self.fam_pools[int(fp)]
+                    out[k] = pool[int(rng.integers(0, len(pool)))]
+            if n_g > 0:
+                out[n_f:] = self.glob_pool[rng.integers(0, len(self.glob_pool), size=n_g)]
+            rng.shuffle(out)
+            return out
         return rng.choice(self.indices, size=self.bs, replace=True)
 
     def __iter__(self):
@@ -311,6 +320,12 @@ def train(args):
         bs = y.shape[0]
 
         sigma = torch.exp(torch.randn(bs, generator=gen) * args.p_std + args.p_mean_256).clamp(N.SMIN, N.SMAX).to(dev)
+        if args.fine_sigma_prob > 0.0:
+            n_fine = int(round(bs * float(args.fine_sigma_prob)))
+            if n_fine > 0:
+                u_f = torch.rand(n_fine, generator=gen)
+                sig_f = torch.exp(math.log(0.02) + u_f * (math.log(0.50) - math.log(0.02))).to(dev)
+                sigma[:n_fine] = sig_f
         z = torch.randn(y.shape, generator=gen).to(dev)
         noisy = y + sigma.view(bs, 1, 1, 1) * z
 
@@ -322,6 +337,41 @@ def train(args):
         mse = ((pred_f - y).pow(2) * w_edm * mask).sum(dim=(2, 3)) / m_sum
         uw = unc(sigma)
         loss = (mse / torch.exp(uw) + uw).mean()
+
+        # Low-sigma physical guards (only for sigma < 0.8 so coarse diffusion score is untouched):
+        # 1) Excess 8-neighbor soft-sink suppression on non-karst land (cuts 2x trapped pits toward 1.0x)
+        # 2) Excess |Laplacian| suppression on flat land/coastal shelves (kills +76% coastal flat noise)
+        if args.sink_w > 0.0 or args.flat_w > 0.0:
+            low_m = (sigma < 0.80).float().view(bs, 1, 1)
+            if float(low_m.sum()) > 0.0:
+                h_pred = G1.decode_target_t(pred_f, batch["sk"], batch["sc"], scale_meta)
+                h_true = batch["h"]
+                sc_norm = batch["sc"].clamp(min=G1.S_FLOOR)
+                land_m = (batch["sea"] < 0.25).float() * low_m
+                if args.sink_w > 0.0:
+                    shifts = [(-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)]
+                    hp_pad = torch.nn.functional.pad(h_pred[:, None], (1,1,1,1), mode="replicate")[:, 0]
+                    ht_pad = torch.nn.functional.pad(h_true[:, None], (1,1,1,1), mode="replicate")[:, 0]
+                    H_, W_ = h_pred.shape[-2], h_pred.shape[-1]
+                    min_p = torch.stack([hp_pad[:, 1+dy:1+dy+H_, 1+dx:1+dx+W_] for dy, dx in shifts], dim=0).amin(dim=0)
+                    min_t = torch.stack([ht_pad[:, 1+dy:1+dy+H_, 1+dx:1+dx+W_] for dy, dx in shifts], dim=0).amin(dim=0)
+                    ss_p = torch.relu(min_p - h_pred)
+                    ss_t = torch.relu(min_t - h_true)
+                    nk_land = land_m * (1.0 - batch["is_karst"]).view(bs, 1, 1)
+                    sink_ex = torch.relu(ss_p - ss_t - 0.05) / sc_norm
+                    loss_sink = (sink_ex * nk_land).sum() / nk_land.sum().clamp(min=1.0)
+                    loss = loss + float(args.sink_w) * loss_sink
+                if args.flat_w > 0.0:
+                    # True flat land (< 2 deg slope @ 960 m -> |grad| < 960 * tan(2 deg) = 33.5 m/px)
+                    gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
+                    gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
+                    sl_t = 0.5 * torch.hypot(gx_t, gy_t)
+                    flat_m = (sl_t < (G1.DX * math.tan(math.radians(2.0)))).float() * land_m[:, 1:-1, 1:-1]
+                    lap_p = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1]).abs()
+                    lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
+                    flat_ex = torch.relu(lap_p - 1.05 * lap_t) / sc_norm[:, 1:-1, 1:-1]
+                    loss_flat = (flat_ex * flat_m).sum() / flat_m.sum().clamp(min=1.0)
+                    loss = loss + float(args.flat_w) * loss_flat
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite G1 loss at step {step_total}: {loss}")
 
@@ -416,8 +466,11 @@ def main():
     ap.add_argument("--p-mean-256", type=float, default=math.log(2.0))
     ap.add_argument("--p-std", type=float, default=1.5)
     ap.add_argument("--guide-steps", default="10000,20000")
-    ap.add_argument("--family-share", type=float, default=0.55)
+    ap.add_argument("--family-share", type=float, default=0.65)
     ap.add_argument("--sketch-prob", type=float, default=0.50)
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low sigma [0.02, 0.50] for fine karst/dune/crest detail")
+    ap.add_argument("--sink-w", type=float, default=0.05, help="Low-sigma non-karst excess soft-sink weight")
+    ap.add_argument("--flat-w", type=float, default=0.05, help="Low-sigma true-flat excess Laplacian weight (coastal shelves & valleys)")
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--val-every", type=int, default=2500)
     ap.add_argument("--save-every", type=int, default=2500)

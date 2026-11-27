@@ -434,7 +434,8 @@ def degrade_coarse_7680(
         sig = 0.45 + 1.75 * s
         out = ndimage.gaussian_filter(a, sig, mode="mirror")
     elif mode == "voronoi":
-        # Azgaar-like coarse polygonal provinces
+        # Azgaar-like coarse polygonal provinces (including 100% pure unblended hard polygons for s>=0.50
+        # so World Builder learns to completely erase straight polygon seams instead of letting them bleed through)
         k = int(round(64 - 46 * s))  # 52..18 cells on 40x40
         k = max(12, min(80, k + int(rng.integers(-4, 5))))
         sy = rng.uniform(0.0, H, size=k)
@@ -443,25 +444,38 @@ def degrade_coarse_7680(
         d2 = (yy[:, :, None] - sy[None, None, :]) ** 2 + (xx[:, :, None] - sx[None, None, :]) ** 2
         cid = np.argmin(d2, axis=2)
         vor = np.empty_like(a)
+        a_std = max(float(np.std(a)), 25.0)
+        jitter_cell = (s >= 0.50) and (rng.random() < 0.60)
         for ci in range(k):
             m = cid == ci
             if m.any():
-                vor[m] = a[m].mean()
-        # Mix hard polygon facets with mild smoothing so both sharp Azgaar & soft painted polygons are covered
-        sig = 0.35 + 0.55 * s if rng.random() < 0.6 else 0.0
-        vor_s = ndimage.gaussian_filter(vor, sig, mode="mirror") if sig > 0.0 else vor
-        out = (1.0 - 0.85 * s) * a + (0.85 * s) * vor_s
+                val = float(a[m].mean())
+                if jitter_cell:
+                    val += float(rng.normal(0.0, 0.05 * a_std * s))
+                vor[m] = val
+        pure_hard = (s >= 0.50) and (rng.random() < 0.60)
+        if pure_hard:
+            out = vor
+        else:
+            sig = 0.35 + 0.55 * s if rng.random() < 0.5 else 0.0
+            vor_s = ndimage.gaussian_filter(vor, sig, mode="mirror") if sig > 0.0 else vor
+            w_vor = min(1.0, 0.55 + 0.55 * s)
+            out = (1.0 - w_vor) * a + w_vor * vor_s
     elif mode == "stepped":
-        # Painted contour / terraced sketch
+        # Painted contour / terraced sketch (60% 100% pure unblended stairs for s>=0.50)
         base = ndimage.gaussian_filter(a, 0.4 + 0.8 * s, mode="mirror")
         lo, hi = float(np.percentile(base, 2)), float(np.percentile(base, 98))
         span = max(hi - lo, 25.0)
         n_steps = max(5, int(round(18 - 12 * s)))
         step = span / float(n_steps)
         quant = np.round((base - lo) / step) * step + lo
-        if rng.random() < 0.5:
-            quant = ndimage.gaussian_filter(quant, 0.45, mode="mirror")
-        out = (1.0 - 0.85 * s) * base + (0.85 * s) * quant
+        if (s >= 0.50) and (rng.random() < 0.60):
+            out = quant
+        else:
+            if rng.random() < 0.5:
+                quant = ndimage.gaussian_filter(quant, 0.45, mode="mirror")
+            w_q = min(1.0, 0.55 + 0.55 * s)
+            out = (1.0 - w_q) * base + w_q * quant
     elif mode == "noise":
         base = ndimage.gaussian_filter(a, 0.5 + 1.2 * s, mode="mirror")
         amp = float(np.std(base)) * (0.06 + 0.16 * s)

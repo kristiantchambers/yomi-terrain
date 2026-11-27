@@ -480,6 +480,10 @@ def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray,
     b_d = _band_rms_6(d)
     b_t = _band_rms_6(t)
     b_ratios = [round(a / max(b, 0.1), 4) for a, b in zip(b_d, b_t)]
+    # Land-only finest band (sigma=1) so smooth ETOPO ocean never distorts coastal sharpness!
+    b0_d_l = (d - ndimage.gaussian_filter(d, 1.0, mode="mirror"))[sl, sl][land]
+    b0_t_l = (t - ndimage.gaussian_filter(t, 1.0, mode="mirror"))[sl, sl][land]
+    land_b0_ratio = round(float(b0_d_l.std() / max(b0_t_l.std(), 0.1)), 4) if land.sum() >= 100 else b_ratios[0]
 
     beta_d = _psd_slope(d)
     beta_t = _psd_slope(t)
@@ -577,6 +581,7 @@ def score_window(drawn: np.ndarray, truth: np.ndarray, sea_mask: np.ndarray,
         "lake_std_m": lake_std_m,
         "hp_ratio": round(hp_ratio, 4),
         "band0_ratio": b_ratios[0],
+        "land_b0_ratio": land_b0_ratio,
         **psd_fft,
         "hess_p95_ratio": hess_ratio,
         "relief_1920m_ratios": _block_rms_ratios(d, t, sea_mask, 8),
@@ -1454,6 +1459,36 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
             ],
         }
 
+    by_fam_sc: dict[str, list[dict]] = {}
+    for m in metas:
+        nm = m["name"]
+        if nm in per_window:
+            fam_k = G.norm_family(m.get("family", "")) or m.get("block", "other")
+            by_fam_sc.setdefault(fam_k, []).append(per_window[nm])
+    by_family = {
+        fk: {
+            "n": len(ss),
+            "hp": round(float(np.median([s["hp_ratio"] for s in ss])), 4),
+            "b0_land": round(float(np.median([s["land_b0_ratio"] for s in ss])), 4),
+            "psd48": round(float(np.median([s["psd_048_070_ratio"] for s in ss])), 4),
+            "ownflat_nw": round(float(np.median([s["ownflat_lap_nowat_ratio"] for s in ss])), 4),
+            "pit10": [
+                round(float(np.median([s["hydro_drawn"]["flood_pit_gt10m_pct"] for s in ss])), 2),
+                round(float(np.median([s["hydro_truth"]["flood_pit_gt10m_pct"] for s in ss])), 2),
+            ],
+            "ssink": [
+                round(float(np.median([s["soft_sink_m_drawn"] for s in ss])), 5),
+                round(float(np.median([s["soft_sink_m_truth"] for s in ss])), 5),
+            ],
+        }
+        for fk, ss in sorted(by_fam_sc.items())
+    }
+    worst_windows = {
+        "psd48": [(k, v["psd_048_070_ratio"]) for k, v in sorted(per_window.items(), key=lambda kv: abs(kv[1]["psd_048_070_ratio"] - 1.0), reverse=True)[:4]],
+        "ownflat_nw": [(k, v["ownflat_lap_nowat_ratio"]) for k, v in sorted(per_window.items(), key=lambda kv: abs(kv[1]["ownflat_lap_nowat_ratio"] - 1.0), reverse=True)[:4]],
+        "b0_land": [(k, v["land_b0_ratio"]) for k, v in sorted(per_window.items(), key=lambda kv: abs(kv[1]["land_b0_ratio"] - 1.0), reverse=True)[:4]],
+    }
+
     report = {
         "mode": mode,
         "split": split,
@@ -1462,6 +1497,8 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
         "above_60": _aggregate_group(scores_gt60, fd_gt60, ft_gt60, sfd_gt60, sft_gt60),
         "lidar_240": _aggregate_group(scores_lid, fd_lid, ft_lid, sfd_lid, sft_lid),
         "coastal": _aggregate_group(scores_coast, fd_c, ft_c, sfd_c, sft_c),
+        "by_family": by_family,
+        "worst_windows": worst_windows,
         "seam": seam_res,
         "source_lidar_preserve": src_pres_res,
         "dial_probe": dial_res,

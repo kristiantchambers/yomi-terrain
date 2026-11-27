@@ -137,7 +137,7 @@ def _hillshade_960(h: np.ndarray, dx: float = G1.DX, az_deg: float = 315.0, alt_
     az = math.radians(az_deg)
     alt = math.radians(alt_deg)
     lx = math.cos(alt) * math.sin(az)
-    ly = math.cos(alt) * math.cos(az)
+    ly = -math.cos(alt) * math.cos(az)
     lz = math.sin(alt)
     inv = 1.0 / np.sqrt(gx * gx + gy * gy + 1.0)
     hs = (-gx * lx - gy * ly + lz) * inv
@@ -177,15 +177,25 @@ def _window_metrics(drawn: np.ndarray, truth: np.ndarray, c7680: np.ndarray, sea
     d = np.asarray(drawn, dtype=np.float64)
     t = np.asarray(truth, dtype=np.float64)
     sl = slice(16, -16)
+    land_m = (sea[sl, sl] < 0.25)
 
-    hp_d = _hp_rms_960(d, sl)
-    hp_t = max(_hp_rms_960(t, sl), 1e-4)
-    hp_ratio = hp_d / hp_t
+    # Land-only HP & finest-band sharpness (prevents smooth ETOPO ocean from distorting coastal sharpness!)
+    hp_d_arr = (d - ndimage.gaussian_filter(d, G1.HP_CELLS, mode="mirror"))[sl, sl]
+    hp_t_arr = (t - ndimage.gaussian_filter(t, G1.HP_CELLS, mode="mirror"))[sl, sl]
+    if land_m.sum() >= 200:
+        hp_ratio = float(np.std(hp_d_arr[land_m]) / max(float(np.std(hp_t_arr[land_m])), 1e-4))
+    else:
+        hp_ratio = float(np.std(hp_d_arr) / max(float(np.std(hp_t_arr)), 1e-4))
 
-    # Finest Nyquist band (1.92-3.84 km @ 960 m)
-    b0_d = float(np.std((d - ndimage.gaussian_filter(d, 1.0, mode="mirror"))[sl, sl]))
-    b0_t = max(float(np.std((t - ndimage.gaussian_filter(t, 1.0, mode="mirror"))[sl, sl])), 1e-4)
-    b0_ratio = b0_d / b0_t
+    # Finest Nyquist band (1.92-3.84 km @ 960 m), land-only + separate ocean RMS check
+    b0_d_arr = (d - ndimage.gaussian_filter(d, 1.0, mode="mirror"))[sl, sl]
+    b0_t_arr = (t - ndimage.gaussian_filter(t, 1.0, mode="mirror"))[sl, sl]
+    if land_m.sum() >= 200:
+        b0_ratio = float(np.std(b0_d_arr[land_m]) / max(float(np.std(b0_t_arr[land_m])), 1e-4))
+    else:
+        b0_ratio = float(np.std(b0_d_arr) / max(float(np.std(b0_t_arr)), 1e-4))
+    sea_m = sea[sl, sl] >= 0.75
+    ocean_b0_m = float(np.std(b0_d_arr[sea_m])) if sea_m.sum() >= 100 else 0.0
 
     # Radial FFT finest-band amplitude ratio (2.0-2.9 px, scale-equivalent to G2 psd_048_070)
     a_d = d[sl, sl] - float(d[sl, sl].mean())
@@ -254,6 +264,7 @@ def _window_metrics(drawn: np.ndarray, truth: np.ndarray, c7680: np.ndarray, sea
         "flat_lap": round(flat_lap, 4),
         "ownflat_lap_ratio": round(ownflat_lap, 4),
         "flat_frac_ratio": round(flat_frac_r, 4),
+        "ocean_b0_m": round(ocean_b0_m, 3),
         "ssink_d": round(ss_d, 4),
         "ssink_t": round(ss_t, 4),
     }
@@ -353,6 +364,8 @@ def evaluate_g1(
     vis: dict[str, np.ndarray] = {}
     bvis: dict[str, np.ndarray] = {}
     b60, a60, coast = [], [], []
+    per_window: dict[str, dict] = {}
+    by_fam_recs: dict[str, list[dict]] = {}
     v2_channels = int(getattr(net, "cin", G1.SPATIAL_IN)) == G1.V2_SPATIAL_IN
 
     for wi, w in enumerate(windows):
@@ -369,6 +382,8 @@ def evaluate_g1(
         )
         vis[name] = drawn
         m = _window_metrics(drawn, h_true, c7, sea)
+        per_window[name] = {"family": w.get("family", ""), "gt60": bool(w.get("gt60")), "coastal": bool(w.get("coastal")), **m}
+        by_fam_recs.setdefault(w.get("family") or "other", []).append(m)
         if w["gt60"]:
             a60.append(m)
         else:
@@ -520,6 +535,20 @@ def evaluate_g1(
             "pit_gt25m_pct": round(float((depth > 25.0).mean() * 100.0), 3),
         }
 
+    by_family = {
+        f: {
+            "n": len(rs),
+            "hp": round(float(np.median([r["hp_ratio"] for r in rs])), 4),
+            "b0": round(float(np.median([r["b0_ratio"] for r in rs])), 4),
+            "psd_nyq": round(float(np.median([r["psd_nyq"] for r in rs])), 4),
+            "ownflat": round(float(np.median([r["ownflat_lap_ratio"] for r in rs])), 4),
+            "rdg": [round(float(np.median([r["rdg_d"] for r in rs])), 1), round(float(np.median([r["rdg_t"] for r in rs])), 1)],
+            "ssink": [round(float(np.median([r["ssink_d"] for r in rs])), 4), round(float(np.median([r["ssink_t"] for r in rs])), 4)],
+        }
+        for f, rs in sorted(by_fam_recs.items())
+    }
+    worst_b0 = sorted(per_window.items(), key=lambda kv: abs(kv[1]["b0_ratio"] - 1.0), reverse=True)[:3]
+    worst_flat = sorted(per_window.items(), key=lambda kv: abs(kv[1]["ownflat_lap_ratio"] - 1.0), reverse=True)[:3]
     rep = {
         "split": split,
         "n_windows": len(windows),
@@ -527,6 +556,12 @@ def evaluate_g1(
         "below_60": _agg_group(b60),
         "above_60": _agg_group(a60),
         "coastal": _agg_group(coast),
+        "by_family": by_family,
+        "worst_windows": {
+            "b0": [(k, v["b0_ratio"]) for k, v in worst_b0],
+            "ownflat": [(k, v["ownflat_lap_ratio"]) for k, v in worst_flat],
+        },
+        "per_window": per_window,
         "sketch_probe": _agg_group(sk_recs),
         "amount_map_probe": {"site": am_name, "hp_left_neg075": round(hp_l, 2), "hp_right_pos075": round(hp_r, 2), "ratio_r_over_l": round(hp_r / max(hp_l, 1e-4), 3)},
         "seam": {
@@ -577,10 +612,14 @@ def _render_gray_zoom(h: np.ndarray, dx: float = G1.DX, crop: int = 128, size: i
 
 
 def render_g1_sheet(fx, vis: dict[str, np.ndarray], bvis: dict[str, np.ndarray], out_path: Path, title: str = ""):
-    pref = ["co_grand_canyon", "alps_bernese", "him_everest", "karst_guilin", "sahara_tassili", "norway_sognefjord"]
-    picks = [n for n in pref if n in vis]
+    pref = [
+        "colorado_plateau_w", "alps_dolomites_w", "guilin_karst_w", "sahara_tassili_w",
+        "andes_coast_w", "norway_fjords_gt60_w", "alaska_brooks_gt60_w",
+        "co_grand_canyon", "alps_bernese", "him_everest", "karst_guilin", "sahara_tassili", "norway_sognefjord",
+    ]
+    picks = [n for n in pref if n in vis][:7]
     if len(picks) < 4:
-        picks = list(vis.keys())[:6]
+        picks = list(vis.keys())[:7]
     buyers = [b for b in ("buyer_blockout", "buyer_noise", "buyer_azgaar", "buyer_sketch") if b in bvis]
     tile = 224
     pad = 10

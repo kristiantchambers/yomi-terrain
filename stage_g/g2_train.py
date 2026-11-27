@@ -189,6 +189,10 @@ def _compact_exam(rep: dict) -> dict:
                 "hs": g.get("hs_corr_med"),
                 "hs7km": g.get("hs_corr_7km_med"),
                 "flat_lap": g.get("flat_lap_ratio_med"),
+                "ownflat": g.get("ownflat_lap_ratio_med"),
+                "ownflat_nw": g.get("ownflat_lap_nowat_ratio_med"),
+                "flat_frac": g.get("flat_frac_ratio_med"),
+                "hess95": g.get("hess_p95_ratio_med"),
                 "rdg4km": g.get("rdg_ge4km_drawn_vs_truth_pct"),
                 "pit10": g.get("flood_pit_gt10m_pct_drawn_vs_truth"),
                 "fill_m": g.get("mean_fill_m_drawn_vs_truth"),
@@ -198,6 +202,9 @@ def _compact_exam(rep: dict) -> dict:
                 "ssink": g.get("soft_sink_m_drawn_vs_truth"),
             }
     out["nk_hydro"] = rep.get("below_60_nonkarst_hydro")
+    out["by_family"] = rep.get("by_family")
+    out["worst_windows"] = rep.get("worst_windows")
+    out["source_lidar_preserve"] = rep.get("source_lidar_preserve")
     out["seam"] = rep.get("seam")
     out["dial"] = rep.get("dial_probe")
     out["blur"] = rep.get("blur_probe")
@@ -426,6 +433,12 @@ def train(args):
         bs = y.shape[0]
 
         sigma = torch.exp(torch.randn(bs, generator=gen) * args.p_std + args.p_mean_256).clamp(N.SMIN, N.SMAX).to(dev)
+        if args.fine_sigma_prob > 0.0:
+            n_fine = int(round(bs * float(args.fine_sigma_prob)))
+            if n_fine > 0:
+                u_f = torch.rand(n_fine, generator=gen)
+                sig_f = torch.exp(math.log(0.02) + u_f * (math.log(0.50) - math.log(0.02))).to(dev)
+                sigma[:n_fine] = sig_f
         z = torch.randn(y.shape, generator=gen).to(dev)
         noisy = y + sigma.view(bs, 1, 1, 1) * z
 
@@ -437,6 +450,37 @@ def train(args):
         mse = ((pred_f - y).pow(2) * w_edm * mask).sum(dim=(2, 3)) / m_sum
         uw = unc(sigma)
         loss = (mse / torch.exp(uw) + uw).mean()
+
+        if args.sink_w > 0.0 or args.flat_w > 0.0:
+            low_m = (sigma < 0.80).float().view(bs, 1, 1)
+            if float(low_m.sum()) > 0.0:
+                h_pred = G.decode_target_t(pred_f, batch["sk"], batch["sc"], scale_meta)
+                h_true = batch["h"]
+                sc_norm = batch["sc"].clamp(min=G.S_FLOOR)
+                land_m = (batch["sea"] < 0.25).float() * low_m
+                if args.sink_w > 0.0:
+                    shifts = [(-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)]
+                    hp_pad = torch.nn.functional.pad(h_pred[:, None], (1,1,1,1), mode="replicate")[:, 0]
+                    ht_pad = torch.nn.functional.pad(h_true[:, None], (1,1,1,1), mode="replicate")[:, 0]
+                    H_, W_ = h_pred.shape[-2], h_pred.shape[-1]
+                    min_p = torch.stack([hp_pad[:, 1+dy:1+dy+H_, 1+dx:1+dx+W_] for dy, dx in shifts], dim=0).amin(dim=0)
+                    min_t = torch.stack([ht_pad[:, 1+dy:1+dy+H_, 1+dx:1+dx+W_] for dy, dx in shifts], dim=0).amin(dim=0)
+                    ss_p = torch.relu(min_p - h_pred)
+                    ss_t = torch.relu(min_t - h_true)
+                    nk_land = land_m * (1.0 - batch["is_karst"]).view(bs, 1, 1)
+                    sink_ex = torch.relu(ss_p - ss_t - 0.03) / sc_norm
+                    loss_sink = (sink_ex * nk_land).sum() / nk_land.sum().clamp(min=1.0)
+                    loss = loss + float(args.sink_w) * loss_sink
+                if args.flat_w > 0.0:
+                    gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
+                    gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
+                    sl_t = 0.5 * torch.hypot(gx_t, gy_t)
+                    flat_m = (sl_t < (G.DX * math.tan(math.radians(2.0)))).float() * land_m[:, 1:-1, 1:-1]
+                    lap_p = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1]).abs()
+                    lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
+                    flat_ex = torch.relu(lap_p - 1.05 * lap_t) / sc_norm[:, 1:-1, 1:-1]
+                    loss_flat = (flat_ex * flat_m).sum() / flat_m.sum().clamp(min=1.0)
+                    loss = loss + float(args.flat_w) * loss_flat
 
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite loss at step {step_total}: loss={loss}")
@@ -540,6 +584,9 @@ def main():
     ap.add_argument("--hp-cells", type=float, default=G.HP_CELLS)
     ap.add_argument("--band-cells", type=float, default=G.BAND_CELLS)
     ap.add_argument("--blur-prob", type=float, default=0.30)
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch from low sigma [0.02, 0.50] for fine LiDAR/karst/dune sharpness")
+    ap.add_argument("--sink-w", type=float, default=0.04, help="Low-sigma non-karst excess soft-sink weight")
+    ap.add_argument("--flat-w", type=float, default=0.04, help="Low-sigma true-flat excess Laplacian weight")
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--val-every", type=int, default=2500)
     ap.add_argument("--save-every", type=int, default=2500)
