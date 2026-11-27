@@ -76,10 +76,11 @@ def _dihedral(a, q):
     return a
 
 
-def _rederive_bare_earth_c30(r: np.ndarray, c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _rederive_bare_earth_c30(r: np.ndarray, c: np.ndarray, blur_s: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """Blueprint v3.2 Phase 4 fix: derive bare-earth c30 = avg_4x4(lidar7.5) inside the 64x64 interior
     and rim-align the 16-cell outer margin seamlessly so c30 is free of Copernicus canopy bias and
-    res_bare = fine - up30(c30_bare) matches C++ runtime.cpp:1630-1665."""
+    res_bare = fine - up30(c30_bare) matches C++ runtime.cpp:1630-1665. Optional mild blur_s (0.15-0.40)
+    keeps lv75 equally sharp on both bare-earth lv30 v3 outputs and slightly softer cop30 exam inputs."""
     cop_pad = LI.up30_pad(c)
     h75 = cop_pad[LI.MARGIN7:LI.MARGIN7 + 256, LI.MARGIN7:LI.MARGIN7 + 256] + r.astype(np.float64)
     c30_in = h75.reshape(64, 4, 64, 4).mean(axis=(1, 3))
@@ -90,6 +91,8 @@ def _rederive_bare_earth_c30(r: np.ndarray, c: np.ndarray) -> tuple[np.ndarray, 
     off = float(np.median(rim_new - rim_old))
     c_bare = (c + off).astype(np.float64)
     c_bare[16:80, 16:80] = c30_in
+    if blur_s > 0.0:
+        c_bare = LI.gauss(c_bare, blur_s)
     cop_bare_pad = LI.up30_pad(c_bare)
     r_bare = (h75 - cop_bare_pad[LI.MARGIN7:LI.MARGIN7 + 256, LI.MARGIN7:LI.MARGIN7 + 256]).astype(np.float32)
     return r_bare, c_bare
@@ -168,7 +171,8 @@ class Packs:
             c = np.nan_to_num(self.base[i] + np.array(self.cop[pi][wi], dtype=np.float64) * 0.125, nan=0.0, posinf=0.0, neginf=0.0)
             ar = np.nan_to_num(np.array(self.area[pi][wi], dtype=np.float32), nan=3.0, posinf=12.0, neginf=2.95)
             if self.bare_earth_c30:
-                r, c = _rederive_bare_earth_c30(r, c)
+                bs_aug = float(rng.uniform(0.15, 0.40)) if rng.random() < 0.25 else 0.0
+                r, c = _rederive_bare_earth_c30(r, c, blur_s=bs_aug)
             zj = float(rng.normal(0.0, beds_jitter)) if beds_jitter > 0 else 0.0
             bd = np.nan_to_num(LI.beds_from_window(r, c, z_jitter_m=zj), nan=0.0, posinf=1.0, neginf=0.0)
             q = int(rng.integers(0, 8))
@@ -471,10 +475,15 @@ def main():
     else:
         t0 = time.time()
         b_spec = [int(v) for v in a.blocks.split(",")] if "," in str(a.blocks) else int(a.blocks)
+        use_be = (not a.no_bare_earth_c30)
+        sc_dict = None
         if a.init_meta and Path(a.init_meta).is_file():
             im = json.loads(Path(a.init_meta).read_text())
-            sc_dict = {k: im[k] for k in ("a0", "beta", "patches", "r2", "left_log_sd", "log_sd_before", "y_scale") if k in im}
-        else:
+            if bool(im.get("bare_earth_c30", False)) == use_be:
+                sc_dict = {k: im[k] for k in ("a0", "beta", "patches", "r2", "left_log_sd", "log_sd_before", "y_scale") if k in im}
+            else:
+                print(f"Refitting lv75 scale law freshly for bare_earth_c30={use_be} (init_meta had bare_earth_c30={im.get('bare_earth_c30', False)})", flush=True)
+        if sc_dict is None:
             sc_dict = fit_scale(packs, np.random.default_rng(a.seed))
         meta = {
             **sc_dict,
@@ -510,7 +519,7 @@ def main():
     ).to(dev)
     unc = Uncertainty().to(dev)
     emas = {s: PowerEma(net, s) for s in EMAS}
-    opt = torch.optim.AdamW(list(net.parameters()) + list(unc.parameters()), lr=a.lr, weight_decay=1e-4, betas=(0.9, 0.99))
+    opt = torch.optim.AdamW(list(net.parameters()) + list(unc.parameters()), lr=a.lr, weight_decay=1e-4, betas=(0.9, 0.99), fused=(dev.type == "cuda"))
     step = 0
     if state:
         net.load_state_dict(state["net"])
