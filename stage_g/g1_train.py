@@ -126,7 +126,7 @@ def _eval_sweep_g1(args, dev: torch.device):
             rep, _, _ = EX1.evaluate_g1(
                 net, dev, fixture_path, sc_meta, steps=args.exam_steps,
                 guide=g_val, guide_net=gnet, apg_eta=eta_val, amp=args.amp,
-                sheet_path=out_dir / f"sweep_{tag}.jpg",
+                sheet_path=out_dir / f"sweep_{tag}.jpg", split="val",
             )
             rec = {
                 "tag": tag, "score": rep["score"], "teacher_ckpt": str(ep), "ema": ema_name,
@@ -175,7 +175,8 @@ def train(args):
 
     sync_dir = args.sync_dir or None
     fixture_path = Path(args.fixture) if args.fixture else None
-    ds = P1.G1ShardDataset(Path(args.pack))
+    v2_ch = (args.g1_arch == "v2")
+    ds = P1.G1ShardDataset(Path(args.pack), v2_channels=v2_ch)
     n_val = min(64, max(8, ds.n // 50)) if not args.dry_run else min(8, ds.n // 4)
     val_idx = np.arange(0, n_val)
     train_idx = np.arange(n_val, ds.n)
@@ -195,18 +196,20 @@ def train(args):
     if meta_path.is_file():
         meta = json.loads(meta_path.read_text())
         scale_meta = N1.extract_scale_meta(meta)
+        v2_ch = (int(meta.get("spatial_in", G1.SPATIAL_IN)) == G1.V2_SPATIAL_IN)
+        ds.v2_channels = v2_ch
     else:
         n_fit = 64 if args.dry_run else 1024
         scale_meta = P1.fit_scale_g1(ds, train_idx, dev, n_samples=n_fit, seed=args.seed)
         print(f"Fitted G1 scale law ({n_fit} tiles): {json.dumps(scale_meta)}", flush=True)
-        meta = N1.default_g1_arch_meta(dry_run=args.dry_run, scale_meta=scale_meta)
+        meta = N1.default_g1_arch_meta(dry_run=args.dry_run, scale_meta=scale_meta, g1_arch=args.g1_arch)
         meta_path.write_text(json.dumps(meta, indent=2) + "\n")
 
     val_batches = []
     rng_v = np.random.default_rng(12345)
     for k0 in range(0, len(val_idx), max(4, min(16, args.bs_256))):
         raw_v = ds.make_cpu_raw(val_idx[k0:k0 + max(4, min(16, args.bs_256))], rng_v, clean_only=True)
-        val_batches.append(P1.assemble_g1_batch(raw_v, dev, scale_meta=scale_meta, drop={}, amount_noise=0.0))
+        val_batches.append(P1.assemble_g1_batch(raw_v, dev, scale_meta=scale_meta, drop={}, amount_noise=0.0, v2_channels=v2_ch))
 
     torch.manual_seed(args.seed)
     net = N1.build_g1_net(meta).to(dev)
@@ -279,7 +282,7 @@ def train(args):
 
         t0 = time.perf_counter()
         raw = next(stream)
-        batch = P1.assemble_g1_batch(raw, dev, scale_meta=scale_meta, drop=P1.DEFAULT_G1_DROP, amount_noise=0.12, gen=gen)
+        batch = P1.assemble_g1_batch(raw, dev, scale_meta=scale_meta, drop=P1.DEFAULT_G1_DROP, amount_noise=0.12, gen=gen, v2_channels=v2_ch)
         y, csp, cv, mask = batch["y"], batch["cond_sp"], batch["cond_vec"], batch["mask"]
         bs = y.shape[0]
 
@@ -357,7 +360,7 @@ def train(args):
         ):
             rep, _, _ = EX1.evaluate_g1(
                 ema05.net, dev, fixture_path, scale_meta, steps=args.exam_steps,
-                guide=1.0, amp=args.amp, sheet_path=out_dir / f"exam_s{step_total:06d}.jpg",
+                guide=1.0, amp=args.amp, sheet_path=out_dir / f"exam_s{step_total:06d}.jpg", split="val",
             )
             erec = {"step": step_total, "exam960": rep}
             with open(out_dir / "eval.jsonl", "a") as f:
@@ -404,6 +407,7 @@ def main():
     ap.add_argument("--run-sweep-at-end", action="store_true")
     ap.add_argument("--max-minutes", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=2027)
+    ap.add_argument("--g1-arch", choices=("v1", "v2"), default="v1", help="v1=18M 9-ch control, v2=~42M 13-ch full")
     ap.add_argument("--dry-run", action="store_true")
     train(ap.parse_args())
 

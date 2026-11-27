@@ -322,20 +322,30 @@ def evaluate_g1(
     scale_meta: dict | None = None,
     *,
     steps: int = 20,
+    sigma_mid: float = N1.SIGMA_MID_2STEP,
     guide: float = 1.0,
     guide_net: torch.nn.Module | None = None,
     apg_eta: float = 1.0,
     amp: bool = True,
     sheet_path: Path | None = None,
+    split: str = "all",
+    include_1000km_hydro: bool = False,
 ) -> tuple[dict, dict[str, np.ndarray], dict[str, np.ndarray]]:
     t0 = time.time()
     fx = np.load(fixture_path, allow_pickle=False)
     meta = json.loads(str(fx["meta_json"]))
-    windows = meta["windows"]
+    all_windows = meta["windows"]
+    if split != "all" and any("split" in w for w in all_windows):
+        windows = [w for w in all_windows if w.get("split") == split]
+    else:
+        windows = all_windows
+    if not windows:
+        windows = all_windows
 
     vis: dict[str, np.ndarray] = {}
     bvis: dict[str, np.ndarray] = {}
     b60, a60, coast = [], [], []
+    v2_channels = int(getattr(net, "cin", G1.SPATIAL_IN)) == G1.V2_SPATIAL_IN
 
     for wi, w in enumerate(windows):
         name = w["name"]
@@ -343,10 +353,11 @@ def evaluate_g1(
         sea = fx[f"w_{name}_sea"]
         c7 = fx[f"w_{name}_c7680"]
         sea_c = fx[f"w_{name}_sea_c"]
+        lk_pad = fx[f"w_{name}_lake"] if f"w_{name}_lake" in fx else None
         drawn = N1.synthesize_g1_tiled(
-            net, c7, dev, sea_pad=sea_c, scale_meta=scale_meta,
+            net, c7, dev, sea_pad=sea_c, lake_pad=lk_pad, scale_meta=scale_meta,
             family=w["family"], family_keep=True, seed=2000 + wi,
-            steps=steps, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
+            steps=steps, sigma_mid=sigma_mid, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
         )
         vis[name] = drawn
         m = _window_metrics(drawn, h_true, c7, sea)
@@ -361,12 +372,12 @@ def evaluate_g1(
     sc7, ssea_c = fx["seam_c7680"], fx["seam_sea_c"]
     s_fwd = N1.synthesize_g1_tiled(
         net, sc7, dev, sea_pad=ssea_c, scale_meta=scale_meta, family="glacial",
-        seed=5001, steps=steps, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
+        seed=5001, steps=steps, sigma_mid=sigma_mid, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
     )
     coords_rev = [(128, 128), (128, 0), (0, 128), (0, 0)]
     s_rev = N1.synthesize_g1_tiled(
         net, sc7, dev, sea_pad=ssea_c, scale_meta=scale_meta, family="glacial",
-        seed=5001, steps=steps, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
+        seed=5001, steps=steps, sigma_mid=sigma_mid, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
         tile_order=coords_rev,
     )
     order_err = float(np.abs(s_fwd - s_rev).max())
@@ -374,17 +385,26 @@ def evaluate_g1(
     seam_band = dy_s[120:136, :].mean()
     ref_band = 0.5 * (dy_s[80:110, :].mean() + dy_s[146:176, :].mean())
     seam_ratio = float(seam_band / max(ref_band, 1e-6))
-    # Self-normalising shifted-lattice seam probe (neutral=1.000) + overlap correlation rho
-    sk_sp, sc_sp, csp_sp = N1.prepare_canvas_cond_g1(sc7, sea_pad=ssea_c, scale_meta=scale_meta, sketch_s=0.0)
+    sk_sp, sc_sp, csp_sp = N1.prepare_canvas_cond_g1(sc7, sea_pad=ssea_c, scale_meta=scale_meta, sketch_s=0.0, v2_channels=v2_channels)
     fam_gl = G1.FAMILIES.index("glacial")
     cv_gl = torch.from_numpy(G.build_cond_vec_np(fam_idx=fam_gl, family_keep=True, amount=0.0, amount_keep=False))[None].to(dev)
     pm = G1.PAD_MARGIN
+
     def _draw_g1_tile(r0, c0):
         pr0, pc0 = r0 + pm, c0 + pm
         csp_t = torch.from_numpy(csp_sp[:, pr0:pr0 + G1.WIN, pc0:pc0 + G1.WIN])[None].to(dev)
         z_t = torch.from_numpy(G.world_noise(5001, r0, c0, G1.WIN, G1.WIN, G1.OUT_CH))[None].to(dev)
-        y = N1.N.sample_g2(net, csp_t, cv_gl, steps=steps, noise=z_t, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)
+        if steps == 2 and guide == 1.0 and guide_net is None:
+            sig1 = torch.full((1,), N1.SMAX, device=dev, dtype=torch.float32)
+            sig2 = torch.full((1,), float(sigma_mid), device=dev, dtype=torch.float32)
+            z2_t = torch.from_numpy(G.world_noise(5001 + 1000003, r0, c0, G1.WIN, G1.WIN, G1.OUT_CH))[None].to(dev)
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
+                x0_1 = N1.N.denoise_g2(net, z_t * N1.SMAX, sig1, csp_t, cv_gl).float()
+                y = N1.N.denoise_g2(net, x0_1 + float(sigma_mid) * z2_t, sig2, csp_t, cv_gl).float()
+        else:
+            y = N1.N.sample_g2(net, csp_t, cv_gl, steps=steps, noise=z_t, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)
         return G1.decode_target_np(y[0].cpu().numpy(), sk_sp[pr0:pr0 + G1.WIN, pc0:pc0 + G1.WIN], sc_sp[pr0:pr0 + G1.WIN, pc0:pc0 + G1.WIN], scale_meta)
+
     tb = _draw_g1_tile(64, 64)
     a_sub = np.asarray(s_fwd[120:264, 120:264], dtype=np.float64)
     b_sub = np.asarray(tb[56:200, 56:200], dtype=np.float64)
@@ -392,38 +412,47 @@ def evaluate_g1(
     dy_b, dx_b = np.abs(np.diff(b_sub, axis=0)), np.abs(np.diff(b_sub, axis=1))
     seam_shifted_ratio = float((0.5 * (dy_a[63:80, 16:-16].mean() + dx_a[16:-16, 63:80].mean())) / max(0.5 * (dy_b[63:80, 16:-16].mean() + dx_b[16:-16, 63:80].mean()), 1e-6))
     t00, t10, t01 = _draw_g1_tile(0, 0), _draw_g1_tile(128, 0), _draw_g1_tile(0, 128)
+
     def _hp25(arr):
         return arr - ndimage.gaussian_filter(arr, 2.5, mode="mirror")
+
     def _corr2(u, v):
         u = u - u.mean(); v = v - v.mean()
         return float((u * v).sum() / math.sqrt(max(float((u * u).sum() * (v * v).sum()), 1e-18)))
+
     h00, h10, h01 = _hp25(t00), _hp25(t10), _hp25(t01)
     rho_feather = 0.5 * (_corr2(h00[184:200, 56:200], h10[56:72, 56:200]) + _corr2(h00[56:200, 184:200], h01[56:200, 56:72]))
 
-    # Buyer-sketch robustness probe (6 diverse windows degraded with Azgaar Voronoi & blockout at sketch_s=0.65)
+    # Buyer-sketch robustness probe (auto-picks up to 6 diverse windows from active split!)
     rng_sk = np.random.default_rng(777)
     sk_recs = []
-    probe_names = ["co_grand_canyon", "alps_bernese", "him_everest", "karst_guilin", "sahara_tassili", "norway_sognefjord"]
+    win_by_name = {w["name"]: w for w in windows}
+    pref_names = ["co_grand_canyon", "alps_bernese", "him_everest", "karst_guilin", "sahara_tassili", "norway_sognefjord"]
+    probe_names = [n for n in pref_names if n in win_by_name]
+    if len(probe_names) < 4:
+        probe_names = [w["name"] for w in windows[:6]]
     for pi, pname in enumerate(probe_names):
-        w = next(x for x in windows if x["name"] == pname)
+        w = win_by_name[pname]
         c_deg = G1.degrade_coarse_7680(fx[f"w_{pname}_c7680"], fx[f"w_{pname}_sea_c"], 0.65, rng_sk,
                                        mode=("voronoi" if pi % 2 == 0 else "blockout"))
         d_sk = N1.synthesize_g1_tiled(
             net, c_deg, dev, sea_pad=fx[f"w_{pname}_sea_c"], scale_meta=scale_meta,
             family=w["family"], sketch_s=0.65, keep_dr=0.0, seed=3000 + pi,
-            steps=steps, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
+            steps=steps, sigma_mid=sigma_mid, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
         )
         sk_recs.append(_window_metrics(d_sk, fx[f"w_{pname}_h"], fx[f"w_{pname}_c7680"], fx[f"w_{pname}_sea"]))
 
-    # Spatially-varying amount_map probe (left half = -0.75, right half = +0.75 on co_grand_canyon)
+    # Spatially-varying amount_map probe
+    am_w = win_by_name.get("co_grand_canyon", windows[0])
+    am_name = am_w["name"]
     amap_lr = np.zeros((G1.PAD_WIN, G1.PAD_WIN), dtype=np.float32)
     amap_lr[:, :G1.PAD_WIN // 2] = -0.75
     amap_lr[:, G1.PAD_WIN // 2:] = +0.75
     amap_lr = ndimage.gaussian_filter(amap_lr, 8.0)
     d_amap = N1.synthesize_g1_tiled(
-        net, fx["w_co_grand_canyon_c7680"], dev, sea_pad=fx["w_co_grand_canyon_sea_c"],
-        scale_meta=scale_meta, family="canyon", amount_map_pad=amap_lr, keep_amap=1.0,
-        seed=4001, steps=steps, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
+        net, fx[f"w_{am_name}_c7680"], dev, sea_pad=fx[f"w_{am_name}_sea_c"],
+        scale_meta=scale_meta, family=am_w["family"], amount_map_pad=amap_lr, keep_amap=1.0,
+        seed=4001, steps=steps, sigma_mid=sigma_mid, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
     )
     hp_l = _hp_rms_960(d_amap[:, :128], sl=slice(16, -16))
     hp_r = _hp_rms_960(d_amap[:, 128:], sl=slice(16, -16))
@@ -434,16 +463,64 @@ def evaluate_g1(
         bvis[bname] = N1.synthesize_g1_tiled(
             net, bc7, dev, sea_pad=bsea, scale_meta=scale_meta, family="glacial", family_keep=False,
             sketch_s=0.75, keep_dr=0.0, seed=6000 + bi,
-            steps=steps, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
+            steps=steps, sigma_mid=sigma_mid, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
         )
 
+    hydro_1000km = None
+    if include_1000km_hydro:
+        # 1,000 km macro drainage continuity probe (1024x1024 @ 960 m = 983 km tiled over Alps/Europe spine via reflect-extended seam)
+        # Uses 136x136 coarse 7.68 km canvas (128x128 interior = 1024x1024 @ 960 m + 4-cell PAD_MARGIN on each side)
+        c_big = np.pad(sc7, ((40, 40), (40, 40)), mode="reflect")
+        sea_big = np.pad(ssea_c, ((40, 40), (40, 40)), mode="reflect")
+        h_1000 = N1.synthesize_g1_tiled(
+            net, c_big, dev, sea_pad=sea_big, scale_meta=scale_meta, family="glacial",
+            seed=9001, steps=steps, sigma_mid=sigma_mid, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp,
+        )
+        # Priority-flood depression fill stats on 1000 km DEM (downsampled 2x to 512x512 @ 1.92 km for fast exact flood)
+        h_ds = h_1000.reshape(512, 2, 512, 2).mean(axis=(1, 3)).astype(np.float64)
+        fp = np.ones((3, 3), dtype=bool); fp[1, 1] = False
+        nb8 = ndimage.minimum_filter(h_ds, footprint=fp, mode="nearest")
+        ss_1000 = float(np.mean(np.maximum(nb8 - h_ds, 0.0)[16:-16, 16:-16]))
+        # Exact Priority-Flood pit fill depth
+        import heapq
+        H2, W2 = h_ds.shape
+        filled = h_ds.copy()
+        seen = np.zeros((H2, W2), dtype=bool)
+        pq = []
+        for j in range(W2):
+            seen[0, j] = True; heapq.heappush(pq, (float(filled[0, j]), 0, j))
+            seen[H2 - 1, j] = True; heapq.heappush(pq, (float(filled[H2 - 1, j]), H2 - 1, j))
+        for i in range(1, H2 - 1):
+            seen[i, 0] = True; heapq.heappush(pq, (float(filled[i, 0]), i, 0))
+            seen[i, W2 - 1] = True; heapq.heappush(pq, (float(filled[i, W2 - 1]), i, W2 - 1))
+        while pq:
+            z, i, j = heapq.heappop(pq)
+            for di, dj, _ in G._D8_NBRS:
+                ni, nj = i + di, j + dj
+                if 0 <= ni < H2 and 0 <= nj < W2 and not seen[ni, nj]:
+                    seen[ni, nj] = True
+                    zn = float(filled[ni, nj])
+                    if zn < z:
+                        zn = z
+                        filled[ni, nj] = zn
+                    heapq.heappush(pq, (zn, ni, nj))
+        depth = (filled - h_ds)[16:-16, 16:-16]
+        hydro_1000km = {
+            "span_km": round(h_1000.shape[0] * G1.DX / 1000.0, 1),
+            "soft_sink_m": round(ss_1000, 4),
+            "mean_fill_m": round(float(depth.mean()), 3),
+            "pit_gt25m_pct": round(float((depth > 25.0).mean() * 100.0), 3),
+        }
+
     rep = {
+        "split": split,
+        "n_windows": len(windows),
         "elapsed_s": round(time.time() - t0, 1),
         "below_60": _agg_group(b60),
         "above_60": _agg_group(a60),
         "coastal": _agg_group(coast),
         "sketch_probe": _agg_group(sk_recs),
-        "amount_map_probe": {"hp_left_neg075": round(hp_l, 2), "hp_right_pos075": round(hp_r, 2), "ratio_r_over_l": round(hp_r / max(hp_l, 1e-4), 3)},
+        "amount_map_probe": {"site": am_name, "hp_left_neg075": round(hp_l, 2), "hp_right_pos075": round(hp_r, 2), "ratio_r_over_l": round(hp_r / max(hp_l, 1e-4), 3)},
         "seam": {
             "seam_ratio": round(seam_ratio, 4),
             "seam_shifted_ratio": round(seam_shifted_ratio, 4),
@@ -451,9 +528,11 @@ def evaluate_g1(
             "order_error_max_m": order_err,
         },
     }
+    if hydro_1000km is not None:
+        rep["hydro_1000km"] = hydro_1000km
     rep["score"] = g1_composite_score(rep)
     if sheet_path is not None:
-        render_g1_sheet(fx, vis, bvis, sheet_path, title=f"G1 steps={steps} g={guide} score={rep['score']}")
+        render_g1_sheet(fx, vis, bvis, sheet_path, title=f"G1 [{split}] steps={steps} g={guide} score={rep['score']}")
     return rep, vis, bvis
 
 
@@ -490,8 +569,11 @@ def _render_gray_zoom(h: np.ndarray, dx: float = G1.DX, crop: int = 128, size: i
 
 
 def render_g1_sheet(fx, vis: dict[str, np.ndarray], bvis: dict[str, np.ndarray], out_path: Path, title: str = ""):
-    picks = ["co_grand_canyon", "alps_bernese", "him_everest", "karst_guilin", "sahara_tassili", "norway_sognefjord"]
-    buyers = ["buyer_blockout", "buyer_noise", "buyer_azgaar", "buyer_sketch"]
+    pref = ["co_grand_canyon", "alps_bernese", "him_everest", "karst_guilin", "sahara_tassili", "norway_sognefjord"]
+    picks = [n for n in pref if n in vis]
+    if len(picks) < 4:
+        picks = list(vis.keys())[:6]
+    buyers = [b for b in ("buyer_blockout", "buyer_noise", "buyer_azgaar", "buyer_sketch") if b in bvis]
     tile = 224
     pad = 10
     hdr = 34
@@ -537,7 +619,10 @@ def main():
     ap.add_argument("--fixture", default=str(FIX_PATH))
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--steps", type=int, default=1)
+    ap.add_argument("--split", choices=("val", "test", "all"), default="val")
+    ap.add_argument("--hydro-1000km", action="store_true")
     ap.add_argument("--sheet", default="")
+    ap.add_argument("--out-json", default="")
     a = ap.parse_args()
     if a.build_fixture:
         build_fixture(Path(a.fixture), Path(a.cop_path), Path(a.etopo_path))
@@ -546,7 +631,14 @@ def main():
         dev = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
         net, info = N1.load_g1_from_ckpt(a.ckpt, dev)
         sc = N1.extract_scale_meta(info["meta"])
-        rep, _, _ = evaluate_g1(net, dev, Path(a.fixture), sc, steps=a.steps, sheet_path=(Path(a.sheet) if a.sheet else None))
+        rep, _, _ = evaluate_g1(
+            net, dev, Path(a.fixture), sc, steps=a.steps, split=a.split,
+            include_1000km_hydro=a.hydro_1000km,
+            sheet_path=(Path(a.sheet) if a.sheet else None),
+        )
+        if a.out_json:
+            Path(a.out_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.out_json).write_text(json.dumps(rep, indent=2) + "\n")
         print(json.dumps(rep, indent=2))
 
 

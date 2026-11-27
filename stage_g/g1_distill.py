@@ -37,11 +37,11 @@ import hf_sync as HFS  # noqa: E402
 
 
 def _eval_g1_student(student_net: nn.Module, dev: torch.device, fixture_path: Path, scale_meta: dict,
-                     student_steps: int, amp: bool, sheet_path: Path) -> dict:
+                     student_steps: int, amp: bool, sheet_path: Path, sigma_mid: float = N.SIGMA_MID_2STEP) -> dict:
     import exam960 as EX1
     rep, _, _ = EX1.evaluate_g1(
         student_net.eval(), dev, fixture_path, scale_meta,
-        steps=student_steps, guide=1.0, amp=amp, sheet_path=sheet_path,
+        steps=student_steps, sigma_mid=sigma_mid, guide=1.0, amp=amp, sheet_path=sheet_path, split="val",
     )
     return rep
 
@@ -73,18 +73,20 @@ def distill(args):
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    ds = P1.G1ShardDataset(Path(args.pack))
-    n_val = min(64, max(8, ds.n // 50)) if not args.dry_run else min(8, ds.n // 4)
-    train_idx = np.arange(n_val, ds.n)
-    workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(4, min(12, (os.cpu_count() or 8) - 2)))
-    ds.ensure_sharp_area_cache(workers=(max(1, min(os.cpu_count() or 4, 48)) if not args.dry_run else 1))
-
     teacher, info = N1.load_g1_from_ckpt(Path(args.teacher_ckpt), dev)
     meta = dict(info["meta"])
+    v2_ch = (int(meta.get("spatial_in", G1.SPATIAL_IN)) == G1.V2_SPATIAL_IN)
+    cond_sp_ch = G1.V2_COND_SP_CH if v2_ch else G1.COND_SP_CH
     scale_meta = N1.extract_scale_meta(meta)
     meta["student_steps"] = int(args.student_steps)
     meta["sigma_mid"] = float(args.sigma_mid)
     teacher.eval().requires_grad_(False)
+
+    ds = P1.G1ShardDataset(Path(args.pack), v2_channels=v2_ch)
+    n_val = min(64, max(8, ds.n // 50)) if not args.dry_run else min(8, ds.n // 4)
+    train_idx = np.arange(n_val, ds.n)
+    workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(4, min(12, (os.cpu_count() or 8) - 2)))
+    ds.ensure_sharp_area_cache(workers=(max(1, min(os.cpu_count() or 4, 48)) if not args.dry_run else 1))
     guide_net = None
     if args.guide_ckpt and Path(args.guide_ckpt).is_file() and args.teacher_guide > 1.0:
         guide_net, _ = N1.load_g1_from_ckpt(Path(args.guide_ckpt), dev)
@@ -104,7 +106,7 @@ def distill(args):
             teacher,
             torch.zeros((1, G1.OUT_CH, 128, 128), device=dev),
             torch.ones((1,), device=dev),
-            torch.zeros((1, G1.COND_SP_CH, 128, 128), device=dev),
+            torch.zeros((1, cond_sp_ch, 128, 128), device=dev),
             torch.zeros((1, G1.COND_DIM), device=dev),
             return_feats=True,
         )
@@ -194,7 +196,7 @@ def distill(args):
                 stop_for_time = True
                 break
             t0 = time.perf_counter()
-            b = P1.assemble_g1_batch(next(stream), dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.12, gen=gen)
+            b = P1.assemble_g1_batch(next(stream), dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.12, gen=gen, v2_channels=v2_ch)
             y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
             bs = y.shape[0]
             prog = min(1.0, float(ect_done) / float(max(args.ect_steps, 1)))
@@ -279,7 +281,7 @@ def distill(args):
                                       workers=workers, family_share=0.55, sketch_prob=args.sketch_prob)
 
     def _d_step() -> dict[str, float]:
-        b = P1.assemble_g1_batch(next(stream_b), dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.12, gen=gen_b)
+        b = P1.assemble_g1_batch(next(stream_b), dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.12, gen=gen_b, v2_channels=v2_ch)
         y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
         bs = y.shape[0]
         for m in (fake_net, disc_head, dem_disc, bce_head):
@@ -354,7 +356,7 @@ def distill(args):
         for _ in range(args.ttur):
             last_d = _d_step()
 
-        b = P1.assemble_g1_batch(next(stream_b), dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.12, gen=gen_b)
+        b = P1.assemble_g1_batch(next(stream_b), dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.12, gen=gen_b, v2_channels=v2_ch)
         y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
         bs = y.shape[0]
         for m in (fake_net, disc_head, dem_disc, bce_head):
@@ -404,21 +406,38 @@ def distill(args):
 
         l_spec = O.spectral_6band_loss(h_gen, b["h"], b["sea"])
         l_nyq = O.nyquist_sharpness_loss(h_gen, b["h"], b["sea"])
+        l_lake = O.lake_flatness_loss(h_gen, b["lake"], b["lake_told"]) if v2_ch else h_gen.new_zeros(())
+        l_sink = O.minpool_soft_sink_loss(h_gen, b["h"], b["sc"], b["sea"], b["is_karst"])
         l_ov = h_gen.new_zeros(())
+        use_step2 = (args.student_steps >= 2) and (g_done % 4 != 3)
         if g_done % 4 == 0:
             dy_s, dx_s = 24, 24
             z_pad = torch.randn((bs, G1.OUT_CH, G1.PAD_WIN, G1.PAD_WIN), generator=gen_b).to(dev)
+            z2_pad = torch.randn((bs, G1.OUT_CH, G1.PAD_WIN, G1.PAD_WIN), generator=gen_b).to(dev) if use_step2 else None
             za = z_pad[:, :, 32:288, 32:288]
             zb = z_pad[:, :, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s]
+            csp_a = b["csp_pad"][:, :, 32:288, 32:288]
+            csp_b = b["csp_pad"][:, :, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s]
             with torch.no_grad():
                 with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                    xa = N.denoise_g2(run_s, za * N.SMAX, s_max, b["csp_pad"][:, :, 32:288, 32:288], cv).float()
+                    xa = N.denoise_g2(run_s, za * N.SMAX, s_max, csp_a, cv).float()
+                    if use_step2:
+                        s_mid = torch.full((bs,), float(args.sigma_mid), device=dev)
+                        xa = N.denoise_g2(run_s, xa + float(args.sigma_mid) * z2_pad[:, :, 32:288, 32:288], s_mid, csp_a, cv).float()
+                ha = G1.decode_target_t(xa, b["sk_pad"][:, 32:288, 32:288], b["sc_pad"][:, 32:288, 32:288], scale_meta).detach()
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                xb = N.denoise_g2(run_s, zb * N.SMAX, s_max, b["csp_pad"][:, :, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s], cv).float()
-            l_ov = (xa[:, :, dy_s:, dx_s:].detach() - xb[:, :, :-dy_s, :-dx_s]).pow(2).mean()
+                xb1 = N.denoise_g2(run_s, zb * N.SMAX, s_max, csp_b, cv).float()
+                if use_step2:
+                    s_mid = torch.full((bs,), float(args.sigma_mid), device=dev)
+                    xb = N.denoise_g2(run_s, xb1.detach() + float(args.sigma_mid) * z2_pad[:, :, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s], s_mid, csp_b, cv).float()
+                else:
+                    xb = xb1
+            hb = G1.decode_target_t(xb, b["sk_pad"][:, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s],
+                                    b["sc_pad"][:, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s], scale_meta)
+            l_ov = O.overlap_consistency_loss(ha, hb, dy_s, dx_s, halo=G1.HALO) / 50.0
 
         gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
-        loss_g = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + 0.06 * l_spec + 0.06 * l_nyq + 0.05 * l_ov
+        loss_g = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + 0.06 * l_spec + 0.06 * l_nyq + 0.15 * l_lake + 0.10 * l_sink + 0.05 * l_ov
         assert torch.isfinite(loss_g), f"Non-finite G1 Phase B loss at g={g_done}"
 
         opt_g.zero_grad(set_to_none=True)

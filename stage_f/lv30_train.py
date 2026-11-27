@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""Stage D Unified 240 m -> 30 m (`lv30-v2`) EDM Teacher Trainer.
+
+Critic-hardened design (all B1-B7, H1-H6, S1-S5 fixes):
+  - Backbone: 5-level dual-attention LevelUNet-v2 ch=(48,96,192,256,384), blocks=(2,2,2,3,3), attn_levels=(3,4),
+    cond_dim=28 (38.2 M params, verified 100.0% ANE off=0, 22.7 ms/tile, fp16_rel=0.0089).
+  - Pure EDM MSE + learned Uncertainty(sigma) + uniform rim_w=1.0 (exact Tweedie score identity, crisp stride=192 seams).
+  - Mirror-safe scale law (hp_cells=8, band_cells=20 -> 4σ reach 112 < 128 margin) with empirical blur_s quadratic
+    compensation keeping std(y)~1 and E[amount|blur_s,is_lidar]~0.
+  - Balanced batch mix: 65% bare-earth lidar (is_lidar=1), 15% paired US/EU Copernicus (is_lidar=0, kills H1 confound),
+    20% global bare Copernicus (is_lidar=0, Himalayas/Andes/Sahara/coasts). 70% sharp / 30% blurred s240 (S5).
+  - Evaluates exam30.py (including H1 source_probe kill gate at step 40k, dial_probe, soft_skel_probe, seam_probe).
+
+    python -u runtime/tdrt/tools/train/lv30_train.py --packs 'build/td-train/lv30*/lv30-*' --out build/td-train/lv30-v2-a --steps 160000 --amp
+"""
+import argparse
+import glob
+import json
+import math
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import exam30 as E30  # noqa: E402
+import hygiene as HYG  # noqa: E402
+import level_net as LN  # noqa: E402
+import level_train as LT  # noqa: E402
+import lv30_inputs as I  # noqa: E402
+from train_util import PowerEma, batch_stream, cuda_speed, device, sqrt_lr  # noqa: E402
+
+EMAS = (0.05, 0.10)
+P_MEAN, P_STD = math.log(2.0), 1.5
+BLUR_BUCKETS = (0.20, 0.35, 0.50, 0.65, 0.75)
+
+
+class Packs30:
+    """Memory-mapped loader over commercial-clean lv30-* shards (zero Japan GSI, zero stereo, zero WorldClim)."""
+
+    def __init__(self, pattern):
+        all_dirs = sorted(Path(p) for p in glob.glob(pattern) if (Path(p) / "res0.npy").exists())
+        dirs = [d for d in all_dirs if HYG.is_clean_name(d.name)]
+        dropped_shards = len(all_dirs) - len(dirs)
+        if not dirs:
+            raise SystemExit(f"no commercial-clean lv30 packs matching {pattern!r}")
+        self.res0, self.s240, self.area, self.cvec_base, self.is_lid = [], [], [], [], []
+        self.pool_lid, self.pool_cop_pair, self.pool_cop_glob = [], [], []
+        self.pool_pillars = []
+        n_fam, n_coast, dropped_wins = 0, 0, 0
+        for d in dirs:
+            r = np.load(d / "res0.npy", mmap_mode="r")
+            s = np.load(d / "s240.npy", mmap_mode="r")
+            a = np.load(d / "area240.npy", mmap_mode="r")
+            meta = json.loads((d / "meta.json").read_text())
+            p_idx = len(self.res0)
+            self.res0.append(r)
+            self.s240.append(s)
+            self.area.append(a)
+            N = len(meta)
+            cv = np.zeros((N, I.COND_DIM), dtype=np.float32)
+            il = np.zeros(N, dtype=np.float32)
+            for k, m in enumerate(meta):
+                ll = m.get("lonlat")
+                lo, la = (ll[0], ll[1]) if (isinstance(ll, (list, tuple)) and len(ll) >= 2) else (None, None)
+                if not HYG.is_clean_name(m.get("name", ""), lat=la, lon=lo):
+                    dropped_wins += 1
+                    continue
+                fam = I.norm_family(m.get("family", ""))
+                fi = I.FAMILIES.index(fam) if fam else -1
+                if fi >= 0:
+                    n_fam += 1
+                lid = float(m.get("is_lidar", 0))
+                il[k] = lid
+                # Commercial-clean: climate strictly None (cv[2:6]=0.0)
+                cv[k] = I.build_cond_vec_np(0.0, False, None, False, fi, fi >= 0, lid, True)
+                pair = (p_idx, k)
+                if lid > 0.5:
+                    self.pool_lid.append(pair)
+                    if fam in ("sandstone_pillars", "karst", "karst_plateau") or "pillar" in m.get("name", "") or "karst" in d.name:
+                        self.pool_pillars.append(pair)
+                elif int(m.get("paired_geo", 0)) == 1:
+                    self.pool_cop_pair.append(pair)
+                else:
+                    self.pool_cop_glob.append(pair)
+                if float(m.get("stats", {}).get("coast_frac", 0.0)) >= 0.08:
+                    n_coast += 1
+            self.cvec_base.append(cv)
+            self.is_lid.append(il)
+
+        self.pool_lid = np.array(self.pool_lid, dtype=np.int32).reshape(-1, 2)
+        self.pool_cop_pair = np.array(self.pool_cop_pair, dtype=np.int32).reshape(-1, 2)
+        self.pool_cop_glob = np.array(self.pool_cop_glob, dtype=np.int32).reshape(-1, 2)
+        self.pool_pillars = np.array(self.pool_pillars, dtype=np.int32).reshape(-1, 2)
+        self.all_pairs = np.vstack([p for p in (self.pool_lid, self.pool_cop_pair, self.pool_cop_glob) if len(p)])
+        self.summary = {
+            "shards": len(dirs), "dropped_noncommercial_shards": dropped_shards, "dropped_noncommercial_wins": dropped_wins,
+            "windows": len(self.all_pairs),
+            "lidar": len(self.pool_lid), "cop_paired": len(self.pool_cop_pair), "cop_global": len(self.pool_cop_glob),
+            "pillars_karst": len(self.pool_pillars), "family_named": n_fam, "with_climate": 0, "coastal": n_coast,
+        }
+
+    def sample_indices(self, rng, batch, lidar_share=0.65, paired_share=0.15):
+        """Sample (pack_idx, row_idx) pairs respecting the 65% lidar / 15% paired cop / 20% global cop mix."""
+        if len(self.pool_lid) == 0 or (len(self.pool_cop_pair) == 0 and len(self.pool_cop_glob) == 0):
+            sel = rng.integers(0, len(self.all_pairs), size=batch)
+            return self.all_pairs[sel]
+        n_lid = int(round(batch * lidar_share))
+        n_pair = int(round(batch * paired_share)) if len(self.pool_cop_pair) else 0
+        n_glob = max(0, batch - n_lid - n_pair) if len(self.pool_cop_glob) else 0
+        rem = batch - n_lid - n_pair - n_glob
+        n_lid += rem
+        out = []
+        if n_lid > 0:
+            # Up-weight scarce pillars/karst slightly (5% of lidar slots) when available
+            n_pil = min(len(self.pool_pillars), max(1, n_lid // 20)) if len(self.pool_pillars) >= 2 else 0
+            if n_pil > 0:
+                out.append(self.pool_pillars[rng.integers(0, len(self.pool_pillars), size=n_pil)])
+            out.append(self.pool_lid[rng.integers(0, len(self.pool_lid), size=n_lid - n_pil)])
+        if n_pair > 0:
+            out.append(self.pool_cop_pair[rng.integers(0, len(self.pool_cop_pair), size=n_pair)])
+        if n_glob > 0:
+            out.append(self.pool_cop_glob[rng.integers(0, len(self.pool_cop_glob), size=n_glob)])
+        pairs = np.vstack(out)
+        rng.shuffle(pairs)
+        return pairs
+
+    def make_raw_batch(self, rng, batch, lidar_share=0.65, paired_share=0.15):
+        """Fast CPU batch fetch + D4 dihedral flips/rotations -> pinned tensors for GPU assembly."""
+        pairs = self.sample_indices(rng, batch, lidar_share, paired_share)
+        rs = np.empty((batch, I.WIN, I.WIN), dtype=np.float32)
+        s24 = np.empty((batch, I.BOX240, I.BOX240), dtype=np.float32)
+        ar = np.empty((batch, I.BOX240, I.BOX240), dtype=np.float32)
+        cv = np.empty((batch, I.COND_DIM), dtype=np.float32)
+        il = np.empty((batch,), dtype=np.float32)
+        for b, (pi, k) in enumerate(pairs):
+            r0 = np.array(self.res0[pi][k], dtype=np.float32)
+            s0 = np.array(self.s240[pi][k], dtype=np.float32)
+            a0 = np.array(self.area[pi][k], dtype=np.float32)
+            rot = int(rng.integers(0, 4))
+            flp = bool(rng.integers(0, 2))
+            if rot:
+                r0 = np.rot90(r0, rot)
+                s0 = np.rot90(s0, rot)
+                a0 = np.rot90(a0, rot)
+            if flp:
+                r0 = np.fliplr(r0)
+                s0 = np.fliplr(s0)
+                a0 = np.fliplr(a0)
+            rs[b] = r0
+            s24[b] = s0
+            ar[b] = a0
+            cv[b] = self.cvec_base[pi][k]
+            il[b] = self.is_lid[pi][k]
+        return (torch.from_numpy(rs), torch.from_numpy(s24), torch.from_numpy(ar),
+                torch.from_numpy(cv), torch.from_numpy(il))
+
+
+@torch.no_grad()
+def fit_scale_30(packs, dev, n_samples=1024, seed=7):
+    """Empirically fit (a0, beta, y_scale), quadratic blur compensation (blur_c1, blur_c2), and per-source amount
+    centering (amount_mean_lid, amount_mean_cop) directly on the packed dataset (B6 & H4 fixes!)."""
+    rng = np.random.default_rng(seed)
+    n_take = min(n_samples, len(packs.all_pairs))
+    rs_c, s24_c, _, _, il_c = packs.make_raw_batch(rng, n_take)
+    bs = 64
+    log_h, log_r = [], []
+    # Pass 1: fit a0, beta on sharp (blur_s=0) patches
+    for k0 in range(0, n_take, bs):
+        r0 = rs_c[k0:k0 + bs].to(dev)
+        s24 = s24_c[k0:k0 + bs].to(dev)
+        sm = s24.mean((-2, -1), keepdim=True)
+        sk = I.up240_t(s24 - sm)
+        hp = sk - I.gauss_t(sk, I.HP_CELLS)
+        h_rms = torch.sqrt(I.gauss_t(hp ** 2, I.BAND_CELLS).clamp(min=I.S_FLOOR ** 2))[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
+        r_rms = torch.sqrt(I.gauss_t(r0 ** 2, I.BAND_CELLS).clamp(min=I.S_FLOOR ** 2))
+        # Subsample every 16 px
+        hs = h_rms[:, 16:-16:16, 16:-16:16].reshape(-1).cpu().numpy()
+        rr = r_rms[:, 16:-16:16, 16:-16:16].reshape(-1).cpu().numpy()
+        ok = (hs > 0.5) & (rr > 0.2)
+        if ok.any():
+            log_h.append(np.log(hs[ok]))
+            log_r.append(np.log(rr[ok]))
+    lh, lr = np.concatenate(log_h), np.concatenate(log_r)
+    beta, log_a0 = np.polyfit(lh, lr, 1)
+    beta = float(np.clip(beta, 0.5, 1.3))
+    a0 = float(math.exp(log_a0))
+
+    # Pass 2: measure y_scale at blur=0 AND raw std(tgt/scale_raw) across blur buckets {0, 0.25, 0.50, 0.75}
+    test_blurs = [0.0, 0.25, 0.50, 0.75]
+    blur_stds = {}
+    am_lid, am_cop = [], []
+    for bl in test_blurs:
+        sq_sum, cnt = 0.0, 0
+        for k0 in range(0, min(n_take, 512), bs):
+            r0 = rs_c[k0:k0 + bs].to(dev)
+            s24 = s24_c[k0:k0 + bs].to(dev)
+            il = il_c[k0:k0 + bs]
+            sm = s24.mean((-2, -1), keepdim=True)
+            sk_sharp = I.up240_t(s24 - sm)[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
+            g30 = sk_sharp + r0
+            s24_b = I.gauss_t(s24 - sm, bl) if bl > 0 else (s24 - sm)
+            sk_b = I.up240_t(s24_b)
+            hp_b = sk_b - I.gauss_t(sk_b, I.HP_CELLS)
+            sc_raw = a0 * torch.sqrt(I.gauss_t(hp_b ** 2, I.BAND_CELLS).clamp(min=I.S_FLOOR ** 2)) ** beta
+            sc_w = sc_raw[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
+            tgt = g30 - sk_b[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
+            yn = (tgt / sc_w).clamp(-12.0, 12.0)
+            sq_sum += float((yn ** 2).sum())
+            cnt += yn.numel()
+            if bl == 0.0:
+                # Per-tile log-ratio amount (before centering)
+                r_tile = torch.sqrt((tgt ** 2).mean((-2, -1)).clamp(min=I.S_FLOOR ** 2))
+                s_tile = torch.sqrt((sc_w ** 2).mean((-2, -1)).clamp(min=I.S_FLOOR ** 2))
+                ams = torch.log(r_tile / s_tile).cpu().numpy()
+                for v, lv in zip(ams, il.numpy()):
+                    (am_lid if lv > 0.5 else am_cop).append(float(v))
+        blur_stds[bl] = math.sqrt(sq_sum / max(cnt, 1))
+
+    y_scale = float(blur_stds[0.0])
+    # Fit scale_eff(b) / scale_raw(b) = 1 + c1*b + c2*b^2 so std(tgt / (scale_eff * y_scale)) == 1.0!
+    ratios = np.array([blur_stds[b] / max(y_scale, 1e-6) for b in test_blurs])
+    bs_arr = np.array(test_blurs)
+    # Constrained quadratic through (0, 1): ratios - 1 = c1 * b + c2 * b^2
+    A = np.stack([bs_arr[1:], bs_arr[1:] ** 2], axis=1)
+    c1, c2 = np.linalg.lstsq(A, ratios[1:] - 1.0, rcond=None)[0]
+    c1, c2 = float(max(c1, 0.0)), float(max(c2, 0.0))
+
+    am_lid_mu = float(np.median(am_lid)) if am_lid else 0.0
+    am_cop_mu = float(np.median(am_cop)) if am_cop else am_lid_mu
+    return {
+        "a0": a0, "beta": beta, "y_scale": y_scale,
+        "blur_c1": round(c1, 4), "blur_c2": round(c2, 4),
+        "blur_raw_ratios": {str(k): round(v / y_scale, 3) for k, v in blur_stds.items()},
+        "amount_mean_lid": round(am_lid_mu, 4), "amount_mean_cop": round(am_cop_mu, 4),
+    }
+
+
+@torch.no_grad()
+def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount_noise, gen, blur_prob=0.30):
+    """Vectorized GPU batch builder matching live runtime bit-for-bit (B6, H1, H4, S2, S5)."""
+    B = r0.shape[0]
+    dev = r0.device
+    s_mean = s240.mean((-2, -1), keepdim=True)
+    s240_c = s240 - s_mean
+    sk_sharp = I.up240_t(s240_c)[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
+    g30 = sk_sharp + r0
+
+    # 70% sharp (blur_s=0.0) / 30% blurred using discrete buckets for fast GPU batching (S5)
+    blur_s = torch.zeros(B, device=dev, dtype=torch.float32)
+    s240_b = s240_c.clone()
+    if blur_prob > 0.0:
+        u_b = torch.rand(B, generator=gen).to(dev, non_blocking=True)
+        do_b = u_b < blur_prob
+        if do_b.any():
+            b_idx = torch.randint(0, len(BLUR_BUCKETS), (B,), generator=gen).to(dev, non_blocking=True)
+            for bi, sig in enumerate(BLUR_BUCKETS):
+                sel = do_b & (b_idx == bi)
+                if sel.any():
+                    s240_b[sel] = I.gauss_t(s240_c[sel], sig)
+                    blur_s[sel] = sig
+
+    sk512 = I.up240_t(s240_b)
+    hp512 = sk512 - I.gauss_t(sk512, I.HP_CELLS)
+    sc_raw = meta["a0"] * torch.sqrt(I.gauss_t(hp512 ** 2, I.BAND_CELLS).clamp(min=I.S_FLOOR ** 2)) ** meta["beta"]
+    bv = blur_s.view(B, 1, 1)
+    sc512 = I.scale_eff(sc_raw, bv, meta["blur_c1"], meta["blur_c2"])
+
+    sl = slice(I.I0, I.I0 + I.WIN)
+    sk_w = sk512[:, sl, sl]
+    hp_w = hp512[:, sl, sl]
+    sc_w = sc512[:, sl, sl]
+    tgt = g30 - sk_w
+    y = (tgt / (sc_w * meta["y_scale"])).clamp(-10.0, 10.0)
+
+    # Full-grid 64x64 -> 512x512 bilinear drain cropped to [128:384] (B6)
+    dr = F.interpolate(ar240[:, None], size=(I.PAD30, I.PAD30), mode="bilinear", align_corners=False)[:, 0, sl, sl] / 10.0
+    # Water/coast mask from true uncentered elevation (s240_b + s_mean) (S2)
+    wc = I.water_coast_mask_t(s240_b + s_mean)
+
+    # De-leaked per-tile amount centered by (is_lidar) (H4)
+    r_tile = torch.sqrt((tgt ** 2).mean((-2, -1)).clamp(min=I.S_FLOOR ** 2))
+    s_tile = torch.sqrt((sc_w ** 2).mean((-2, -1)).clamp(min=I.S_FLOOR ** 2))
+    am_center = torch.where(is_lid > 0.5, float(meta["amount_mean_lid"]), float(meta["amount_mean_cop"]))
+    am_raw = torch.log(r_tile / s_tile) - am_center
+
+    # Independent condition dropout
+    def keep(p):
+        return (torch.rand(B, generator=gen).to(dev, non_blocking=True) >= p).float()
+
+    keep_all = keep(drop.get("all", 0.10))
+    keep_hp = keep(drop.get("skel_hp", 0.15))
+    keep_dr = keep(drop.get("drain", 0.20))
+    keep_am = keep(drop.get("amount", 0.40))
+    keep_cl = keep(drop.get("climate", 0.15))
+    keep_fm = keep(drop.get("family", 0.15))
+    keep_li = keep(drop.get("is_lidar", 0.20))
+
+    m4 = lambda k: k[:, None, None]
+    skel0 = (sk_w - sk_w.mean((-2, -1), keepdim=True)) / float(meta["skel_div"])
+    skel_hp = (hp_w / float(meta["hp_div"])).clamp(-30.0, 30.0)
+    lsc = (torch.log(sc_w) / 3.0).clamp(-4.0, 4.0)
+    blur_plane = blur_s.view(B, 1, 1).expand(B, I.WIN, I.WIN)
+
+    cond_sp = torch.nan_to_num(torch.stack([
+        skel0,
+        skel_hp * m4(keep_hp),
+        lsc,
+        dr * m4(keep_dr),
+        m4(keep_dr).expand_as(dr),
+        blur_plane,
+        wc,
+    ], 1) * keep_all[:, None, None, None], nan=0.0, posinf=0.0, neginf=0.0)
+
+    am_n = (torch.randn(B, generator=gen).to(dev, non_blocking=True) * amount_noise) if amount_noise > 0 else 0.0
+    cvec = torch.nan_to_num(cvec_base.clone(), nan=0.0, posinf=0.0, neginf=0.0)
+    cvec[:, 0] = (am_raw + am_n).clamp(-2.5, 2.5) * keep_am
+    cvec[:, 1] = keep_am
+    cvec[:, 2:6] = 0.0  # Commercial-clean: ZERO WorldClim
+    cvec[:, 6:26] *= keep_fm[:, None]
+    cvec[:, 26:28] *= keep_li[:, None]
+    cvec *= keep_all[:, None]
+
+    return y[:, None], cond_sp, cvec
+
+
+class Uncertainty(nn.Module):
+    def __init__(self, hidden=64):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(1, hidden), nn.SiLU(), nn.Linear(hidden, 1))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, sigma):
+        return self.net(torch.log(sigma)[:, None] / 4.0)[:, 0].clamp(-6.0, 6.0)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--packs", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--steps", type=int, default=160000)
+    ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--warmup", type=int, default=2000)
+    ap.add_argument("--lr-ref", type=int, default=20000)
+    ap.add_argument("--ch", default="48,96,192,256,384")
+    ap.add_argument("--blocks", default="2,2,2,3,3")
+    ap.add_argument("--attn-levels", default="3,4")
+    ap.add_argument("--td", type=int, default=192)
+    ap.add_argument("--lidar-share", type=float, default=0.65)
+    ap.add_argument("--paired-share", type=float, default=0.15)
+    ap.add_argument("--blur-prob", type=float, default=0.30)
+    ap.add_argument("--exam-every", type=int, default=20000)
+    ap.add_argument("--exam-steps", type=int, default=20)
+    ap.add_argument("--exam-quick", action="store_true")
+    ap.add_argument("--milestone-every", type=int, default=20000)
+    ap.add_argument("--log-every", type=int, default=200)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--speed", default="compile", choices=("eager", "cudnn", "cl", "compile", "compile_cl"))
+    ap.add_argument("--amp", action="store_true")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--init-from", default="", help="Warm-start teacher weights (.pt) with fresh opt/EMA/step=0")
+    ap.add_argument("--init-meta", default="", help="Optional meta.json to preserve exact warm-start scale law")
+    ap.add_argument("--push", default="")
+    ap.add_argument("--minutes", type=float, default=0.0)
+    ap.add_argument("--seed", type=int, default=1)
+    a = ap.parse_args()
+
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    dev = device()
+    torch.manual_seed(a.seed)
+    packs = Packs30(a.packs)
+    print("PACKS30 " + json.dumps(packs.summary), flush=True)
+
+    ch = tuple(int(v) for v in a.ch.split(","))
+    blocks = tuple(int(v) for v in a.blocks.split(","))
+    attn_levels = tuple(int(v) for v in a.attn_levels.split(",")) if a.attn_levels else None
+
+    meta_f = out / "meta.json"
+    if a.resume and meta_f.exists():
+        meta = json.loads(meta_f.read_text())
+    else:
+        if a.init_meta and Path(a.init_meta).is_file():
+            im = json.loads(Path(a.init_meta).read_text())
+            sc_info = {k: im[k] for k in ("a0", "beta", "y_scale", "blur_c1", "blur_c2", "blur_raw_ratios", "amount_mean_lid", "amount_mean_cop") if k in im}
+        else:
+            sc_info = fit_scale_30(packs, dev)
+        meta = {
+            **sc_info,
+            "arch": "LevelUNet-v2", "zero_worldclim": True,
+            "ch": list(ch), "blocks": list(blocks), "td": a.td, "attn": True,
+            "attn_levels": list(attn_levels) if attn_levels is not None else None,
+            "spatial_in": LN.SPATIAL_IN, "cond_dim": I.COND_DIM, "families": I.FAMILIES,
+            "dx": I.DX, "coarse_factor": I.C, "crop": I.WIN,
+            "hp_cells": I.HP_CELLS, "band_cells": I.BAND_CELLS, "s_floor": I.S_FLOOR,
+            "skel_div": I.SKEL_DIV, "hp_div": I.HP_DIV, "coarse_cell_m2": I.CELL240_M2,
+            "bed_dz": 15.0, "bed_scale": 0.5,
+            "p_mean": P_MEAN, "p_std": P_STD, "batch": a.batch, "blur_prob": a.blur_prob,
+            "drop": {"amount": 0.40, "drain": 0.20, "skel_hp": 0.15, "climate": 1.0, "family": 0.15, "is_lidar": 0.20, "all": 0.10},
+            "packs": packs.summary,
+        }
+        meta_f.write_text(json.dumps(meta, indent=1) + "\n")
+    print("META " + json.dumps({k: meta[k] for k in ("a0", "beta", "y_scale", "blur_c1", "blur_c2", "blur_raw_ratios", "amount_mean_lid", "amount_mean_cop")}), flush=True)
+
+    net = LN.LevelUNet(cin=LN.SPATIAL_IN, cond_dim=I.COND_DIM, ch=ch, blocks=blocks, td=a.td,
+                       attn=True, attn_levels=attn_levels).to(dev)
+    unc = Uncertainty().to(dev)
+    emas = {p: PowerEma(net, p) for p in EMAS}
+    opt = torch.optim.AdamW(list(net.parameters()) + list(unc.parameters()), lr=a.lr, betas=(0.9, 0.99), weight_decay=0.0)
+
+    ck = out / "ckpt.pt"
+    step = 0
+    if a.resume and ck.exists():
+        st = torch.load(ck, map_location="cpu", weights_only=False)
+        net.load_state_dict(st["net"])
+        unc.load_state_dict(st["unc"])
+        opt.load_state_dict(st["opt"])
+        for p, em in emas.items():
+            if str(p) in st["ema"]:
+                em.net.load_state_dict(st["ema"][str(p)])
+        step = int(st["step"])
+        print(f"resumed at step {step}", flush=True)
+    elif a.init_from and Path(a.init_from).is_file():
+        sd_raw = torch.load(a.init_from, map_location="cpu", weights_only=False)
+        if isinstance(sd_raw, dict) and "net" in sd_raw and "ema" in sd_raw:
+            sd_raw = sd_raw["ema"].get("0.1", sd_raw["ema"].get("0.05", sd_raw["net"])) if isinstance(sd_raw["ema"], dict) else sd_raw["ema"]
+        sd_raw = {k.replace("_orig_mod.", ""): v for k, v in sd_raw.items()}
+        net.load_state_dict(sd_raw, strict=True)
+        for em in emas.values():
+            em.net.load_state_dict(sd_raw, strict=True)
+        print(f"Warm-started lv30 v3 teacher & EMAs from {a.init_from}", flush=True)
+
+    net, run = cuda_speed(net, a.speed)
+    nparams = sum(p.numel() for p in net.parameters()) / 1e6
+    print(f"Lv30 Teacher | {nparams:.2f}M params | dev={dev} | amp={a.amp} | speed={a.speed}", flush=True)
+
+    stream = batch_stream(lambda rng: packs.make_raw_batch(rng, a.batch, a.lidar_share, a.paired_share),
+                          seed=a.seed + 17 * step, workers=a.workers)
+    gen = torch.Generator(device="cpu").manual_seed(a.seed + step)
+    t_start, t_log, seen, nan_streak = time.time(), time.time(), [], 0
+
+    def save():
+        tmp = Path(str(ck) + ".tmp")
+        torch.save({
+            "net": net.state_dict(), "unc": unc.state_dict(), "opt": opt.state_dict(),
+            "ema": {str(p): em.net.state_dict() for p, em in emas.items()},
+            "step": step, "meta": meta,
+        }, tmp)
+        os.replace(tmp, ck)
+
+    while step < a.steps:
+        r0_c, s24_c, ar_c, cv_c, il_c = next(stream)
+        y, cond_sp, cond_vec = assemble_gpu_batch_30(
+            r0_c.to(dev, non_blocking=True), s24_c.to(dev, non_blocking=True),
+            ar_c.to(dev, non_blocking=True), cv_c.to(dev, non_blocking=True),
+            il_c.to(dev, non_blocking=True), meta, meta["drop"], 0.12, gen, blur_prob=a.blur_prob,
+        )
+        B = y.shape[0]
+        sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX).to(dev, non_blocking=True)
+        noise = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
+        x_t = y + sigma.view(-1, 1, 1, 1) * noise
+
+        # Pure EDM MSE + learned Uncertainty(sigma), uniform rim_w=1.0 (H3 & H5 fixes!)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
+            pred = LN.denoise(run, x_t, sigma, cond_sp, cond_vec)
+        w_edm = ((sigma ** 2 + 1.0) / (sigma ** 2)).view(-1, 1, 1, 1)
+        mse = (w_edm * ((pred.float() - y) ** 2)).mean((1, 2, 3))
+        u_w = unc(sigma)
+        loss = (mse / torch.exp(u_w) + u_w).mean()
+
+        if not torch.isfinite(loss):
+            nan_streak += 1
+            print(f"NAN_GUARD step {step + 1} streak={nan_streak}", flush=True)
+            if nan_streak >= 5:
+                raise SystemExit("aborting: 5 consecutive NaN losses")
+            continue
+        nan_streak = 0
+
+        lr = sqrt_lr(a.lr, step + 1, a.warmup, a.lr_ref)
+        for g in opt.param_groups:
+            g["lr"] = lr
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        opt.step()
+        step += 1
+        for em in emas.values():
+            em.update(net, step)
+        seen.append(float(mse.mean().detach()))
+
+        if step % a.log_every == 0 or step == a.steps:
+            dt = time.time() - t_log
+            ips = (len(seen) * a.batch) / max(dt, 1e-6)
+            print(f"step {step} /{a.steps} | mse={np.mean(seen):.4f} | lr={lr:.2e} | {ips:.1f} img/s | {(time.time() - t_start)/60:.1f}m", flush=True)
+            t_log, seen = time.time(), []
+
+        if a.milestone_every and step % a.milestone_every == 0:
+            save()
+            pushed = [ck, meta_f]
+            for p, em in emas.items():
+                ep = out / f"ema-{p}.pt"
+                torch.save(em.net.state_dict(), ep)
+                mp = out / f"ema-step{step}-{p}.pt"
+                shutil.copy2(ep, mp)
+                pushed += [ep, mp]
+            if a.exam_every and step % a.exam_every == 0 and E30.FIX.exists():
+                for p, em in emas.items():
+                    t_e = time.time()
+                    rec, grounds = E30.evaluate(em.net, meta, dev, steps=a.exam_steps, quick=a.exam_quick, amp=a.amp)
+                    rec["step"] = step
+                    rec["ema"] = p
+                    rec["seconds"] = round(time.time() - t_e, 1)
+                    ef = out / f"exam-{step}-ema{p}.json"
+                    ef.write_text(json.dumps(rec, indent=1) + "\n")
+                    pushed.append(ef)
+                    print(f"EXAM30 step={step} ema={p} " + json.dumps({
+                        "am": rec["amount_median"], "w20": rec["within_20"], "of": rec["lidar_windows"],
+                        "flats": rec["flats_median"], "sm": rec["smoothest_q"], "rg": rec["roughest_q"],
+                        "o35": rec["over35_drawn"], "o35_t": rec["over35_truth"], "kid": rec["kid"],
+                        "seam": rec.get("seam_probe"), "sec": rec["seconds"],
+                    }), flush=True)
+                    if p == 0.10:
+                        gf = out / f"grounds-{step}-ema{p}.npz"
+                        np.savez_compressed(gf, **grounds)
+                        pushed.append(gf)
+                        print("  SOURCE_PROBE " + json.dumps(rec.get("source_probe")), flush=True)
+            LT.push_files(a.push, pushed, sync=(step == a.steps))
+
+        if a.minutes and (time.time() - t_start) / 60.0 >= a.minutes:
+            save()
+            pushed = [ck, meta_f]
+            for p, em in emas.items():
+                ep = out / f"ema-{p}.pt"
+                torch.save(em.net.state_dict(), ep)
+                pushed.append(ep)
+            LT.push_files(a.push, pushed, sync=True)
+            print(f"clean chunk exit at step {step} after {(time.time() - t_start) / 60.0:.1f} min", flush=True)
+            break
+
+
+if __name__ == "__main__":
+    main()

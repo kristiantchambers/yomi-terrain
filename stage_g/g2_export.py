@@ -97,7 +97,10 @@ def _real_earth_parity_check(mod: BakedG2Step, ml, oname: str, fixture_path: Pat
     metas = {m["name"]: m for m in json.loads(str(z["meta"].item()))}
     sm = {**G.DEFAULT_SCALE_META, **(scale_meta or {})}
     out = {}
-    for name in ("alps_bernese", "co_grand_canyon"):
+    picks = [n for n in ("alps_bernese", "co_grand_canyon") if n in metas]
+    if len(picks) < 2:
+        picks = [m["name"] for m in json.loads(str(z["meta"].item()))[:2]]
+    for name in picks:
         m = metas[name]
         i = m["idx"]
         h320 = z[f"h448_{i}"][64:384, 64:384]

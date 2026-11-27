@@ -67,21 +67,99 @@ DEFAULT_SCALE_META: dict[str, float] = {
 }
 
 OUT_CH = 1
-COND_SP_CH = 8                      # [u_plan, plan_hp, log_scale, drain_7680, drain_told, sketch_s, amount_map, ocean_mask]
+COND_SP_CH = 8                      # v1: [u_plan, plan_hp, log_scale, drain_7680, drain_told, sketch_s, amount_map, ocean_mask]
 SPATIAL_IN = OUT_CH + COND_SP_CH    # 9
 SP_SLICE = (4, 9)                   # [drain_7680, drain_told, sketch_s, amount_map, ocean_mask] -> sp_ch = 5
+
+# Stage G1 v2 (~42M single-graph LevelG2UNet): adds lake_mask, lake_told, + 2 regional 100 km context channels
+V2_COND_SP_CH = 12                  # + [lake_mask, lake_told, reg_elev_100km, reg_relief_100km]
+V2_SPATIAL_IN = OUT_CH + V2_COND_SP_CH  # 13
+V2_SP_SLICE = (4, 13)               # 9 spatial FiLM channels
+CTX_COARSE = 96                     # 96x96 @ 7.68 km = 737 km regional catchment & context box
+CTX_PAD = (CTX_COARSE - (PAD_WIN // COARSE_FACTOR)) // 2  # 28 coarse cells around 40x40 PAD_WIN
+REG_SIGMA_COARSE = 13.0             # ~100 km sigma on 7.68 km grid (13 * 7.68 km = 99.84 km)
 
 FAMILIES = G.FAMILIES
 COND_DIM = G.COND_DIM               # 22: [amount_global, amount_told, family(19), family_told]
 
-# Compact ~19M LevelG2UNet config for fast 1-step macro G1 (~10 ms/tile on Apple ANE)
+# v1 compact ~18M (Step 6a sharp-data control) and v2 ~42M single-graph (Step 6b full)
 G1_CH = (32, 64, 128, 192, 256)
 G1_BLOCKS = (2, 2, 2, 3, 3)
 G1_TD = 128
 
+G1_V2_CH = (48, 96, 192, 288, 384)
+G1_V2_BLOCKS = (2, 2, 2, 3, 3)
+G1_V2_TD = 192
+
 
 def excluded_from_g1_training(lat: float, lon: float, buffer_km: float = HELD_BUFFER_KM) -> bool:
     return G.excluded_from_training(lat, lon, buffer_km=buffer_km)
+
+
+def excluded_from_g1_v2_training(lat: float, lon: float, azimuth_deg: float = 0.0, margin_km: float = 0.0) -> bool:
+    """Target-only rotated-footprint exclusion (256x256 @ 960 m = 122.88 km half-side, 0 leaks across all 11 HELD_BLOCKS)."""
+    return G.footprint_excluded_from_training(
+        lat, lon, half_side_km=0.5 * WIN * DX / 1000.0, azimuth_deg=azimuth_deg, margin_km=margin_km,
+    )
+
+
+def area7680_m2_breached(c7680: np.ndarray, breach_cap_m: float = 25.0) -> np.ndarray:
+    """Breached Priority-Flood + D8 upstream catchment area (m^2) on 7.68 km grid (carves coarse canyon dams)."""
+    c = np.asarray(c7680, dtype=np.float64)
+    opened = ndimage.grey_opening(c, size=3, mode="nearest")
+    c_breached = np.minimum(c, np.maximum(opened, c - float(breach_cap_m)))
+    return area7680_m2(c_breached)
+
+
+def log_area7680_breached(c7680_ctx: np.ndarray, crop_sz: int | None = None) -> np.ndarray:
+    """Normalized breached log10(area7680_m2) / 12.0 computed on 96x96 context, optionally center-cropped to crop_sz."""
+    dr = (np.log10(np.maximum(area7680_m2_breached(c7680_ctx), CELL7680_M2)) / 12.0).astype(np.float32)
+    if crop_sz is not None and dr.shape[0] > crop_sz:
+        m = (dr.shape[0] - crop_sz) // 2
+        dr = dr[m:m + crop_sz, m:m + crop_sz]
+    return dr
+
+
+def compute_regional_context_100km_np(c7680_ctx: np.ndarray, crop_sz: int = PAD_WIN // COARSE_FACTOR) -> tuple[np.ndarray, np.ndarray]:
+    """Compute 2 regional 100 km context channels on 7.68 km grid -> center-cropped (crop_sz, crop_sz):
+      - reg_elev_c:  arcsinh((gauss_100km(c) - c) / 300.0) / 3.0  (basin vs massif position)
+      - reg_relf_c:  log1p(std_100km(c) / 150.0) / 3.0            (regional tectonic relief amplitude)
+    """
+    c = np.asarray(c7680_ctx, dtype=np.float64)
+    mu = ndimage.gaussian_filter(c, REG_SIGMA_COARSE, mode="mirror")
+    var = np.maximum(ndimage.gaussian_filter((c - mu) ** 2, REG_SIGMA_COARSE, mode="mirror"), 0.0)
+    sd = np.sqrt(var)
+    if c.shape[0] > crop_sz:
+        m = (c.shape[0] - crop_sz) // 2
+        c = c[m:m + crop_sz, m:m + crop_sz]
+        mu = mu[m:m + crop_sz, m:m + crop_sz]
+        sd = sd[m:m + crop_sz, m:m + crop_sz]
+    reg_elev = (np.arcsinh((mu - c) / H0) / 3.0).astype(np.float32)
+    reg_relf = (np.log1p(sd / 150.0) / 3.0).astype(np.float32)
+    return reg_elev, reg_relf
+
+
+def compute_regional_context_100km_t(c7680_ctx: torch.Tensor, crop_sz: int = PAD_WIN // COARSE_FACTOR) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batched PyTorch version of compute_regional_context_100km_np: [B, M, M] -> ([B, C, C], [B, C, C])."""
+    c = c7680_ctx.float()
+    min_req = int(4.0 * REG_SIGMA_COARSE + 0.5) + 2
+    if min(int(c.shape[-2]), int(c.shape[-1])) < min_req:
+        x4 = c[:, None]
+        while min(int(x4.shape[-2]), int(x4.shape[-1])) < min_req:
+            need = min_req - min(int(x4.shape[-2]), int(x4.shape[-1]))
+            step = min(max(1, (need + 1) // 2), int(x4.shape[-1]) - 1, int(x4.shape[-2]) - 1)
+            x4 = F.pad(x4, (step, step, step, step), mode="reflect")
+        c = x4[:, 0]
+    mu = G.gauss_t(c, REG_SIGMA_COARSE)
+    sd = torch.sqrt(G.gauss_t((c - mu).pow(2), REG_SIGMA_COARSE).clamp(min=0.0))
+    if c.shape[-1] > crop_sz:
+        m = (c.shape[-1] - crop_sz) // 2
+        c = c[:, m:m + crop_sz, m:m + crop_sz]
+        mu = mu[:, m:m + crop_sz, m:m + crop_sz]
+        sd = sd[:, m:m + crop_sz, m:m + crop_sz]
+    reg_elev = torch.arcsinh((mu - c) / H0) / 3.0
+    reg_relf = torch.log1p(sd / 150.0) / 3.0
+    return reg_elev, reg_relf
 
 
 def coarse_mean_7680(h960: np.ndarray) -> np.ndarray:
@@ -239,11 +317,11 @@ def build_cond_sp_np(
     drain_norm: np.ndarray, ocean_mask: np.ndarray,
     sketch_s: float = 0.0, amount_map: np.ndarray | float = 0.0,
     keep_hp: float = 1.0, keep_dr: float = 1.0, keep_amap: float = 1.0,
+    lake_mask: np.ndarray | None = None, keep_lake: float = 1.0,
+    reg_elev: np.ndarray | None = None, reg_relf: np.ndarray | None = None,
+    v2_channels: bool = False,
 ) -> np.ndarray:
-    """Build 8 strictly local spatial conditioning channels [8, H, W] float32.
-
-    Channels: [u_plan, plan_hp, log_scale, drain_7680, drain_told, sketch_s, amount_map, ocean_mask].
-    """
+    """Build 8-ch (v1) or 12-ch (v2) strictly local spatial conditioning [C, H, W] float32."""
     sk64 = np.asarray(sk, dtype=np.float64)
     hp64 = np.asarray(hp, dtype=np.float64)
     sc64 = np.maximum(np.asarray(sc_eff, dtype=np.float64), 1e-4)
@@ -258,7 +336,14 @@ def build_cond_sp_np(
     drain_told = np.full_like(sk64, float(keep_dr))
     sketch_plane = np.full_like(sk64, float(sketch_s))
     amap = np.clip(am64, -2.5, 2.5) * float(keep_amap)
-    return np.stack([u_plan, plan_hp, log_scale, drain, drain_told, sketch_plane, amap, oc64], axis=0).astype(np.float32)
+    chans = [u_plan, plan_hp, log_scale, drain, drain_told, sketch_plane, amap, oc64]
+    if v2_channels:
+        lk = np.clip(np.asarray(lake_mask, dtype=np.float64), 0.0, 1.0) if lake_mask is not None else np.zeros_like(sk64)
+        lk_t = float(keep_lake) if lake_mask is not None else 0.0
+        re = np.clip(np.asarray(reg_elev, dtype=np.float64), -6.0, 6.0) if reg_elev is not None else np.zeros_like(sk64)
+        rr = np.clip(np.asarray(reg_relf, dtype=np.float64), 0.0, 6.0) if reg_relf is not None else np.zeros_like(sk64)
+        chans += [lk * lk_t, np.full_like(sk64, lk_t), re, rr]
+    return np.stack(chans, axis=0).astype(np.float32)
 
 
 def build_cond_sp_t(
@@ -270,8 +355,13 @@ def build_cond_sp_t(
     keep_dr: float | torch.Tensor = 1.0,
     keep_amap: float | torch.Tensor = 1.0,
     keep_all: float | torch.Tensor = 1.0,
+    lake_mask: torch.Tensor | None = None,
+    keep_lake: float | torch.Tensor = 1.0,
+    reg_elev: torch.Tensor | None = None,
+    reg_relf: torch.Tensor | None = None,
+    v2_channels: bool = False,
 ) -> torch.Tensor:
-    """PyTorch batched [B, H, W] -> [B, 8, H, W] spatial conditioning."""
+    """PyTorch batched [B, H, W] -> [B, 8 or 12, H, W] spatial conditioning."""
     skf = sk.float()
     B, H, W = skf.shape
 
@@ -289,8 +379,15 @@ def build_cond_sp_t(
     sketch_plane = _b(sketch_s)
     amap = _b(amount_map).clamp(-2.5, 2.5) * _b(keep_amap)
     oc = ocean_mask.float().clamp(0.0, 1.0)
+    chans = [u_plan, plan_hp, log_scale, drain, kd, sketch_plane, amap, oc]
+    if v2_channels:
+        kl = _b(keep_lake) if lake_mask is not None else torch.zeros_like(oc)
+        lk = (lake_mask.float().clamp(0.0, 1.0) * kl) if lake_mask is not None else torch.zeros_like(oc)
+        re = reg_elev.float().clamp(-6.0, 6.0) if reg_elev is not None else torch.zeros_like(oc)
+        rr = reg_relf.float().clamp(0.0, 6.0) if reg_relf is not None else torch.zeros_like(oc)
+        chans += [lk, kl, re, rr]
     ka = _b(keep_all)[:, None]
-    out = torch.stack([u_plan, plan_hp, log_scale, drain, kd, sketch_plane, amap, oc], dim=1) * ka
+    out = torch.stack(chans, dim=1) * ka
     return torch.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
 

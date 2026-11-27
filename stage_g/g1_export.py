@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Core ML (100% Apple Neural Engine) and dynamic ONNX exporter + real-Earth 960 m parity verifier for Stage G1."""
+"""Core ML (100% Apple Neural Engine) and dynamic ONNX exporter + real-Earth 960 m parity verifier for Stage G1 (v1 & v2, 1-step & 2-step)."""
 from __future__ import annotations
 
 import argparse
@@ -20,16 +20,23 @@ import g2_export as E2  # noqa: E402
 import g2_net as N  # noqa: E402
 
 
-def _real_earth_g1_parity(mod: E2.BakedG2Step, ml, oname: str, fixture_path: Path, scale_meta: dict | None = None) -> dict:
+def _real_earth_g1_parity(mod: E2.BakedG2Step, ml, oname: str, fixture_path: Path,
+                          scale_meta: dict | None = None, v2_channels: bool = False) -> dict:
     fx = np.load(fixture_path, allow_pickle=False)
-    meta = {w["name"]: w for w in json.loads(str(fx["meta_json"]))["windows"]}
+    win_list = json.loads(str(fx["meta_json"]))["windows"]
+    meta = {w["name"]: w for w in win_list}
+    picks = [n for n in ("alps_bernese", "co_grand_canyon", "alps_dolomites_w", "colorado_plateau_w") if n in meta][:2]
+    if not picks:
+        picks = [win_list[0]["name"], win_list[min(1, len(win_list) - 1)]["name"]]
     sm = {**G1.DEFAULT_SCALE_META, **(scale_meta or {})}
     out = {}
-    for name in ("alps_bernese", "co_grand_canyon"):
+    for name in picks:
         w = meta[name]
         c7 = fx[f"w_{name}_c7680"]
         sea_c = fx[f"w_{name}_sea_c"]
-        sk_f, sc_f, csp_f = N1.prepare_canvas_cond_g1(c7, sea_pad=sea_c, scale_meta=sm, sketch_s=0.0, keep_dr=1.0)
+        sk_f, sc_f, csp_f = N1.prepare_canvas_cond_g1(
+            c7, sea_pad=sea_c, scale_meta=sm, sketch_s=0.0, keep_dr=1.0, v2_channels=v2_channels,
+        )
         i0 = G1.PAD_MARGIN
         csp = csp_f[:, i0:i0 + 256, i0:i0 + 256]
         fi = G1.FAMILIES.index(G.norm_family(w["family"]))
@@ -51,6 +58,7 @@ def _real_earth_g1_parity(mod: E2.BakedG2Step, ml, oname: str, fixture_path: Pat
 
 
 def export_g1(ckpt_path: Path | None, out_dir: Path, fixture_path: Path | None = None,
+              g1_arch: str = "v2", student_steps: int = 1, sigma_mid: float = N.SIGMA_MID_2STEP,
               skip_coreml: bool = False, skip_onnx: bool = False) -> dict:
     warnings.filterwarnings("ignore")
     out_dir = Path(out_dir)
@@ -61,25 +69,37 @@ def export_g1(ckpt_path: Path | None, out_dir: Path, fixture_path: Path | None =
         scale_meta = N1.extract_scale_meta(info["meta"])
         meta = info["meta"]
     else:
-        meta = N1.default_g1_arch_meta(dry_run=False)
+        meta = N1.default_g1_arch_meta(dry_run=False, g1_arch=g1_arch)
         net = N1.build_g1_net(meta).to(dev).eval()
         scale_meta = N1.extract_scale_meta(meta)
 
-    rep = {"stage": "g1", "params_m": round(sum(p.numel() for p in net.parameters()) / 1e6, 2), "scale": scale_meta}
-    if not skip_coreml:
-        cm = E2.export_coreml_ane(net, hw=G1.WIN, out_dir=out_dir, stem="g1_ane_s1", sigma=N.SMAX,
-                                  unit_noise_input=True, fixture_path=None, scale_meta=scale_meta)
-        if fixture_path is not None and Path(fixture_path).is_file():
-            import coremltools as ct
-            net.set_ane_mode(True)
-            mod = E2.BakedG2Step(net.eval(), sigma=N.SMAX, unit_noise_input=True).eval()
-            ml = ct.models.CompiledMLModel(str(out_dir / "g1_ane_s1.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE)
-            oname = cm["output"]
-            cm["real_earth_parity"] = _real_earth_g1_parity(mod, ml, oname, Path(fixture_path), scale_meta)
-            net.set_ane_mode(False)
-        rep["coreml_s1"] = cm
-    if not skip_onnx:
-        rep["onnx_s1"] = E2.export_onnx(net, out_dir / "g1_s1.onnx")
+    v2_ch = (int(meta.get("spatial_in", G1.SPATIAL_IN)) == G1.V2_SPATIAL_IN)
+    rep = {
+        "stage": "g1", "g1_arch": "v2" if v2_ch else "v1",
+        "spatial_in": int(net.cin), "student_steps": int(student_steps),
+        "params_m": round(sum(p.numel() for p in net.parameters()) / 1e6, 2), "scale": scale_meta,
+    }
+
+    steps_cfg = [("s1", N.SMAX, True)] if student_steps == 1 else [
+        ("s2_step1", N.SMAX, True),
+        ("s2_step2", float(sigma_mid), False),
+    ]
+
+    for tag, sig, unit_z in steps_cfg:
+        if not skip_coreml:
+            cm = E2.export_coreml_ane(net, hw=G1.WIN, out_dir=out_dir, stem=f"g1_ane_{tag}", sigma=sig,
+                                      unit_noise_input=unit_z, fixture_path=None, scale_meta=scale_meta)
+            if fixture_path is not None and Path(fixture_path).is_file() and unit_z:
+                import coremltools as ct
+                net.set_ane_mode(True)
+                mod = E2.BakedG2Step(net.eval(), sigma=sig, unit_noise_input=unit_z).eval()
+                ml = ct.models.CompiledMLModel(str(out_dir / f"g1_ane_{tag}.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE)
+                cm["real_earth_parity"] = _real_earth_g1_parity(mod, ml, cm["output"], Path(fixture_path), scale_meta, v2_channels=v2_ch)
+                net.set_ane_mode(False)
+            rep[f"coreml_{tag}"] = cm
+        if not skip_onnx and unit_z:
+            rep[f"onnx_s{student_steps}"] = E2.export_onnx(net, out_dir / f"g1_s{student_steps}.onnx")
+
     (out_dir / "g1_export_report.json").write_text(json.dumps(rep, indent=2) + "\n")
     print(json.dumps(rep, indent=2), flush=True)
     return rep
@@ -88,13 +108,19 @@ def export_g1(ckpt_path: Path | None, out_dir: Path, fixture_path: Path | None =
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ckpt", default="")
+    ap.add_argument("--g1-arch", choices=("v1", "v2"), default="v2")
+    ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
+    ap.add_argument("--sigma-mid", type=float, default=N.SIGMA_MID_2STEP)
     ap.add_argument("--out", default="build/g1_export")
     ap.add_argument("--fixture", default="")
     ap.add_argument("--skip-coreml", action="store_true")
     ap.add_argument("--skip-onnx", action="store_true")
     a = ap.parse_args()
-    export_g1(Path(a.ckpt) if a.ckpt else None, Path(a.out), Path(a.fixture) if a.fixture else None,
-              skip_coreml=a.skip_coreml, skip_onnx=a.skip_onnx)
+    export_g1(
+        Path(a.ckpt) if a.ckpt else None, Path(a.out), Path(a.fixture) if a.fixture else None,
+        g1_arch=a.g1_arch, student_steps=a.student_steps, sigma_mid=a.sigma_mid,
+        skip_coreml=a.skip_coreml, skip_onnx=a.skip_onnx,
+    )
 
 
 if __name__ == "__main__":

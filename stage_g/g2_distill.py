@@ -184,6 +184,53 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, s
     }
 
 
+@torch.no_grad()
+def _synthesize_g1_c960_gpu(g1_net, g1_meta: dict, g1_scale: dict, c960_pad: torch.Tensor,
+                            gen: torch.Generator, amp: bool = True) -> torch.Tensor:
+    """Coarsen c960_pad [B, 80, 80] @ 960 m -> 10x10 @ 7.68 km -> iteratively reflect-pad to 40x40
+    -> run frozen 1-step G1 student (256x256 @ 960 m) -> center crop [88:168, 88:168] = exact [B, 80, 80] @ 960 m."""
+    import torch.nn.functional as F
+    import g1_geometry as G1
+
+    dev = c960_pad.device
+    B = c960_pad.shape[0]
+    c7_10 = F.avg_pool2d(c960_pad[:, None].float(), 8, 8)  # [B, 1, 10, 10]
+    x_p = c7_10
+    rem = 15  # 10 + 2*15 = 40
+    while rem > 0:
+        st = min(rem, int(x_p.shape[-1]) - 1, int(x_p.shape[-2]) - 1)
+        x_p = F.pad(x_p, (st, st, st, st), mode="reflect")
+        rem -= st
+    c7_40 = x_p[:, 0]  # [B, 40, 40] @ 7.68 km
+    sk_pad = G1.up_plan_t(c7_40)  # [B, 320, 320] @ 960 m
+    sc_pad, hp_pad = G1.compute_scale_t(sk_pad, g1_scale, sketch_s=0.0)
+    oc_pad = (sk_pad <= 0.0).float()
+    zeros = torch.zeros_like(sk_pad)
+    v2_ch = (int(g1_meta.get("spatial_in", G1.SPATIAL_IN)) == G1.V2_SPATIAL_IN)
+    re_pad, rr_pad = None, None
+    if v2_ch:
+        re_c, rr_c = G1.compute_regional_context_100km_t(c7_40, crop_sz=40)
+        re_pad = F.interpolate(re_c[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
+        rr_pad = F.interpolate(rr_c[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
+    csp_pad = G1.build_cond_sp_t(
+        sk_pad, hp_pad, sc_pad, zeros, oc_pad,
+        sketch_s=0.0, amount_map=0.0, keep_hp=1.0, keep_dr=0.0, keep_amap=0.0, keep_all=1.0,
+        lake_mask=(zeros if v2_ch else None), keep_lake=0.0, reg_elev=re_pad, reg_relf=rr_pad,
+        v2_channels=v2_ch,
+    )
+    sl = slice(G1.PAD_MARGIN, G1.PAD_MARGIN + G1.WIN)
+    csp = csp_pad[:, :, sl, sl].contiguous()
+    cv = torch.zeros((B, int(g1_meta.get("cond_dim", G1.COND_DIM))), device=dev, dtype=torch.float32)
+    z = torch.randn((B, 1, G1.WIN, G1.WIN), generator=gen).to(dev)
+    s_max = torch.full((B,), N.SMAX, device=dev)
+    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
+        y = N.denoise_g2(g1_net, z * N.SMAX, s_max, csp, cv).float()
+    h960 = G1.decode_target_t(y, sk_pad[:, sl, sl], sc_pad[:, sl, sl], g1_scale)  # [B, 256, 256]
+    c960_syn = h960[:, 88:168, 88:168]  # exact [B, 80, 80] center
+    c960_syn = c960_syn + (c960_pad.mean((-2, -1), keepdim=True) - c960_syn.mean((-2, -1), keepdim=True))
+    return c960_syn.contiguous()
+
+
 def _sample_student_train(run_s: torch.nn.Module, y_shape: tuple, csp: torch.Tensor, cv: torch.Tensor,
                           gen: torch.Generator, dev: torch.device, amp: bool,
                           student_steps: int, sigma_mid: float, detach_first: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -259,10 +306,25 @@ def distill(args):
         guide_net.eval().requires_grad_(False)
 
     student = N.build_g2_net(meta).to(dev)
-    student.load_state_dict(teacher.state_dict())
+    if args.init_student_ckpt and Path(args.init_student_ckpt).is_file():
+        s_init, _ = N.load_g2_from_ckpt(Path(args.init_student_ckpt), dev)
+        student.load_state_dict(s_init.state_dict())
+        del s_init
+        print(f"Initialized G2 student from {args.init_student_ckpt}", flush=True)
+    else:
+        student.load_state_dict(teacher.state_dict())
     student_ema = copy.deepcopy(student).eval().requires_grad_(False)
     target_ema = copy.deepcopy(student).eval().requires_grad_(False)
     anchor_net = copy.deepcopy(student).eval().requires_grad_(False)
+
+    g1_sync_net, g1_sync_meta, g1_sync_scale = None, None, None
+    if args.g1_sync_ckpt and Path(args.g1_sync_ckpt).is_file() and args.g1_sync_prob > 0.0:
+        import g1_net as N1
+        g1_sync_net, g1_info = N1.load_g1_from_ckpt(Path(args.g1_sync_ckpt), dev)
+        g1_sync_meta = g1_info["meta"]
+        g1_sync_scale = N1.extract_scale_meta(g1_sync_meta)
+        g1_sync_net.eval().requires_grad_(False)
+        print(f"Loaded frozen G1 sync synthesizer: {args.g1_sync_ckpt} (prob={args.g1_sync_prob})", flush=True)
     fake_net = N.build_g2_net(meta).to(dev)
     fake_net.load_state_dict(teacher.state_dict())
     unc = O.PerChannelUncertainty(G.OUT_CH).to(dev)
@@ -462,11 +524,29 @@ def distill(args):
     stream_b = _make_raw_stream(ds, train_idx, args.bs_b, seed=args.seed + 907 + g_done,
                                 workers=workers, family_share=args.family_share, blur_prob=args.blur_prob)
 
-    def _d_step() -> dict[str, float]:
+    def _fetch_phase_b_batch():
         raw = next(stream_b)
+        bs_cur = int(raw["h_pad"].shape[0])
+        is_syn = torch.zeros(bs_cur, device=dev, dtype=torch.bool)
+        if g1_sync_net is not None and args.g1_sync_prob > 0.0:
+            do_syn = torch.rand(bs_cur, generator=gen_b) < float(args.g1_sync_prob)
+            if do_syn.any():
+                c_orig = torch.from_numpy(raw["c960_blur"]).to(dev)
+                c_syn = _synthesize_g1_c960_gpu(g1_sync_net, g1_sync_meta, g1_sync_scale, c_orig[do_syn.to(dev)], gen_b, amp=args.amp)
+                c_new = c_orig.clone()
+                c_new[do_syn.to(dev)] = c_syn
+                raw = dict(raw)
+                raw["c960_blur"] = c_new.cpu().numpy()
+                raw["blur_s"] = np.where(do_syn.numpy(), 0.0, raw["blur_s"]).astype(np.float32)
+                is_syn = do_syn.to(dev)
         b = P.assemble_g2_batch(raw, dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.10, gen=gen_b, crop_sz=G.WIN)
+        return b, is_syn
+
+    def _d_step() -> dict[str, float]:
+        b, is_syn = _fetch_phase_b_batch()
         y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
         bs = y.shape[0]
+        real_mask = ~is_syn
 
         for m in (fake_net, disc_head, dem_disc, bce_head):
             for p in m.parameters():
@@ -493,24 +573,31 @@ def distill(args):
         opt_fake.step()
 
         with torch.no_grad():
-            u_g = torch.rand(bs, generator=gen_b).to(dev)
-            s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
-            zg = torch.randn(y.shape, generator=gen_b).to(dev)
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                _, fr = N.denoise_g2(fake_net, y + s_g.view(bs, 1, 1, 1) * zg, s_g, csp, cv, return_feats=True)
-                _, ff = N.denoise_g2(fake_net, x_gen_det + s_g.view(bs, 1, 1, 1) * zg, s_g, csp, cv, return_feats=True)
-                _, fr_dm = N.denoise_g2(fake_net, x_dm_r, s_dm, csp, cv, return_feats=True)
-            fr = [f.detach().float() for f in fr]
-            ff = [f.detach().float() for f in ff]
-            fmid_r_dm = fr_dm[-1].detach().float()
-            fmid_f_dm = f_dm_feats[-1].detach().float()
             h_gen_det = G.decode_target_t(x_gen_det, b["sk"], b["sc"], scale_meta)
             dg_r = dem_disc.dem_features(b["h"], b["sea"]).detach()
             dg_f = dem_disc.dem_features(h_gen_det, b["sea"]).detach()
 
-        l_r3 = O.r3gan_d_loss(disc_head, fr, ff, gamma_r12=0.5, eps_std=0.05)
         l_dem = O.r3gan_d_loss(lambda xs: dem_disc(xs[0]), [dg_r], [dg_f], gamma_r12=0.5, eps_std=0.05)
-        l_bce = bce_head.bce_d_loss(bce_head(fmid_r_dm), bce_head(fmid_f_dm))
+        l_r3 = l_dem.new_zeros(())
+        l_bce = l_dem.new_zeros(())
+        # Paired feature R3GAN & BCE strictly on REAL rows (~is_syn); ZERO paired feature GAN on synthetic G1 inputs!
+        if real_mask.sum() >= 2:
+            yr, xgr, cspr, cvr = y[real_mask], x_gen_det[real_mask], csp[real_mask], cv[real_mask]
+            br = int(yr.shape[0])
+            with torch.no_grad():
+                u_g = torch.rand(br, generator=gen_b).to(dev)
+                s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
+                zg = torch.randn(yr.shape, generator=gen_b).to(dev)
+                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
+                    _, fr = N.denoise_g2(fake_net, yr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, return_feats=True)
+                    _, ff = N.denoise_g2(fake_net, xgr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, return_feats=True)
+                    _, fr_dm = N.denoise_g2(fake_net, x_dm_r[real_mask], s_dm[real_mask], cspr, cvr, return_feats=True)
+                fr = [f.detach().float() for f in fr]
+                ff = [f.detach().float() for f in ff]
+                fmid_r_dm = fr_dm[-1].detach().float()
+                fmid_f_dm = f_dm_feats[-1][real_mask].detach().float()
+            l_r3 = O.r3gan_d_loss(disc_head, fr, ff, gamma_r12=0.5, eps_std=0.05)
+            l_bce = bce_head.bce_d_loss(bce_head(fmid_r_dm), bce_head(fmid_f_dm))
         d_tot = l_r3 + 0.75 * l_dem + l_bce
 
         opt_disc.zero_grad(set_to_none=True)
@@ -545,10 +632,10 @@ def distill(args):
         for _ in range(args.ttur):
             last_d = _d_step()
 
-        raw = next(stream_b)
-        b = P.assemble_g2_batch(raw, dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.10, gen=gen_b, crop_sz=G.WIN)
+        b, is_syn = _fetch_phase_b_batch()
         y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
         bs = y.shape[0]
+        real_mask = ~is_syn
 
         for m in (fake_net, disc_head, dem_disc, bce_head):
             for p in m.parameters():
@@ -576,22 +663,26 @@ def distill(args):
             dmd_tgt = (x_gen.detach() - grad_dm).detach()
         loss_dmd = 0.5 * (w_js * mask * (x_gen - dmd_tgt).pow(2)).sum() / mask.sum().clamp(min=1.0)
 
-        # 2) GroupNorm R3GAN on 4-scale features + 2-scale log-compressed DEM derivatives
+        # 2) GroupNorm R3GAN on REAL rows (~is_syn) + unpaired 2-scale log-compressed DEM derivatives on ALL rows
         with torch.no_grad():
-            u_g = torch.rand(bs, generator=gen_b).to(dev)
-            s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
-            zg = torch.randn(y.shape, generator=gen_b).to(dev)
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                _, fr_g = N.denoise_g2(fake_net, y + s_g.view(bs, 1, 1, 1) * zg, s_g, csp, cv, return_feats=True)
-            lr_g = [l.detach() for l in disc_head([f.float() for f in fr_g])]
             lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(b["h"], b["sea"]))]
-
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-            _, fg_g = N.denoise_g2(fake_net, x_gen + s_g.view(bs, 1, 1, 1) * zg, s_g, csp, cv, return_feats=True)
-        lf_g = disc_head([f.float() for f in fg_g])
         h_gen = G.decode_target_t(x_gen, b["sk"], b["sc"], scale_meta)
         lf_dem = dem_disc(dem_disc.dem_features(h_gen, b["sea"]))
-        loss_gan = O.r3gan_g_loss(lr_g, lf_g) + 1.0 * O.r3gan_g_loss(lr_dem, lf_dem)
+        loss_gan = 1.0 * O.r3gan_g_loss(lr_dem, lf_dem)
+        if real_mask.sum() >= 2:
+            yr, xgr, cspr, cvr = y[real_mask], x_gen[real_mask], csp[real_mask], cv[real_mask]
+            br = int(yr.shape[0])
+            with torch.no_grad():
+                u_g = torch.rand(br, generator=gen_b).to(dev)
+                s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
+                zg = torch.randn(yr.shape, generator=gen_b).to(dev)
+                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
+                    _, fr_g = N.denoise_g2(fake_net, yr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, return_feats=True)
+                lr_g = [l.detach() for l in disc_head([f.float() for f in fr_g])]
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
+                _, fg_g = N.denoise_g2(fake_net, xgr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, return_feats=True)
+            lf_g = disc_head([f.float() for f in fg_g])
+            loss_gan = loss_gan + O.r3gan_g_loss(lr_g, lf_g)
 
         # 3) Clean EMA ECT anchor tether
         with torch.no_grad():
@@ -732,6 +823,9 @@ def main():
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--max-minutes", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=101)
+    ap.add_argument("--init-student-ckpt", default="", help="Optional distilled student ckpt to initialize Phase B sync from")
+    ap.add_argument("--g1-sync-ckpt", default="", help="Optional frozen 1-step G1 v2 student for brief unpaired G1->G2 Phase B sync")
+    ap.add_argument("--g1-sync-prob", type=float, default=0.40)
     ap.add_argument("--dry-run", action="store_true")
     distill(ap.parse_args())
 

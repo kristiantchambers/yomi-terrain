@@ -1,15 +1,7 @@
 #!/usr/bin/env python3
-"""Sharded Stage G1 960 m data packer (cop960_global_v2.tif + NOAA ETOPO 2022 60s) and batch assembler.
-
-Extracts 30k continuous 0-360 deg random-azimuth local LAEA PAD_WINxPAD_WIN (320x320 @ 960 m = 307.2 km,
-40x40 coarse 7.68 km cells) windows with:
-  - Strict 160 km exclusion buffer around all 8 HELD_BLOCKS (zero pixel overlap even on 307.2 km windows)
-  - Stratified across 19 named families, cos(lat)-weighted global <=60 deg, >60 deg, and 10% ocean/shelf
-  - Strict < 2% cap on flat arctic ice interiors (lat > 60, elev > 1000 m, spread < 10 m)
-  - Precomputed sharp 7.68 km D8 cache (`area7680_sharp.npy`, float16 `(N, 40, 40)`) with D4 rotation lookup
-  - 50% clean 7.68 km + 50% 5-mode buyer-map `sketch_s` degradations + exact NNLS scale compensation
-  - Spatially-varying smoothed `amount_map` dial (40% dropout) + 50% dropped `area7680` D8 conditioning.
-"""
+"""Sharded Stage G1 960 m data packer (v1 `cop960_global_v2.tif` OR v2 sharp `cop120_global_dm.tif` + `cop120_wbm.tif`
++ NOAA ETOPO 2022 60s) and GPU batch assembler supporting both 18M v1 (9-ch) and ~42M v2 (13-ch, breached 96x96 D8
++ 100 km regional context + WBM lake mask + target-only 0-leak footprint exclusion across all 11 HELD_BLOCKS)."""
 from __future__ import annotations
 
 import argparse
@@ -31,30 +23,172 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 import geometry as G  # noqa: E402
 import g1_geometry as G1  # noqa: E402
-import g2_net as N  # noqa: E402
 import pack_data as P2  # noqa: E402
 
 _WORKER_CDS = None
+_WORKER_WDS = None
 _WORKER_EDS = None
+_WORKER_V2 = False
 
 
-def _init_worker(cop_path: str, etopo_path: str):
+def _init_worker(cop_path: str, etopo_path: str, wbm_path: str = "", v2_sharp: bool = False):
     import rasterio
-    global _WORKER_CDS, _WORKER_EDS
+    global _WORKER_CDS, _WORKER_WDS, _WORKER_EDS, _WORKER_V2
     _WORKER_CDS = rasterio.open(cop_path)
+    _WORKER_WDS = rasterio.open(wbm_path) if (wbm_path and Path(wbm_path).is_file()) else None
     _WORKER_EDS = rasterio.open(etopo_path)
+    _WORKER_V2 = bool(v2_sharp)
+
+
+def _sample_laea_cop120_v2(
+    cop_ds, wbm_ds, etopo_ds, lat: float, lon: float, azimuth_deg: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Sample sharp 4\" bare-earth `cop120_global_dm.tif` + `cop120_wbm.tif` + ETOPO into:
+      - h960 (320x320 @ 960 m, Resampling.average on unscaled float32)
+      - sea  (320x320 binary ocean mask from WBM==1 or missing Cop over deep ETOPO)
+      - lake (320x320 binary lake fraction from WBM==2 on land, 0 on ocean)
+      - c7680_ctx (96x96 @ 7.68 km regional context box with exact interior [28:68, 28:68] = coarse_mean_7680(h960))
+    """
+    from affine import Affine
+    import rasterio
+    from rasterio.enums import Resampling
+    from rasterio.transform import from_origin
+    from rasterio.warp import reproject, transform_bounds
+    from rasterio.windows import Window
+
+    dst_crs = f"+proj=laea +lat_0={float(lat)} +lon_0={float(lon)} +datum=WGS84 +units=m +no_defs"
+    sc = float(cop_ds.scales[0]) if cop_ds.scales else 0.25
+    of = float(cop_ds.offsets[0]) if cop_ds.offsets else -1000.0
+    rot_aff = Affine.rotation(float(azimuth_deg)) if abs(float(azimuth_deg)) > 1e-4 else Affine.identity()
+
+    def _warp_grid(n: int, dx: float, want_wbm: bool = False):
+        half = 0.5 * n * dx
+        dst_tf = rot_aff * from_origin(-half, half, dx, dx)
+        west, south, east, north = transform_bounds(dst_crs, "EPSG:4326", -half, -half, half, half, densify_pts=16)
+
+        cop = np.full((n, n), np.nan, dtype=np.float32)
+        oc = np.full((n, n), np.nan, dtype=np.float32) if want_wbm else None
+        lk = np.full((n, n), np.nan, dtype=np.float32) if want_wbm else None
+
+        # Handle antimeridian wrap cleanly by clamping or splitting west/east
+        lon_ranges = [(-180.0, 180.0)] if (east - west) > 180.0 else [(max(-180.0, west - 0.15), min(180.0, east + 0.15))]
+        s_lat, n_lat = max(-60.0, south - 0.15), min(85.0, north + 0.15)
+        if n_lat > s_lat:
+            for lo0, lo1 in lon_ranges:
+                col0, row0 = ~cop_ds.transform * (lo0, n_lat)
+                col1, row1 = ~cop_ds.transform * (lo1, s_lat)
+                c0, c1 = max(0, int(math.floor(min(col0, col1)))), min(cop_ds.width, int(math.ceil(max(col0, col1))))
+                r0, r1 = max(0, int(math.floor(min(row0, row1)))), min(cop_ds.height, int(math.ceil(max(row0, row1))))
+                if c1 <= c0 or r1 <= r0:
+                    continue
+                win = Window(c0, r0, c1 - c0, r1 - r0)
+                # For 7.68 km 96x96 context, downsample read moderately (~4x) to stay super fast (<15 ms) while anti-aliased!
+                out_h = min(r1 - r0, max(n * 4, 256)) if not want_wbm else (r1 - r0)
+                out_w = min(c1 - c0, max(n * 4, 256)) if not want_wbm else (c1 - c0)
+                if not want_wbm and (out_h < (r1 - r0) or out_w < (c1 - c0)):
+                    # Read integer stride / nearest? No, read full if small (<2048 px) else average after unscale
+                    if (r1 - r0) * (c1 - c0) <= 6_000_000:
+                        raw = cop_ds.read(1, window=win)
+                    else:
+                        # Subsample blockwise cleanly via rasterio out_shape (uint16 non-zero avg approx -> OK for 7.68 km outer ctx)
+                        raw = cop_ds.read(1, window=win, out_shape=(out_h, out_w), resampling=Resampling.nearest)
+                else:
+                    raw = cop_ds.read(1, window=win)
+                src_f = np.where(raw == 0, np.nan, raw.astype(np.float32) * sc + of)
+                src_tf = cop_ds.window_transform(win) * Affine.scale((c1 - c0) / src_f.shape[1], (r1 - r0) / src_f.shape[0])
+                reproject(
+                    source=src_f, destination=cop,
+                    src_transform=src_tf, src_crs=cop_ds.crs, src_nodata=np.nan,
+                    dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
+                    resampling=Resampling.average,
+                )
+                if want_wbm and wbm_ds is not None:
+                    wraw = wbm_ds.read(1, window=win)
+                    oc_src = (wraw == 1).astype(np.float32)
+                    lk_src = (wraw == 2).astype(np.float32)
+                    if oc_src.any():
+                        reproject(
+                            source=oc_src, destination=oc,
+                            src_transform=src_tf, src_crs=wbm_ds.crs, src_nodata=np.nan,
+                            dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
+                            resampling=Resampling.average,
+                        )
+                    else:
+                        oc[:] = 0.0
+                    if lk_src.any():
+                        reproject(
+                            source=lk_src, destination=lk,
+                            src_transform=src_tf, src_crs=wbm_ds.crs, src_nodata=np.nan,
+                            dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
+                            resampling=Resampling.average,
+                        )
+                    else:
+                        lk[:] = 0.0
+
+        etopo = np.full((n, n), np.nan, dtype=np.float32)
+        reproject(
+            source=rasterio.band(etopo_ds, 1), destination=etopo,
+            src_transform=etopo_ds.transform, src_crs=etopo_ds.crs, src_nodata=etopo_ds.nodata,
+            dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=np.nan,
+            resampling=Resampling.bilinear,
+        )
+        et64 = np.where(np.isfinite(etopo), etopo, 0.0).astype(np.float64)
+        return cop, oc, lk, et64
+
+    cop, oc, lk, et64 = _warp_grid(G1.PAD_WIN, G1.DX, want_wbm=True)
+    cop_v = np.isfinite(cop)
+    if float(((~cop_v) & (et64 > 5.0)).mean()) > 0.015:
+        return None
+
+    if oc is not None:
+        sea_f = np.where(np.isfinite(oc), oc, np.where(et64 <= 5.0, 1.0, 0.0))
+        sea_b = sea_f >= 0.5
+    else:
+        sea_b = (~cop_v) & (et64 <= 5.0)
+    cop_clean = np.where(cop_v, cop, et64)
+
+    if sea_b.any():
+        dist = ndimage.distance_transform_edt(sea_b)
+        w = np.clip((dist - 1.0) / 3.0, 0.0, 1.0)
+        sw = w * w * (3.0 - 2.0 * w)
+        h_out = np.where(sea_b, np.minimum(et64, 0.0) * sw, cop_clean)
+    else:
+        h_out = cop_clean
+    h_out = np.where((~cop_v) & (~sea_b), et64, h_out).astype(np.float32)
+    lk_out = np.where(sea_b, 0.0, np.clip(np.nan_to_num(lk, nan=0.0), 0.0, 1.0)).astype(np.float32) if lk is not None else np.zeros_like(h_out)
+
+    # 96x96 @ 7.68 km regional context box (737 km)
+    ctx_cop, _, _, ctx_et = _warp_grid(G1.CTX_COARSE, G1.PLAN_DX, want_wbm=False)
+    ctx_v = np.isfinite(ctx_cop)
+    ctx_sea = (~ctx_v) & (ctx_et <= 5.0)
+    c7680_ctx = np.where(ctx_sea, np.minimum(ctx_et, 0.0), np.where(ctx_v, ctx_cop, ctx_et)).astype(np.float32)
+    # Lock exact interior 40x40 to coarse_mean_7680(h_out) so interior & context match to 0.000 m!
+    p = G1.CTX_PAD
+    c40 = G1.coarse_mean_7680(h_out)
+    c7680_ctx[p:p + c40.shape[0], p:p + c40.shape[1]] = c40
+    return h_out, sea_b.astype(np.float32), lk_out, c7680_ctx
 
 
 def _extract_one(job: tuple) -> dict | None:
     lat, lon, fam, bucket, az_deg = job
-    if G1.excluded_from_g1_training(lat, lon):
-        return None
-    res = G1.sample_laea_960(_WORKER_CDS, _WORKER_EDS, lat, lon, n=G1.PAD_WIN, azimuth_deg=az_deg)
-    if res is None:
-        return None
-    h960, sea, _, _ = res
-    sea_frac = float((sea >= 0.5).mean())
+    if _WORKER_V2:
+        if G1.excluded_from_g1_v2_training(lat, lon, azimuth_deg=az_deg, margin_km=0.0):
+            return None
+        res = _sample_laea_cop120_v2(_WORKER_CDS, _WORKER_WDS, _WORKER_EDS, lat, lon, azimuth_deg=az_deg)
+        if res is None:
+            return None
+        h960, sea, lake, c7680_ctx = res
+    else:
+        if G1.excluded_from_g1_training(lat, lon):
+            return None
+        res = G1.sample_laea_960(_WORKER_CDS, _WORKER_EDS, lat, lon, n=G1.PAD_WIN, azimuth_deg=az_deg)
+        if res is None:
+            return None
+        h960, sea, _, _ = res
+        lake = None
+        c7680_ctx = None
 
+    sea_frac = float((sea >= 0.5).mean())
     if bucket == "ocean":
         if sea_frac < 0.80 or float(h960.min()) > -20.0:
             return None
@@ -82,7 +216,7 @@ def _extract_one(job: tuple) -> dict | None:
     q = np.clip(np.rint((h960.astype(np.float64) - h_min) / step), 0, 65535).astype(np.uint16)
     deep_bits = np.packbits(((h960 < -50.0) & (sea >= 0.5)).ravel())
 
-    return {
+    item = {
         "q": q,
         "scale": np.array([h_min, step], dtype=np.float32),
         "c7680": c7680.astype(np.float32),
@@ -96,11 +230,18 @@ def _extract_one(job: tuple) -> dict | None:
             "bucket": bucket,
             "gt60": bool(lat > 60.0),
             "sea_frac": round(sea_frac, 4),
+            "lake_frac": round(float((lake >= 0.5).mean()), 4) if lake is not None else 0.0,
             "elev_mean_m": round(elev_mean, 1),
             "spread_mean_m": round(spread_mean, 2),
             "ice_like": ice_like,
+            "v2_sharp": bool(_WORKER_V2),
         },
     }
+    if lake is not None:
+        item["lake_u8"] = np.clip(np.rint(lake * 255.0), 0, 255).astype(np.uint8)
+    if c7680_ctx is not None:
+        item["c7680_ctx"] = c7680_ctx.astype(np.float32)
+    return item
 
 
 def _build_candidate_jobs(
@@ -110,15 +251,21 @@ def _build_candidate_jobs(
     etopo_path: Path | None = None,
     anchors_json: Path | None = None,
     total_n_for_cap: int | None = None,
+    v2_sharp: bool = False,
 ) -> tuple[dict[str, list[tuple]], dict[str, int]]:
     import rasterio
     from rasterio.enums import Resampling
 
     rng = np.random.default_rng(seed)
-    # Filter anchors with the wider 160 km G1 exclusion buffer
+
+    def _is_excl(la: float, lo: float, az: float = 0.0) -> bool:
+        if v2_sharp:
+            return G1.excluded_from_g1_v2_training(la, lo, azimuth_deg=az, margin_km=0.0)
+        return G1.excluded_from_g1_training(la, lo)
+
     raw_anchors = P2._load_named_family_anchors(anchors_json)
     anchors = {
-        f: [(la, lo) for la, lo in pts if not G1.excluded_from_g1_training(la, lo)]
+        f: [(la, lo) for la, lo in pts if not _is_excl(la, lo, 0.0)]
         for f, pts in raw_anchors.items()
     }
     anchors = {f: pts for f, pts in anchors.items() if pts}
@@ -128,7 +275,7 @@ def _build_candidate_jobs(
 
     with rasterio.open(cop_p) as cds, rasterio.open(etopo_p) as eds:
         a_cop = cds.read(1, out_shape=(145, 360), resampling=Resampling.nearest)
-        cop_v = (a_cop != cds.nodata)
+        cop_v = (a_cop != (cds.nodata if cds.nodata is not None else 0)) if v2_sharp else (a_cop != cds.nodata)
         et = eds.read(1, out_shape=(180, 360), resampling=Resampling.average)
 
     lats_c = np.arange(84.5, -60.5, -1.0)
@@ -146,7 +293,7 @@ def _build_candidate_jobs(
             if not cop_v[r, c]:
                 continue
             lo = float(lons_c[c])
-            if G1.excluded_from_g1_training(la, lo):
+            if _is_excl(la, lo, 0.0):
                 continue
             if la > 60.0:
                 land_gt60.append((la, lo))
@@ -163,7 +310,7 @@ def _build_candidate_jobs(
             continue
         for c in range(360):
             lo = float(lons_c[c])
-            if -4500.0 <= float(et[r, c]) <= -60.0 and not G1.excluded_from_g1_training(la, lo):
+            if -4500.0 <= float(et[r, c]) <= -60.0 and not _is_excl(la, lo, 0.0):
                 ocean_pts.append((la, lo))
 
     total_anchors = sum(len(v) for v in anchors.values())
@@ -184,12 +331,13 @@ def _build_candidate_jobs(
 
     def _draw_fam(fam: str, jitter: float = 0.75):
         pts = anchors[fam]
-        for _ in range(12):
+        for _ in range(16):
             la0, lo0 = pts[int(rng.integers(0, len(pts)))]
             la = float(np.clip(la0 + rng.uniform(-jitter, jitter), -56.0, 81.5))
             lo = float(((lo0 + rng.uniform(-jitter, jitter) + 180.0) % 360.0) - 180.0)
-            if not G1.excluded_from_g1_training(la, lo):
-                return (la, lo, fam, "family", float(rng.uniform(0.0, 360.0)))
+            az = float(rng.uniform(0.0, 360.0))
+            if not _is_excl(la, lo, az):
+                return (la, lo, fam, "family", az)
         la0, lo0 = pts[int(rng.integers(0, len(pts)))]
         return (la0, lo0, fam, "family", float(rng.uniform(0.0, 360.0)))
 
@@ -234,18 +382,22 @@ def pack_shards(
     workers: int = 16,
     seed: int = 2027,
     cop_path: Path | None = None,
+    wbm_path: Path | None = None,
     etopo_path: Path | None = None,
     anchors_json: Path | None = None,
+    v2_sharp: bool = False,
 ) -> dict:
     t0 = time.time()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cop_p = Path(cop_path) if cop_path else G1.COP960_DEFAULT
+    wbm_p = str(wbm_path) if (wbm_path and Path(wbm_path).is_file()) else ""
     etopo_p = Path(etopo_path) if etopo_path else G1.ETOPO60_DEFAULT
 
     per_shard = [n_total // n_shards + (1 if i < (n_total % n_shards) else 0) for i in range(n_shards)]
     manifest_shards = []
     tot_written = 0
+    leaks = 0
     for si, n_sh in enumerate(per_shard):
         sh_dir = out_dir / f"shard_{si:02d}"
         if (sh_dir / "meta.jsonl").is_file() and (sh_dir / "h_q.npy").is_file():
@@ -258,7 +410,7 @@ def pack_shards(
         sh_dir.mkdir(parents=True, exist_ok=True)
         pools, quotas = _build_candidate_jobs(
             n_sh, seed=seed + 101 * si, cop_path=cop_p, etopo_path=etopo_p,
-            anchors_json=anchors_json, total_n_for_cap=n_total,
+            anchors_json=anchors_json, total_n_for_cap=n_total, v2_sharp=v2_sharp,
         )
         ice_cap = max(1, int(math.floor(0.018 * n_sh)))
         picked = []
@@ -272,7 +424,10 @@ def pack_shards(
         rr = 0
         fut_bucket = {}
 
-        with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(str(cop_p), str(etopo_p))) as ex:
+        with ProcessPoolExecutor(
+            max_workers=workers, initializer=_init_worker,
+            initargs=(str(cop_p), str(etopo_p), wbm_p, bool(v2_sharp)),
+        ) as ex:
             try:
                 while len(picked) < n_sh:
                     while len(fut_bucket) < max_in_flight:
@@ -304,6 +459,11 @@ def pack_shards(
                             if ice_count >= ice_cap:
                                 continue
                             ice_count += 1
+                        # Verify 0 target-footprint leaks on every written item
+                        m_i = item["meta"]
+                        if v2_sharp and G1.excluded_from_g1_v2_training(m_i["lat"], m_i["lon"], m_i["azimuth_deg"], margin_km=0.0):
+                            leaks += 1
+                            continue
                         picked.append(item)
                         counts[b] += 1
             finally:
@@ -316,39 +476,49 @@ def pack_shards(
         np.save(sh_dir / "c7680.npy", np.stack([p["c7680"] for p in picked]))
         np.save(sh_dir / "sea_c.npy", np.stack([p["sea_c"] for p in picked]))
         np.save(sh_dir / "deep_bits.npy", np.stack([p["deep_bits"] for p in picked]))
+        if v2_sharp and picked and "lake_u8" in picked[0]:
+            np.save(sh_dir / "lake_u8.npy", np.stack([p["lake_u8"] for p in picked]))
+        if v2_sharp and picked and "c7680_ctx" in picked[0]:
+            np.save(sh_dir / "c7680_ctx.npy", np.stack([p["c7680_ctx"] for p in picked]))
         with open(sh_dir / "meta.jsonl", "w") as f:
             for p in picked:
                 f.write(json.dumps(p["meta"]) + "\n")
         manifest_shards.append({"path": sh_dir.name, "n": N_cur})
         tot_written += N_cur
         print(json.dumps({
-            "shard": sh_dir.name, "n": N_cur, "counts": counts,
-            "ice_pct": round(100.0 * ice_count / max(N_cur, 1), 2),
+            "shard": sh_dir.name, "n": N_cur, "v2_sharp": v2_sharp, "leaks": leaks,
+            "counts": counts, "ice_pct": round(100.0 * ice_count / max(N_cur, 1), 2),
             "elapsed_min": round((time.time() - t0) / 60.0, 2),
         }), flush=True)
 
+    assert leaks == 0, f"Detected {leaks} HELD_BLOCKS target-footprint leaks!"
     manifest = {
-        "stage": "g1", "dx": G1.DX, "plan_dx": G1.PLAN_DX, "pad_win": G1.PAD_WIN,
-        "coarse_factor": G1.COARSE_FACTOR, "n_total": tot_written, "shards": manifest_shards,
+        "stage": "g1", "v2_sharp": bool(v2_sharp), "dx": G1.DX, "plan_dx": G1.PLAN_DX,
+        "pad_win": G1.PAD_WIN, "coarse_factor": G1.COARSE_FACTOR,
+        "ctx_coarse": G1.CTX_COARSE if v2_sharp else (G1.PAD_WIN // G1.COARSE_FACTOR),
+        "n_total": tot_written, "leaks": leaks, "shards": manifest_shards,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 
 
-# ---- Precompute sharp 7.68 km D8 worker ----
-
-def _d8_g1_worker(c_chunk: np.ndarray) -> np.ndarray:
-    out = np.empty(c_chunk.shape, dtype=np.float16)
+def _d8_g1_worker(args_tuple: tuple) -> np.ndarray:
+    c_chunk, breached, crop_sz = args_tuple
+    out = np.empty((c_chunk.shape[0], crop_sz, crop_sz), dtype=np.float16)
     for k in range(c_chunk.shape[0]):
-        out[k] = G1.log_area7680(c_chunk[k]).astype(np.float16)
+        if breached:
+            out[k] = G1.log_area7680_breached(c_chunk[k], crop_sz=crop_sz).astype(np.float16)
+        else:
+            out[k] = G1.log_area7680(c_chunk[k]).astype(np.float16)
     return out
 
 
 class G1ShardDataset:
-    """Memory-mapped sharded G1 dataset with precomputed sharp 7.68 km D8 and 5-mode buyer sketch synthesis."""
+    """Memory-mapped sharded G1 dataset supporting both v1 (9-ch) and v2 (13-ch, breached 96x96 D8 + 100 km ctx + lakes)."""
 
-    def __init__(self, pack_dir: Path):
+    def __init__(self, pack_dir: Path, v2_channels: bool = False):
         self.pack_dir = Path(pack_dir)
+        self.v2_channels = bool(v2_channels)
         mf_path = self.pack_dir / "manifest.json"
         if mf_path.is_file():
             mf = json.loads(mf_path.read_text())
@@ -359,13 +529,21 @@ class G1ShardDataset:
         self._shards = []
         self._offsets = [0]
         self.metas: list[dict] = []
+        self.has_ctx = True
+        self.has_lake = True
         for sd in self.shard_dirs:
             hq = np.load(sd / "h_q.npy", mmap_mode="r")
             hsc = np.load(sd / "h_scale.npy", mmap_mode="r")
             c7 = np.load(sd / "c7680.npy", mmap_mode="r")
             sea = np.load(sd / "sea_c.npy", mmap_mode="r")
             db = np.load(sd / "deep_bits.npy", mmap_mode="r")
-            self._shards.append((hq, hsc, c7, sea, db))
+            ctx = np.load(sd / "c7680_ctx.npy", mmap_mode="r") if (sd / "c7680_ctx.npy").is_file() else None
+            lk = np.load(sd / "lake_u8.npy", mmap_mode="r") if (sd / "lake_u8.npy").is_file() else None
+            if ctx is None:
+                self.has_ctx = False
+            if lk is None:
+                self.has_lake = False
+            self._shards.append((hq, hsc, c7, sea, db, ctx, lk))
             self._offsets.append(self._offsets[-1] + int(hq.shape[0]))
             with open(sd / "meta.jsonl") as f:
                 for line in f:
@@ -382,14 +560,16 @@ class G1ShardDataset:
         self.has_fam = self.fam_idx >= 0
         self.gt60 = np.array([bool(m.get("gt60", False)) for m in self.metas], dtype=np.bool_)
         self._area_sharp: np.ndarray | None = None
-        cache_p = self.pack_dir / "area7680_sharp.npy"
+        cache_name = "area7680_breached_sharp.npy" if (self.v2_channels and self.has_ctx) else "area7680_sharp.npy"
+        cache_p = self.pack_dir / cache_name
         if cache_p.is_file():
             arr = np.load(cache_p, mmap_mode="r")
             if arr.shape == (self.n, self.c_sz, self.c_sz):
                 self._area_sharp = arr
 
     def ensure_sharp_area_cache(self, workers: int = 16) -> Path:
-        cache_p = self.pack_dir / "area7680_sharp.npy"
+        use_breached = bool(self.v2_channels and self.has_ctx)
+        cache_p = self.pack_dir / ("area7680_breached_sharp.npy" if use_breached else "area7680_sharp.npy")
         if self._area_sharp is not None:
             return cache_p
         if cache_p.is_file():
@@ -398,26 +578,27 @@ class G1ShardDataset:
                 self._area_sharp = arr
                 return cache_p
         t0 = time.time()
-        print(f"Precomputing sharp area7680 D8 cache for {self.n} windows ({workers} workers)...", flush=True)
+        print(f"Precomputing {'96x96 breached ' if use_breached else ''}area7680 D8 cache for {self.n} windows ({workers} workers)...", flush=True)
         out = np.empty((self.n, self.c_sz, self.c_sz), dtype=np.float16)
         chunks = []
-        for si, (_, _, c7, _, _) in enumerate(self._shards):
+        for si, (_, _, c7, _, _, ctx, _) in enumerate(self._shards):
             off = self._offsets[si]
-            n_sh = int(c7.shape[0])
+            src_arr = ctx if use_breached else c7
+            n_sh = int(src_arr.shape[0])
             step = 1024
             for k0 in range(0, n_sh, step):
                 k1 = min(k0 + step, n_sh)
-                chunks.append((off + k0, off + k1, np.array(c7[k0:k1], dtype=np.float32)))
+                chunks.append((off + k0, off + k1, np.array(src_arr[k0:k1], dtype=np.float32)))
         if workers <= 1 or len(chunks) <= 1:
             for a, b, arr in chunks:
-                out[a:b] = _d8_g1_worker(arr)
+                out[a:b] = _d8_g1_worker((arr, use_breached, self.c_sz))
         else:
             with ProcessPoolExecutor(max_workers=min(workers, len(chunks))) as ex:
-                futs = {ex.submit(_d8_g1_worker, arr): (a, b) for a, b, arr in chunks}
+                futs = {ex.submit(_d8_g1_worker, (arr, use_breached, self.c_sz)): (a, b) for a, b, arr in chunks}
                 for fut in futs:
                     a, b = futs[fut]
                     out[a:b] = fut.result()
-        tmp_p = self.pack_dir / "area7680_sharp.tmp.npy"
+        tmp_p = cache_p.with_suffix(".tmp.npy")
         np.save(tmp_p, out)
         os.replace(tmp_p, cache_p)
         self._area_sharp = np.load(cache_p, mmap_mode="r")
@@ -445,15 +626,21 @@ class G1ShardDataset:
         dr_c = np.empty((B, C, C), dtype=np.float32)
         sketch_arr = np.zeros(B, dtype=np.float32)
         fam_arr = np.empty(B, dtype=np.int64)
+        lake_pad = np.zeros((B, P, P), dtype=np.float32) if self.v2_channels else None
+        has_lake_arr = np.zeros(B, dtype=np.float32) if self.v2_channels else None
+        reg_elev_c = np.zeros((B, C, C), dtype=np.float32) if self.v2_channels else None
+        reg_relf_c = np.zeros((B, C, C), dtype=np.float32) if self.v2_channels else None
 
         for b, gi in enumerate(indices):
             gi_int = int(gi)
             si, li = self._locate(gi_int)
-            hq, hsc, c7, sea, db = self._shards[si]
+            hq, hsc, c7, sea, db, ctx_arr, lk_arr = self._shards[si]
             h = hq[li].astype(np.float32) * float(hsc[li, 1]) + float(hsc[li, 0])
             deep = np.unpackbits(db[li])[: P * P].reshape(P, P).astype(np.float32)
             c0 = np.array(c7[li], dtype=np.float32)
             sc0 = np.array(sea[li], dtype=np.float32)
+            ctx0 = np.array(ctx_arr[li], dtype=np.float32) if (self.v2_channels and ctx_arr is not None) else None
+            lk0 = (lk_arr[li].astype(np.float32) / 255.0) if (self.v2_channels and lk_arr is not None) else None
 
             k_rot = 0
             flip = False
@@ -465,25 +652,44 @@ class G1ShardDataset:
                     deep = np.rot90(deep, k_rot)
                     c0 = np.rot90(c0, k_rot)
                     sc0 = np.rot90(sc0, k_rot)
+                    if ctx0 is not None:
+                        ctx0 = np.rot90(ctx0, k_rot)
+                    if lk0 is not None:
+                        lk0 = np.rot90(lk0, k_rot)
                 if flip:
                     h = h[:, ::-1]
                     deep = deep[:, ::-1]
                     c0 = c0[:, ::-1]
                     sc0 = sc0[:, ::-1]
+                    if ctx0 is not None:
+                        ctx0 = ctx0[:, ::-1]
+                    if lk0 is not None:
+                        lk0 = lk0[:, ::-1]
 
             if (not clean_only) and (sketch_prob > 0.0) and (rng.random() < sketch_prob):
                 sk_s = float(G1.SKETCH_BUCKETS[int(rng.integers(0, len(G1.SKETCH_BUCKETS)))])
                 c_in = G1.degrade_coarse_7680(c0, sc0, sk_s, rng)
-                dr = G1.log_area7680(c_in)
+                if self.v2_channels:
+                    ctx_in = ctx0.copy() if ctx0 is not None else np.pad(c_in, ((G1.CTX_PAD, G1.CTX_PAD), (G1.CTX_PAD, G1.CTX_PAD)), mode="reflect")
+                    if ctx0 is not None:
+                        p = G1.CTX_PAD
+                        ctx_in[p:p + C, p:p + C] = c_in
+                    dr = G1.log_area7680_breached(ctx_in, crop_sz=C)
+                else:
+                    ctx_in = None
+                    dr = G1.log_area7680(c_in)
             else:
                 sk_s = 0.0
                 c_in = c0
+                ctx_in = ctx0 if ctx0 is not None else (np.pad(c0, ((G1.CTX_PAD, G1.CTX_PAD), (G1.CTX_PAD, G1.CTX_PAD)), mode="reflect") if self.v2_channels else None)
                 if self._area_sharp is not None:
                     dr = self._area_sharp[gi_int].astype(np.float32)
                     if k_rot:
                         dr = np.rot90(dr, k_rot)
                     if flip:
                         dr = dr[:, ::-1]
+                elif self.v2_channels and ctx_in is not None:
+                    dr = G1.log_area7680_breached(ctx_in, crop_sz=C)
                 else:
                     dr = G1.log_area7680(c0)
 
@@ -494,18 +700,32 @@ class G1ShardDataset:
             dr_c[b] = dr
             sketch_arr[b] = sk_s
             fam_arr[b] = int(self.fam_idx[gi_int])
+            if self.v2_channels:
+                if lk0 is not None:
+                    lake_pad[b] = lk0
+                    has_lake_arr[b] = 1.0
+                re_c, rr_c = G1.compute_regional_context_100km_np(ctx_in, crop_sz=C)
+                reg_elev_c[b] = re_c
+                reg_relf_c[b] = rr_c
 
-        return {
+        out = {
             "h_pad": h_pad, "deep_pad": deep_pad, "c7_deg": c7_deg,
             "sea_c": sea_c, "dr_c": dr_c, "sketch_s": sketch_arr, "fam_idx": fam_arr,
         }
+        if self.v2_channels:
+            out["lake_pad"] = lake_pad
+            out["has_lake"] = has_lake_arr
+            out["reg_elev_c"] = reg_elev_c
+            out["reg_relf_c"] = reg_relf_c
+        return out
 
 
 DEFAULT_G1_DROP: dict[str, float] = {
     "all": 0.10,
     "plan_hp": 0.20,
-    "drain": 0.50,        # 50% dropped so rough un-eroded buyer sketches work seamlessly!
-    "amount_map": 0.40,   # 40% dropped spatial relief dial
+    "drain": 0.50,
+    "lake": 0.50,
+    "amount_map": 0.40,
     "amount": 0.40,
     "family": 0.15,
 }
@@ -527,7 +747,7 @@ def fit_scale_g1(ds: G1ShardDataset, train_idx: np.ndarray, dev: torch.device,
     sea_all = np.empty((n_take, C, C), dtype=np.float32)
     for b, gi in enumerate(sel):
         si, li = ds._locate(int(gi))
-        hq, hsc, c7, sea, _ = ds._shards[si]
+        hq, hsc, c7, sea, _, _, _ = ds._shards[si]
         h_all[b] = hq[li].astype(np.float32) * float(hsc[li, 1]) + float(hsc[li, 0])
         c_all[b] = np.array(c7[li], dtype=np.float32)
         sea_all[b] = np.array(sea[li], dtype=np.float32)
@@ -604,12 +824,8 @@ def fit_scale_g1(ds: G1ShardDataset, train_idx: np.ndarray, dev: torch.device,
         c1 = max(float(np.dot(b1, rhs) / max(float(np.dot(b1, b1)), 1e-12)), 0.0)
     am_mu = float(np.median(am_vals)) if am_vals else 0.0
     return {
-        "a0": round(a0, 5),
-        "beta": round(beta, 5),
-        "y_scale": round(y_scale, 5),
-        "sketch_c1": round(float(c1), 4),
-        "sketch_c2": round(float(c2), 4),
-        "amount_mean": round(am_mu, 4),
+        "a0": round(a0, 5), "beta": round(beta, 5), "y_scale": round(y_scale, 5),
+        "sketch_c1": round(float(c1), 4), "sketch_c2": round(float(c2), 4), "amount_mean": round(am_mu, 4),
     }
 
 
@@ -622,10 +838,12 @@ def assemble_g1_batch(
     amount_noise: float = 0.12,
     gen: torch.Generator | None = None,
     crop_sz: int = G1.WIN,
+    v2_channels: bool | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Pad-first GPU assembly for Stage G1 with spatially-varying amount_map and 50%-dropped area7680 D8."""
+    """Pad-first GPU assembly for Stage G1 (supports both 9-ch v1 and 13-ch v2 with regional 100 km ctx + lakes)."""
     sm = {**G1.DEFAULT_SCALE_META, **(scale_meta or {})}
     dp_cfg = DEFAULT_G1_DROP if drop is None else drop
+    use_v2 = ("reg_elev_c" in raw) if v2_channels is None else bool(v2_channels)
 
     def _td(x):
         return (x if torch.is_tensor(x) else torch.from_numpy(x)).to(dev, non_blocking=True)
@@ -647,13 +865,11 @@ def assemble_g1_batch(
     )[:, 0].clamp(0.0, 1.0)
     y_pad = G1.encode_target_t(h_pad, sk_pad, sc_pad, sm)
 
-    # Spatially-varying amount_map (smooth ~30 km Gaussian log-ratio of local residual RMS vs expected scale)
     tgt_pad = h_pad - sk_pad
     r_loc = torch.sqrt(G.gauss_t(tgt_pad * tgt_pad, G1.AMOUNT_MAP_SIGMA).clamp(min=G1.S_FLOOR ** 2))
     s_loc = torch.sqrt(G.gauss_t(sc_pad * sc_pad, G1.AMOUNT_MAP_SIGMA).clamp(min=G1.S_FLOOR ** 2))
     amap_pad = (torch.log(r_loc / s_loc) - float(sm.get("amount_mean", 0.0)))
     if amount_noise > 0.0:
-        # Low-frequency smooth noise on amount_map prevents exact pixel leakage
         n_c = (torch.randn((B, 10, 10), generator=gen).to(dev, non_blocking=True) if gen is not None
                else torch.randn((B, 10, 10), device=dev)) * float(amount_noise)
         amap_pad = amap_pad + F.interpolate(n_c[:, None], size=amap_pad.shape[-2:], mode="bilinear", align_corners=False)[:, 0]
@@ -669,7 +885,6 @@ def assemble_g1_batch(
     oc_c = oc_pad[:, sl, sl].contiguous()
     deep_c = deep_pad[:, sl, sl].contiguous()
 
-    # Global per-tile relief amount
     tgt_c = h_c - sk_c
     land_w = (oc_c < 0.5).float()
     has_land = land_w.sum(dim=(1, 2)) >= 16.0
@@ -694,10 +909,29 @@ def assemble_g1_batch(
     keep_am = _keep(dp_cfg.get("amount", 0.0))
     keep_fm = _keep(dp_cfg.get("family", 0.0))
 
+    lake_pad_t, keep_lake_t, re_pad_t, rr_pad_t = None, 0.0, None, None
+    lake_c = torch.zeros_like(oc_c)
+    lake_told_c = torch.zeros(B, device=dev, dtype=torch.float32)
+    if use_v2:
+        lake_pad_t = _td(raw["lake_pad"]).float() if "lake_pad" in raw else torch.zeros_like(h_pad)
+        has_lk = _td(raw["has_lake"]).float() if "has_lake" in raw else torch.zeros(B, device=dev)
+        keep_lake_t = _keep(dp_cfg.get("lake", 0.50)) * has_lk
+        lake_c = lake_pad_t[:, sl, sl].contiguous()
+        lake_told_c = keep_lake_t
+        if "reg_elev_c" in raw and "reg_relf_c" in raw:
+            re_c_t = _td(raw["reg_elev_c"]).float()
+            rr_c_t = _td(raw["reg_relf_c"]).float()
+        else:
+            re_c_t, rr_c_t = G1.compute_regional_context_100km_t(c7_deg, crop_sz=c7_deg.shape[-1])
+        re_pad_t = F.interpolate(re_c_t[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
+        rr_pad_t = F.interpolate(rr_c_t[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
+
     csp_pad = G1.build_cond_sp_t(
         sk_pad, hp_pad, sc_pad, dr_pad, oc_pad,
         sketch_s=sketch_s, amount_map=amap_pad,
         keep_hp=keep_hp, keep_dr=keep_dr, keep_amap=keep_amap, keep_all=keep_all,
+        lake_mask=lake_pad_t, keep_lake=keep_lake_t, reg_elev=re_pad_t, reg_relf=rr_pad_t,
+        v2_channels=use_v2,
     )
     csp = csp_pad[:, :, sl, sl].contiguous()
 
@@ -716,10 +950,12 @@ def assemble_g1_batch(
     cv[:, 2 + len(G1.FAMILIES)] = fm_active
     cv = cv * keep_all[:, None]
 
+    is_karst = ((fam_idx == G1.FAMILIES.index("karst")) | (fam_idx == G1.FAMILIES.index("karst_plateau"))).float()
     mask = (1.0 - 0.9 * deep_c)[:, None]
     return {
         "y": y, "cond_sp": csp, "cond_vec": cv, "mask": mask,
-        "h": h_c, "sk": sk_c, "sc": sc_c, "sea": oc_c, "deep": deep_c, "sketch_s": sketch_s,
+        "h": h_c, "sk": sk_c, "sc": sc_c, "sea": oc_c, "lake": lake_c, "lake_told": lake_told_c,
+        "is_karst": is_karst, "deep": deep_c, "sketch_s": sketch_s,
         "sk_pad": sk_pad, "sc_pad": sc_pad, "csp_pad": csp_pad, "oc_pad": oc_pad,
     }
 
@@ -732,17 +968,21 @@ def main():
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--seed", type=int, default=2027)
     ap.add_argument("--cop-path", default=str(G1.COP960_DEFAULT))
+    ap.add_argument("--wbm-path", default="")
     ap.add_argument("--etopo-path", default=str(G1.ETOPO60_DEFAULT))
     ap.add_argument("--anchors-json", default="")
+    ap.add_argument("--v2-sharp", action="store_true", help="Pack sharp 4\" cop120_global_dm + WBM + 96x96 ctx + target-only 0-leak exclusion")
     ap.add_argument("--precompute-d8", action="store_true")
     a = ap.parse_args()
     mf = pack_shards(
         Path(a.out), n_total=a.n, n_shards=a.shards, workers=a.workers, seed=a.seed,
-        cop_path=Path(a.cop_path), etopo_path=Path(a.etopo_path),
+        cop_path=Path(a.cop_path), wbm_path=(Path(a.wbm_path) if a.wbm_path else None),
+        etopo_path=Path(a.etopo_path),
         anchors_json=(Path(a.anchors_json) if a.anchors_json else None),
+        v2_sharp=a.v2_sharp,
     )
     if a.precompute_d8:
-        ds = G1ShardDataset(Path(a.out))
+        ds = G1ShardDataset(Path(a.out), v2_channels=a.v2_sharp)
         ds.ensure_sharp_area_cache(workers=a.workers)
     print("DONE g1_pack:", json.dumps(mf), flush=True)
 
