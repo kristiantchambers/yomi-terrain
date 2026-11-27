@@ -307,9 +307,17 @@ def g1_composite_score(rep: dict) -> float:
     seam_val = float(seam.get("seam_shifted_ratio", seam.get("seam_ratio", 1.0))) if seam else 1.0
     rho_f = float(seam.get("rho_feather_s25", 1.0)) if seam else 1.0
     seam_pen = abs(seam_val - 1.0) + max(0.0, 0.985 - rho_f) * 10.0
+    # Strict >=0.95 detail floor penalty so G1 best.pt never drops below 0.95 of teacher/truth sharpness
+    floor95 = (
+        max(0.0, 0.95 - float(b.get("hp_ratio_med", 1.0)))
+        + max(0.0, 0.95 - float(b.get("b0_ratio_med", 1.0)))
+        + max(0.0, 0.95 - float(b.get("psd_nyq_med", 1.0)))
+        + max(0.0, 0.95 - float(b.get("hess_p95_med", 1.0)))
+    )
     return round(
         3.0 * hp_err + 2.5 * b0_err + 2.5 * psd_err + 2.0 * hess_err + 1.5 * coh_err
-        + 1.5 * hp60_err + 1.2 * flat_err + 1.0 * drift_pen + 1.5 * ss_pen + 1.5 * sk_err + 1.5 * seam_pen,
+        + 1.5 * hp60_err + 1.2 * flat_err + 1.0 * drift_pen + 1.5 * ss_pen + 1.5 * sk_err + 1.5 * seam_pen
+        + 8.0 * floor95,
         5,
     )
 

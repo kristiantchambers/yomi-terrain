@@ -239,9 +239,9 @@ def r3gan_g_loss(lr_list: list[torch.Tensor], lf_list: list[torch.Tensor]) -> to
 # ---- Differentiable Physical DEM Regularizers (Phase B G-step) ----
 
 def spectral_6band_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: torch.Tensor) -> torch.Tensor:
-    """Match up to 6 Gaussian octave bands on interior land (2x weight on band0 = 0.48-1.0 km for lv30)."""
+    """Match up to 6 Gaussian octave bands on interior land (asymmetric: 1.6x penalty on detail loss < truth)."""
     min_hw = min(int(h_gen.shape[-2]), int(h_gen.shape[-1]))
-    pairs = [(s, w) for s, w in ((1.0, 2.0), (2.0, 1.2), (4.0, 1.0), (8.0, 1.0), (16.0, 0.8), (32.0, 0.6)) if int(round(4.0 * s)) < min_hw]
+    pairs = [(s, w) for s, w in ((1.0, 2.5), (2.0, 1.4), (4.0, 1.0), (8.0, 1.0), (16.0, 0.8), (32.0, 0.6)) if int(round(4.0 * s)) < min_hw]
     hg, hr = h_gen.float(), h_real.float()
     gg = [hg] + [G.gauss_t(hg, s) for s, _ in pairs]
     gr = [hr] + [G.gauss_t(hr, s) for s, _ in pairs]
@@ -254,7 +254,9 @@ def spectral_6band_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: tor
         br = (gr[i] - gr[i + 1])[:, sl, sl]
         sg = torch.sqrt(((bg * land).pow(2).sum(dim=(1, 2)) / denom) + 1e-4)
         sr = torch.sqrt(((br * land).pow(2).sum(dim=(1, 2)) / denom) + 1e-4)
-        tot = tot + w * (torch.log(sg + 0.5) - torch.log(sr + 0.5)).abs().mean()
+        diff = torch.log(sg + 0.35) - torch.log(sr + 0.35)
+        asym = torch.where(diff < 0.0, 1.6 * (-diff), diff)
+        tot = tot + w * asym.mean()
         wsum += w
     return tot / max(wsum, 1e-6)
 
@@ -263,7 +265,7 @@ _FFT_BANDS_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, torch.
 
 
 def nyquist_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: torch.Tensor) -> torch.Tensor:
-    """Match fine radial Fourier energy (0.48-0.70 km & 0.70-1.00 km) and 1-px Laplacian crest sharpness."""
+    """Match fine radial Fourier energy (0.48-0.70 km & 0.70-1.00 km) & 1-px Laplacian crest sharpness (1.6x on deficit)."""
     hg = h_gen.float()[:, 16:-16, 16:-16]
     hr = h_real.float().detach()[:, 16:-16, 16:-16]
     land = (sea_mask[:, 16:-16, 16:-16] < 0.5).float()
@@ -289,20 +291,23 @@ def nyquist_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: 
     Pr = Fr.real.pow(2) + Fr.imag.pow(2)
 
     loss_fft = hg.new_zeros(())
-    for m_b, w_b in ((m48, 2.0), (m70, 1.0)):
+    for m_b, w_b in ((m48, 2.5), (m70, 1.0)):
         denom = m_b.sum().clamp(min=1.0)
         eg = torch.sqrt((Pg * m_b[None]).sum(dim=(1, 2)) / denom + 1e-4)
         er = torch.sqrt((Pr * m_b[None]).sum(dim=(1, 2)) / denom + 1e-4)
-        loss_fft = loss_fft + w_b * (torch.log(eg + 1.0) - torch.log(er + 1.0)).abs().mean()
-    loss_fft = loss_fft / 3.0
+        diff = torch.log(eg + 0.25) - torch.log(er + 0.25)
+        asym = torch.where(diff < 0.0, 1.6 * (-diff), diff)
+        loss_fft = loss_fft + w_b * asym.mean()
+    loss_fft = loss_fft / 3.5
 
     def _lap_rms(x: torch.Tensor) -> torch.Tensor:
         p = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
         lap = p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2] + p[:, 1:-1, 2:] - 4.0 * x
         return torch.sqrt(((lap * land).pow(2).sum(dim=(1, 2)) / land.sum(dim=(1, 2)).clamp(min=16.0)) + 1e-4)
 
-    loss_lap = (torch.log(_lap_rms(hg) + 0.5) - torch.log(_lap_rms(hr) + 0.5)).abs().mean()
-    return 0.65 * loss_fft + 0.35 * loss_lap
+    ldiff = torch.log(_lap_rms(hg) + 0.25) - torch.log(_lap_rms(hr) + 0.25)
+    loss_lap = torch.where(ldiff < 0.0, 1.6 * (-ldiff), ldiff).mean()
+    return 0.60 * loss_fft + 0.40 * loss_lap
 
 
 def overlap_consistency_loss(h_a: torch.Tensor, h_b: torch.Tensor, dy: int, dx: int, halo: int = G.HALO) -> torch.Tensor:

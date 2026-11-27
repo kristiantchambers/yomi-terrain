@@ -294,7 +294,7 @@ def distill(args):
                 student_steps=args.student_steps, sigma_mid=args.sigma_mid, detach_first=True,
             )
             u_dm = torch.rand(bs, generator=gen_b).to(dev)
-            s_dm = torch.exp(math.log(0.4) + u_dm * (math.log(25.0) - math.log(0.4)))
+            s_dm = torch.exp(math.log(0.10) + u_dm * (math.log(25.0) - math.log(0.10)))
             z_dm = torch.randn(y.shape, generator=gen_b).to(dev)
             x_dm_f = x_gen_det + s_dm.view(bs, 1, 1, 1) * z_dm
             x_dm_r = y + s_dm.view(bs, 1, 1, 1) * z_dm
@@ -363,15 +363,16 @@ def distill(args):
             for p in m.parameters():
                 p.requires_grad_(False)
 
+        use_step2 = (args.student_steps >= 2) and (g_done % 4 != 3)
         s_max = torch.full((bs,), N.SMAX, device=dev)
         x_gen, x_in_anc, sig_anc = D2._sample_student_train(
             run_s, y.shape, csp, cv, gen_b, dev, args.amp,
-            student_steps=args.student_steps, sigma_mid=args.sigma_mid, detach_first=True,
+            student_steps=(2 if use_step2 else 1), sigma_mid=args.sigma_mid, detach_first=True,
         )
 
         with torch.no_grad():
             u_dm = torch.rand(bs, generator=gen_b).to(dev)
-            s_dm = torch.exp(math.log(0.4) + u_dm * (math.log(25.0) - math.log(0.4)))
+            s_dm = torch.exp(math.log(0.10) + u_dm * (math.log(25.0) - math.log(0.10)))
             x_dm = x_gen.detach() + s_dm.view(bs, 1, 1, 1) * torch.randn(y.shape, generator=gen_b).to(dev)
             d_real = D2._teacher_denoise(run_t, run_guide, x_dm, s_dm, csp, cv, args.teacher_guide, args.teacher_apg_eta, args.amp, dev)
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
@@ -409,7 +410,6 @@ def distill(args):
         l_lake = O.lake_flatness_loss(h_gen, b["lake"], b["lake_told"]) if v2_ch else h_gen.new_zeros(())
         l_sink = O.minpool_soft_sink_loss(h_gen, b["h"], b["sc"], b["sea"], b["is_karst"])
         l_ov = h_gen.new_zeros(())
-        use_step2 = (args.student_steps >= 2) and (g_done % 4 != 3)
         if g_done % 4 == 0:
             dy_s, dx_s = 24, 24
             z_pad = torch.randn((bs, G1.OUT_CH, G1.PAD_WIN, G1.PAD_WIN), generator=gen_b).to(dev)
@@ -437,7 +437,7 @@ def distill(args):
             l_ov = O.overlap_consistency_loss(ha, hb, dy_s, dx_s, halo=G1.HALO) / 50.0
 
         gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
-        loss_g = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + 0.06 * l_spec + 0.06 * l_nyq + 0.15 * l_lake + 0.10 * l_sink + 0.05 * l_ov
+        loss_g = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + 0.22 * l_spec + 0.28 * l_nyq + 0.15 * l_lake + 0.08 * l_sink + 0.05 * l_ov
         assert torch.isfinite(loss_g), f"Non-finite G1 Phase B loss at g={g_done}"
 
         opt_g.zero_grad(set_to_none=True)
@@ -447,7 +447,7 @@ def distill(args):
 
         with torch.no_grad():
             for pe, ps in zip(student_ema.parameters(), student.parameters()):
-                pe.lerp_(ps, 0.005)
+                pe.lerp_(ps, 0.01)
 
         g_done += 1
         hist["dmd"].append(float(loss_dmd.detach()))
@@ -511,8 +511,8 @@ def main():
     ap.add_argument("--lr-g", type=float, default=1e-4)
     ap.add_argument("--lr-fake", type=float, default=2e-4)
     ap.add_argument("--lr-disc", type=float, default=2e-4)
-    ap.add_argument("--w-gan", type=float, default=0.025)
-    ap.add_argument("--w-anc", type=float, default=0.05)
+    ap.add_argument("--w-gan", type=float, default=0.045)
+    ap.add_argument("--w-anc", type=float, default=0.02)
     ap.add_argument("--sketch-prob", type=float, default=0.50)
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--eval-every", type=int, default=500)
