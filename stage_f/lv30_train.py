@@ -54,6 +54,7 @@ class Packs30:
             raise SystemExit(f"no commercial-clean lv30 packs matching {pattern!r}")
         self.res0, self.s240, self.area, self.cvec_base, self.is_lid = [], [], [], [], []
         self.pool_lid, self.pool_cop_pair, self.pool_cop_glob = [], [], []
+        self.lid_by_fam = {}
         self.pool_pillars = []
         n_fam, n_coast, dropped_wins = 0, 0, 0
         for d in dirs:
@@ -87,6 +88,8 @@ class Packs30:
                 pair = (p_idx, k)
                 if lid > 0.5:
                     self.pool_lid.append(pair)
+                    if fam:
+                        self.lid_by_fam.setdefault(fam, []).append(pair)
                     if fam in ("sandstone_pillars", "karst", "karst_plateau") or "pillar" in m.get("name", "") or "karst" in d.name:
                         self.pool_pillars.append(pair)
                 elif int(m.get("paired_geo", 0)) == 1:
@@ -99,6 +102,7 @@ class Packs30:
             self.is_lid.append(il)
 
         self.pool_lid = np.array(self.pool_lid, dtype=np.int32).reshape(-1, 2)
+        self.lid_fam_pools = [np.array(v, dtype=np.int32).reshape(-1, 2) for v in self.lid_by_fam.values() if len(v) > 0]
         self.pool_cop_pair = np.array(self.pool_cop_pair, dtype=np.int32).reshape(-1, 2)
         self.pool_cop_glob = np.array(self.pool_cop_glob, dtype=np.int32).reshape(-1, 2)
         self.pool_pillars = np.array(self.pool_pillars, dtype=np.int32).reshape(-1, 2)
@@ -106,12 +110,12 @@ class Packs30:
         self.summary = {
             "shards": len(dirs), "dropped_noncommercial_shards": dropped_shards, "dropped_noncommercial_wins": dropped_wins,
             "windows": len(self.all_pairs),
-            "lidar": len(self.pool_lid), "cop_paired": len(self.pool_cop_pair), "cop_global": len(self.pool_cop_glob),
+            "lidar": len(self.pool_lid), "lidar_fams": len(self.lid_fam_pools), "cop_paired": len(self.pool_cop_pair), "cop_global": len(self.pool_cop_glob),
             "pillars_karst": len(self.pool_pillars), "family_named": n_fam, "with_climate": 0, "coastal": n_coast,
         }
 
-    def sample_indices(self, rng, batch, lidar_share=0.65, paired_share=0.15):
-        """Sample (pack_idx, row_idx) pairs respecting the 65% lidar / 15% paired cop / 20% global cop mix."""
+    def sample_indices(self, rng, batch, lidar_share=0.65, paired_share=0.15, family_balance=0.65):
+        """Sample (pack_idx, row_idx) pairs respecting 65% lidar / 15% paired cop / 20% global cop with equal family balance."""
         if len(self.pool_lid) == 0 or (len(self.pool_cop_pair) == 0 and len(self.pool_cop_glob) == 0):
             sel = rng.integers(0, len(self.all_pairs), size=batch)
             return self.all_pairs[sel]
@@ -122,11 +126,15 @@ class Packs30:
         n_lid += rem
         out = []
         if n_lid > 0:
-            # Up-weight scarce pillars/karst slightly (5% of lidar slots) when available
-            n_pil = min(len(self.pool_pillars), max(1, n_lid // 20)) if len(self.pool_pillars) >= 2 else 0
-            if n_pil > 0:
-                out.append(self.pool_pillars[rng.integers(0, len(self.pool_pillars), size=n_pil)])
-            out.append(self.pool_lid[rng.integers(0, len(self.pool_lid), size=n_lid - n_pil)])
+            n_bal = int(round(n_lid * float(family_balance))) if (self.lid_fam_pools and family_balance > 0.0) else 0
+            n_uni = n_lid - n_bal
+            if n_bal > 0:
+                f_idx = rng.integers(0, len(self.lid_fam_pools), size=n_bal)
+                for fi in f_idx:
+                    fp = self.lid_fam_pools[fi]
+                    out.append(fp[rng.integers(0, len(fp), size=1)])
+            if n_uni > 0:
+                out.append(self.pool_lid[rng.integers(0, len(self.pool_lid), size=n_uni)])
         if n_pair > 0:
             out.append(self.pool_cop_pair[rng.integers(0, len(self.pool_cop_pair), size=n_pair)])
         if n_glob > 0:
@@ -135,9 +143,9 @@ class Packs30:
         rng.shuffle(pairs)
         return pairs
 
-    def make_raw_batch(self, rng, batch, lidar_share=0.65, paired_share=0.15):
+    def make_raw_batch(self, rng, batch, lidar_share=0.65, paired_share=0.15, family_balance=0.65):
         """Fast CPU batch fetch + D4 dihedral flips/rotations -> pinned tensors for GPU assembly."""
-        pairs = self.sample_indices(rng, batch, lidar_share, paired_share)
+        pairs = self.sample_indices(rng, batch, lidar_share, paired_share, family_balance=family_balance)
         rs = np.empty((batch, I.WIN, I.WIN), dtype=np.float32)
         s24 = np.empty((batch, I.BOX240, I.BOX240), dtype=np.float32)
         ar = np.empty((batch, I.BOX240, I.BOX240), dtype=np.float32)
@@ -360,6 +368,8 @@ def main():
     ap.add_argument("--td", type=int, default=192)
     ap.add_argument("--lidar-share", type=float, default=0.65)
     ap.add_argument("--paired-share", type=float, default=0.15)
+    ap.add_argument("--family-balance", type=float, default=0.65, help="Equal terrain-family balancing inside bare-earth LiDAR slots")
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low-sigma [0.02, 0.50] for 1-px sharpness")
     ap.add_argument("--blur-prob", type=float, default=0.30)
     ap.add_argument("--exam-every", type=int, default=20000)
     ap.add_argument("--exam-steps", type=int, default=20)
@@ -446,7 +456,7 @@ def main():
     nparams = sum(p.numel() for p in net.parameters()) / 1e6
     print(f"Lv30 Teacher | {nparams:.2f}M params | dev={dev} | amp={a.amp} | speed={a.speed}", flush=True)
 
-    stream = batch_stream(lambda rng: packs.make_raw_batch(rng, a.batch, a.lidar_share, a.paired_share),
+    stream = batch_stream(lambda rng: packs.make_raw_batch(rng, a.batch, a.lidar_share, a.paired_share, family_balance=a.family_balance),
                           seed=a.seed + 17 * step, workers=a.workers)
     gen = torch.Generator(device="cpu").manual_seed(a.seed + step)
     t_start, t_log, seen, nan_streak = time.time(), time.time(), [], 0
@@ -468,7 +478,13 @@ def main():
             il_c.to(dev, non_blocking=True), meta, meta["drop"], 0.12, gen, blur_prob=a.blur_prob,
         )
         B = y.shape[0]
-        sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX).to(dev, non_blocking=True)
+        sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX)
+        if a.fine_sigma_prob > 0.0:
+            use_fine = torch.rand(B, generator=gen) < float(a.fine_sigma_prob)
+            if use_fine.any():
+                u_f = torch.rand(int(use_fine.sum()), generator=gen)
+                sigma[use_fine] = torch.exp(math.log(0.02) + u_f * (math.log(0.50) - math.log(0.02)))
+        sigma = sigma.to(dev, non_blocking=True)
         noise = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
         x_t = y + sigma.view(-1, 1, 1, 1) * noise
 

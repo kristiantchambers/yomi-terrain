@@ -103,6 +103,7 @@ def main():
     ap.add_argument("--disc-lr", type=float, default=2e-4)
     ap.add_argument("--gan-w", type=float, default=0.02)
     ap.add_argument("--demgrad-w", type=float, default=0.02)
+    ap.add_argument("--sharp-w", type=float, default=0.12, help="Asymmetric 1-pixel edge/crest sharpness weight (unpaired-safe)")
     ap.add_argument("--anchor-w", type=float, default=0.05)
     ap.add_argument("--huber-c", type=float, default=0.03)
     ap.add_argument("--g2-onpolicy-ckpt", default="", help="Optional frozen G2 v2 1-step student for unpaired Phase B")
@@ -297,7 +298,7 @@ def main():
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
                 x_gen_det = LN.denoise(run_s, z_gen * LN.SMAX, s_max, cond_sp, cond_vec).float()
             u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.4) + u_dm * (math.log(25.0) - math.log(0.4)))
+            s_dm = torch.exp(math.log(0.03) + u_dm * (math.log(25.0) - math.log(0.03)))
             x_dm = x_gen_det + s_dm.view(-1, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
 
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
@@ -462,7 +463,7 @@ def main():
         # 2a) Fixed-normalizer DMD2 on ALL rows (real + on-policy G2 synthetic!)
         with torch.no_grad():
             u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.4) + u_dm * (math.log(25.0) - math.log(0.4)))
+            s_dm = torch.exp(math.log(0.03) + u_dm * (math.log(25.0) - math.log(0.03)))
             z_dm = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
             x_dm = x_gen.detach() + s_dm.view(-1, 1, 1, 1) * z_dm
             d_real = teacher_guided(run_t, run_g, x_dm, s_dm, cond_sp, cond_vec, a.guide, amp=a.amp)
@@ -482,22 +483,26 @@ def main():
             cv_l = cond_vec[lid_paired]
             Bl = xg_l.shape[0]
             u_g = torch.rand(Bl, generator=gen).to(dev, non_blocking=True)
-            s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
+            s_g = torch.exp(math.log(0.03) + u_g * (math.log(1.5) - math.log(0.03)))
             zg = torch.randn(xg_l.shape, generator=gen).to(dev, non_blocking=True)
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
                 _, feats_g = LN.denoise(fake_net, xg_l + s_g.view(-1, 1, 1, 1) * zg, s_g, csp_l, cv_l, return_feats=True)
             lg_list = disc_head([f.float() for f in feats_g])
             loss_gan = sum(-lg.mean() for lg in lg_list) / len(lg_list)
 
-        # 2c) Unpaired 2-scale log DemGrad R3GAN generator loss on ALL LiDAR rows (real + on-policy G2!)
+        # 2c) Unpaired 3-scale log DemGrad + asymmetric 1-px sharpness on ALL LiDAR rows (real + on-policy G2!)
         loss_dem = torch.zeros((), device=dev)
+        loss_sharp = torch.zeros((), device=dev)
         lid_any = (is_lid > 0.5)
-        if lid_any.sum() >= 2 and a.demgrad_w > 0:
-            with torch.no_grad():
-                lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(h_real_clean[lid_any]))]
+        if lid_any.sum() >= 2 and (a.demgrad_w > 0 or a.sharp_w > 0):
             h_gen_l = _decode_rel_h30(x_gen[lid_any], cond_sp[lid_any], meta)
-            lf_dem = dem_disc(dem_disc.dem_features(h_gen_l))
-            loss_dem = OP.r3gan_g_loss(lr_dem, lf_dem)
+            if a.demgrad_w > 0:
+                with torch.no_grad():
+                    lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(h_real_clean[lid_any]))]
+                lf_dem = dem_disc(dem_disc.dem_features(h_gen_l))
+                loss_dem = OP.r3gan_g_loss(lr_dem, lf_dem)
+            if a.sharp_w > 0:
+                loss_sharp = OP.pixel_sharpness_loss(h_gen_l, h_real_clean[lid_any], scale_ref=5.0, deficit_mult=1.8)
 
         # 2d) Fixed-SMAX anchor against Phase A geometry
         with torch.no_grad():
@@ -506,7 +511,7 @@ def main():
         da = x_gen - x_anc
         loss_anc = (torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c).mean()
 
-        loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.anchor_w * loss_anc
+        loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.sharp_w * loss_sharp + a.anchor_w * loss_anc
         if not torch.isfinite(loss_g):
             continue
         opt_g.zero_grad(set_to_none=True)

@@ -137,6 +137,8 @@ class Packs:
         self.clim = r[:, 7:10].astype(np.float32)
         ok = (held_too | (r[:, 6] == 0)) & (stereo | (r[:, 3] == 0))
         self.sets = [np.flatnonzero(ok & (self.kind == k)) for k in (0, 1)]
+        self.fam_sets = [np.flatnonzero(ok & (self.fam == fi)) for fi in range(len(FAMILIES))]
+        self.fam_sets = [s for s in self.fam_sets if len(s) > 0]
         self.land_share = land_share if len(self.sets[1]) else 1.0
         self.count = {
             "windows": int(ok.sum()),
@@ -146,20 +148,30 @@ class Packs:
             "as_the_land_is": int(len(self.sets[0])),
             "rough": int(len(self.sets[1])),
             "family_named": int((ok & (self.fam >= 0)).sum()),
+            "n_families": len(self.fam_sets),
             "with_climate": 0,
         }
 
-    def sample_indices(self, rng, n):
-        n0 = int(rng.binomial(n, self.land_share))
-        a = rng.choice(self.sets[0], n0) if n0 else np.zeros(0, int)
-        b = rng.choice(self.sets[1], n - n0) if n > n0 else np.zeros(0, int)
-        idx = np.concatenate([a, b]).astype(int)
+    def sample_indices(self, rng, n, family_balance=0.65):
+        n_bal = int(round(n * float(family_balance))) if (self.fam_sets and family_balance > 0.0) else 0
+        n_uni = n - n_bal
+        parts = []
+        if n_bal > 0:
+            f_idx = rng.integers(0, len(self.fam_sets), size=n_bal)
+            parts.append(np.array([rng.choice(self.fam_sets[fi]) for fi in f_idx], dtype=int))
+        if n_uni > 0:
+            n0 = int(rng.binomial(n_uni, self.land_share))
+            if n0:
+                parts.append(rng.choice(self.sets[0], n0).astype(int))
+            if n_uni > n0:
+                parts.append(rng.choice(self.sets[1], n_uni - n0).astype(int))
+        idx = np.concatenate(parts).astype(int)
         rng.shuffle(idx)
         return idx
 
-    def make_raw_batch(self, rng, n, beds_jitter):
+    def make_raw_batch(self, rng, n, beds_jitter, family_balance=0.65):
         """CPU worker prep: read mmap, optional bare-earth c30 re-derivation, beds, dihedral aug, zero WorldClim."""
-        idx = self.sample_indices(rng, n)
+        idx = self.sample_indices(rng, n, family_balance=family_balance)
         res_b = np.empty((n, 256, 256), np.float32)
         c30_b = np.empty((n, 96, 96), np.float32)
         area_b = np.empty((n, 96, 96), np.float32)
@@ -424,6 +436,8 @@ def main():
     ap.add_argument("--warmup", type=int, default=4000)
     ap.add_argument("--lr-ref", type=int, default=20000)
     ap.add_argument("--land-share", type=float, default=0.6)
+    ap.add_argument("--family-balance", type=float, default=0.65, help="Fraction of batch drawn equally across all terrain families")
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low-sigma [0.02, 0.50] for 1-px sharpness")
     ap.add_argument("--drop", default="amount:0.4,beds:0.5,drain:0.2,cop_hp:0.15,climate:0.15,family:0.2,all:0.1")
     ap.add_argument("--amount-noise", type=float, default=0.12)
     ap.add_argument("--beds-jitter", type=float, default=4.0)
@@ -549,7 +563,7 @@ def main():
     rim_w = rim_w / rim_w.mean()
 
     stream = batch_stream(
-        lambda rng: packs.make_raw_batch(rng, a.batch, a.beds_jitter),
+        lambda rng: packs.make_raw_batch(rng, a.batch, a.beds_jitter, family_balance=a.family_balance),
         seed=a.seed + 13 * step, workers=a.workers,
     )
     gen = torch.Generator(device="cpu").manual_seed(a.seed + step)
@@ -572,7 +586,13 @@ def main():
                 cv_c.to(dev, non_blocking=True), meta, H, drop, a.amount_noise, gen,
             )
             B = y.shape[0]
-            sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX).to(dev, non_blocking=True)
+            sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX)
+            if a.fine_sigma_prob > 0.0:
+                use_fine = torch.rand(B, generator=gen) < float(a.fine_sigma_prob)
+                if use_fine.any():
+                    u_f = torch.rand(int(use_fine.sum()), generator=gen)
+                    sigma[use_fine] = torch.exp(math.log(0.02) + u_f * (math.log(0.50) - math.log(0.02)))
+            sigma = sigma.to(dev, non_blocking=True)
             x = y + sigma.view(-1, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
 
         lr = sqrt_lr(a.lr, step + 1, a.warmup, a.lr_ref)

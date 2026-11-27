@@ -58,6 +58,7 @@ class PacksWalk:
         self.res0, self.coarse, self.area, self.cvec_base = [], [], [], []
         self.dx_arr, self.cmean_arr, self.sq_names, self.profiles = [], [], [], []
         self.pool_2m, self.pool_1m, self.pool_05m = [], [], []
+        self.fam_2m, self.fam_1m, self.fam_05m = {}, {}, {}
         self.pool_scarce = []
         by_fam = {}
         dropped_wins = 0
@@ -97,10 +98,16 @@ class PacksWalk:
                 pair = (p_idx, k)
                 if dx >= 1.5:
                     self.pool_2m.append(pair)
+                    if fam:
+                        self.fam_2m.setdefault(fam, []).append(pair)
                 elif dx >= 0.75:
                     self.pool_1m.append(pair)
+                    if fam:
+                        self.fam_1m.setdefault(fam, []).append(pair)
                 else:
                     self.pool_05m.append(pair)
+                    if fam:
+                        self.fam_05m.setdefault(fam, []).append(pair)
                 if fam in ("karst", "sandstone_pillars", "badlands", "sand_sea", "canyon", "table_mountains"):
                     self.pool_scarce.append(pair)
             self.cvec_base.append(cv)
@@ -111,34 +118,49 @@ class PacksWalk:
         self.pool_2m = np.array(self.pool_2m, dtype=np.int32).reshape(-1, 2)
         self.pool_1m = np.array(self.pool_1m, dtype=np.int32).reshape(-1, 2)
         self.pool_05m = np.array(self.pool_05m, dtype=np.int32).reshape(-1, 2)
+        self.fam_2m = [np.array(v, dtype=np.int32).reshape(-1, 2) for v in self.fam_2m.values() if len(v) > 0]
+        self.fam_1m = [np.array(v, dtype=np.int32).reshape(-1, 2) for v in self.fam_1m.values() if len(v) > 0]
+        self.fam_05m = [np.array(v, dtype=np.int32).reshape(-1, 2) for v in self.fam_05m.values() if len(v) > 0]
         self.pool_scarce = np.array(self.pool_scarce, dtype=np.int32).reshape(-1, 2)
         self.all_pairs = np.vstack([p for p in (self.pool_2m, self.pool_1m, self.pool_05m) if len(p)])
         self.summary = {
             "shards": len(dirs), "dropped_noncommercial_shards": dropped_shards, "dropped_noncommercial_wins": dropped_wins,
             "windows": len(self.all_pairs),
             "n_2m": len(self.pool_2m), "n_1m": len(self.pool_1m), "n_05m": len(self.pool_05m),
+            "n_fams_by_scale": {"2m": len(self.fam_2m), "1m": len(self.fam_1m), "05m": len(self.fam_05m)},
             "scarce": len(self.pool_scarce), "with_climate": 0, "families": by_fam,
         }
 
-    def sample_indices(self, rng, batch, share_2m=0.48, share_1m=0.20, share_05m=0.32):
-        pools = [(self.pool_2m, share_2m), (self.pool_1m, share_1m), (self.pool_05m, share_05m)]
-        avail = [(p, w) for p, w in pools if len(p) > 0]
+    def sample_indices(self, rng, batch, share_2m=0.35, share_1m=0.25, share_05m=0.40, family_balance=0.65):
+        pools = [(self.pool_2m, self.fam_2m, share_2m),
+                 (self.pool_1m, self.fam_1m, share_1m),
+                 (self.pool_05m, self.fam_05m, share_05m)]
+        avail = [(p, fp, w) for p, fp, w in pools if len(p) > 0]
         if len(avail) <= 1:
             return self.all_pairs[rng.integers(0, len(self.all_pairs), size=batch)]
-        tot_w = sum(w for _, w in avail)
-        counts = [int(round(batch * w / tot_w)) for _, w in avail]
+        tot_w = sum(w for _, _, w in avail)
+        counts = [int(round(batch * w / tot_w)) for _, _, w in avail]
         counts[0] += batch - sum(counts)
         out = []
-        for (pool, _), n in zip(avail, counts):
-            if n > 0:
-                out.append(pool[rng.integers(0, len(pool), size=n)])
+        for (pool, fpools, _), n in zip(avail, counts):
+            if n <= 0:
+                continue
+            n_bal = int(round(n * float(family_balance))) if (fpools and family_balance > 0.0) else 0
+            n_uni = n - n_bal
+            if n_bal > 0:
+                f_idx = rng.integers(0, len(fpools), size=n_bal)
+                for fi in f_idx:
+                    fp = fpools[fi]
+                    out.append(fp[rng.integers(0, len(fp), size=1)])
+            if n_uni > 0:
+                out.append(pool[rng.integers(0, len(pool), size=n_uni)])
         pairs = np.vstack(out)
         rng.shuffle(pairs)
         return pairs
 
-    def make_raw_batch(self, rng, batch, share_2m=0.48, share_1m=0.20, share_05m=0.32):
+    def make_raw_batch(self, rng, batch, share_2m=0.35, share_1m=0.25, share_05m=0.40, family_balance=0.65):
         """Fast CPU batch fetch + D4 dihedral aug + 64x64 strata beds lookup (upsampled on GPU) -> pinned tensors."""
-        pairs = self.sample_indices(rng, batch, share_2m, share_1m, share_05m)
+        pairs = self.sample_indices(rng, batch, share_2m, share_1m, share_05m, family_balance=family_balance)
         bd_sz = I.WIN // I.C  # 64x64 coarse core -> 16x fewer pixels & zero scipy up4_np on CPU!
         rs = np.empty((batch, I.WIN, I.WIN), dtype=np.float32)
         cs = np.empty((batch, I.BOX, I.BOX), dtype=np.float32)
@@ -446,9 +468,11 @@ def main():
     ap.add_argument("--ch", default="48,96,192,384")
     ap.add_argument("--blocks", default="2,2,3,3")
     ap.add_argument("--td", type=int, default=192)
-    ap.add_argument("--share-2m", type=float, default=0.48)
-    ap.add_argument("--share-1m", type=float, default=0.20)
-    ap.add_argument("--share-05m", type=float, default=0.32)
+    ap.add_argument("--share-2m", type=float, default=0.35)
+    ap.add_argument("--share-1m", type=float, default=0.25)
+    ap.add_argument("--share-05m", type=float, default=0.40)
+    ap.add_argument("--family-balance", type=float, default=0.65, help="Fraction of each scale pool drawn equally across terrain families")
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low-sigma [0.02, 0.50] for 1-px rock sharpness")
     ap.add_argument("--blur-prob", type=float, default=0.20)
     ap.add_argument("--exam-every", type=int, default=20000)
     ap.add_argument("--exam-steps", type=int, default=20)
@@ -550,7 +574,7 @@ def main():
     print(f"LvWalk Teacher | {nparams:.2f}M params | dev={dev} | amp={a.amp} | speed={a.speed}", flush=True)
 
     stream = batch_stream(
-        lambda rng: packs.make_raw_batch(rng, a.batch, a.share_2m, a.share_1m, a.share_05m),
+        lambda rng: packs.make_raw_batch(rng, a.batch, a.share_2m, a.share_1m, a.share_05m, family_balance=a.family_balance),
         seed=a.seed + 17 * step, workers=a.workers,
     )
     gen = torch.Generator(device="cpu").manual_seed(a.seed + step)
@@ -579,7 +603,13 @@ def main():
                 pass1_net=pass1_net, pass1_prob=(a.pass1_prob if pass1_net is not None else 0.0), amp=a.amp,
             )
             B = y.shape[0]
-            sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX).to(dev, non_blocking=True)
+            sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX)
+            if a.fine_sigma_prob > 0.0:
+                use_fine = torch.rand(B, generator=gen) < float(a.fine_sigma_prob)
+                if use_fine.any():
+                    u_f = torch.rand(int(use_fine.sum()), generator=gen)
+                    sigma[use_fine] = torch.exp(math.log(0.02) + u_f * (math.log(0.50) - math.log(0.02)))
+            sigma = sigma.to(dev, non_blocking=True)
             noise = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
             x_t = y + sigma.view(-1, 1, 1, 1) * noise
 
