@@ -160,15 +160,30 @@ def r3gan_g_loss(lr_list: list[torch.Tensor], lf_list: list[torch.Tensor]) -> to
     return sum(F.softplus(-(lf - lr.detach())).mean() for lr, lf in zip(lr_list, lf_list)) / len(lr_list)
 
 
-def load_frozen_g2(ckpt_path: str | Path, dev: torch.device):
-    """Load frozen Stage G2 v2 1-step student for lv30 on-policy Phase B synthesis."""
+def load_frozen_g2(ckpt_path: str | Path, dev: torch.device, guide_ckpt: str | Path | None = None,
+                   compile_for_multistep: bool = False):
+    """Load frozen Stage G2 checkpoint (1/2-step student OR baked multi-step teacher + optional guide net)
+    for lv30 on-policy Phase B synthesis."""
     sg_dir = str(REPO / "stage_g")
     if sg_dir not in sys.path:
         sys.path.insert(0, sg_dir)
     import g2_net as N2
     net, info = N2.load_g2_from_ckpt(Path(ckpt_path), dev)
     net.eval().requires_grad_(False)
-    return net, info["meta"], N2.extract_scale_meta(info["meta"])
+    guide_net = None
+    if guide_ckpt and Path(guide_ckpt).is_file():
+        guide_net, _ = N2.load_g2_from_ckpt(Path(guide_ckpt), dev)
+        guide_net.eval().requires_grad_(False)
+    if compile_for_multistep and dev.type == "cuda":
+        net = net.to(memory_format=torch.channels_last)
+        net = torch.compile(net, dynamic=True)
+        if guide_net is not None:
+            guide_net = guide_net.to(memory_format=torch.channels_last)
+            guide_net = torch.compile(guide_net, dynamic=True)
+    meta = dict(info["meta"])
+    if guide_net is not None:
+        meta["_guide_net"] = guide_net
+    return net, meta, N2.extract_scale_meta(info["meta"])
 
 
 def _reflect_pad_any(x4: torch.Tensor, pad: int) -> torch.Tensor:
@@ -183,8 +198,9 @@ def _reflect_pad_any(x4: torch.Tensor, pad: int) -> torch.Tensor:
 
 @torch.no_grad()
 def synthesize_g2_s240_gpu(g2_net, g2_meta: dict, g2_scale: dict, s240: torch.Tensor,
-                           gen: torch.Generator, amp: bool = True) -> torch.Tensor:
-    """Coarsen s240 [B, 64, 64] @ 240 m -> 16x16 @ 960 m -> reflect-pad 80x80 -> G2 1-step 256x256 -> center crop [64, 64]."""
+                           gen: torch.Generator, amp: bool = True,
+                           steps: int = 0, guide: float = 1.0, guide_net=None) -> torch.Tensor:
+    """Coarsen s240 [B, 64, 64] @ 240 m -> 16x16 @ 960 m -> reflect-pad 80x80 -> G2 (1/2-step or multi-step baked teacher) -> center crop [64, 64]."""
     sg_dir = str(REPO / "stage_g")
     if sg_dir not in sys.path:
         sys.path.insert(0, sg_dir)
@@ -197,7 +213,13 @@ def synthesize_g2_s240_gpu(g2_net, g2_meta: dict, g2_scale: dict, s240: torch.Te
     c960_80 = _reflect_pad_any(c960_16[:, None], 32)[:, 0]                 # [B, 80, 80] @ 960 m
     sk_pad = G.up_plan_t(c960_80)                                          # [B, 320, 320] @ 240 m
     sc_pad, hp_pad = G.compute_scale_t(sk_pad, g2_scale, blur_s=0.0)
-    oc_pad = (sk_pad <= 0.0).float()
+    # Smoothed flat-water coastal ocean mask matching stage_g/pack_data.py (sea-level [-2, 0.5] m flat water only; NEVER marks dry sub-sea basins like Death Valley as ocean!)
+    s_flat_sea = ((s240 >= -2.0) & (s240 <= 0.5) & ((s240.float() - G.gauss_t(s240.float(), 1.0)).abs() < 1.5)).float()
+    sea_16 = (F.avg_pool2d(s_flat_sea[:, None], 4, 4) >= 0.5).float()
+    sea_80 = _reflect_pad_any(sea_16, 32)
+    oc_pad = G.gauss_t(
+        F.interpolate(sea_80, scale_factor=G.COARSE_FACTOR, mode="bilinear", align_corners=False), 1.5
+    )[:, 0].clamp(0.0, 1.0)
     zeros = torch.zeros_like(sk_pad)
     cin = int(g2_meta.get("spatial_in", G.SPATIAL_IN))
     if cin == 10:
@@ -218,19 +240,27 @@ def synthesize_g2_s240_gpu(g2_net, g2_meta: dict, g2_scale: dict, s240: torch.Te
     sc_w = sc_pad[:, sl, sl]
     cv = torch.zeros((B, int(g2_meta.get("cond_dim", G.COND_DIM))), device=dev, dtype=torch.float32)
     if cin == 10:
-        # G2 v2: source_is_lidar=1.0, source_told=1.0 (sharp bare-earth LiDAR target style)
+        # G2 v2/v3: source_is_lidar=1.0, source_told=1.0 (sharp bare-earth LiDAR target style)
         cv[:, 0] = 1.0
         cv[:, 1] = 1.0
 
     z = torch.randn((B, 1, G.WIN, G.WIN), generator=gen).to(dev, non_blocking=True)
-    s_max = torch.full((B,), N2.SMAX, device=dev)
-    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
-        y = N2.denoise_g2(g2_net, z * N2.SMAX, s_max, csp, cv).float()
-    if int(g2_meta.get("student_steps", 1)) >= 2:
-        smid = float(g2_meta.get("sigma_mid", g2_meta.get("mid_sigma", N2.SIGMA_MID_2STEP)))
-        z2 = torch.randn((B, 1, G.WIN, G.WIN), generator=gen).to(dev, non_blocking=True)
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda" and smid >= 0.25):
-            y = N2.denoise_g2(g2_net, y + z2 * smid, torch.full((B,), smid, device=dev), csp, cv).float()
+    n_steps = int(steps) if int(steps) > 0 else int(g2_meta.get("student_steps", 1))
+    gnet = guide_net if guide_net is not None else g2_meta.get("_guide_net", None)
+    if n_steps > 2:
+        y = N2.sample_g2(
+            g2_net, csp, cv, steps=n_steps, noise=z,
+            guide=float(guide), guide_net=gnet, amp=amp,
+        ).float()
+    else:
+        s_max = torch.full((B,), N2.SMAX, device=dev)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
+            y = N2.denoise_g2(g2_net, z * N2.SMAX, s_max, csp, cv).float()
+        if n_steps >= 2:
+            smid = float(g2_meta.get("sigma_mid", g2_meta.get("mid_sigma", N2.SIGMA_MID_2STEP)))
+            z2 = torch.randn((B, 1, G.WIN, G.WIN), generator=gen).to(dev, non_blocking=True)
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda" and smid >= 0.25):
+                y = N2.denoise_g2(g2_net, y + z2 * smid, torch.full((B,), smid, device=dev), csp, cv).float()
     h240 = G.decode_target_t(y, sk_w, sc_w, g2_scale)                      # [B, 256, 256] @ 240 m
     s240_syn = h240[:, 96:160, 96:160]                                     # exact [B, 64, 64] center!
     # Anchor tile mean to real s240 so global elevation offset stays exact
@@ -251,6 +281,8 @@ def load_frozen_lv30(ckpt_path: str | Path, meta_path: str | Path | None, dev: t
         meta = sd_raw["meta"]
     else:
         meta = json.loads(mp.read_text())
+    if not bool(meta.get("distilled", False)):
+        raise ValueError(f"load_frozen_lv30 requires a distilled 1/2-step student checkpoint, got non-distilled meta from {cp}")
     sd = sd_raw
     if isinstance(sd_raw, dict):
         for k in ("ema", "net", "state_dict"):
@@ -318,3 +350,85 @@ def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
     c30_syn = g30[:, 80:176, 80:176]                                                # exact [B, 96, 96] center!
     c30_syn = c30_syn + (c30_m - c30_syn.mean((-2, -1), keepdim=True))
     return c30_syn.contiguous()
+
+
+def load_frozen_lv75(ckpt_path: str | Path, meta_path: str | Path | None, dev: torch.device):
+    """Load frozen Stage F lv75 1-step student for Walkable (7.5m -> 2m) on-policy Phase B synthesis."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import level_net as LN
+
+    cp = Path(ckpt_path)
+    mp = Path(meta_path) if meta_path else (cp.parent / "meta.json")
+    sd_raw = torch.load(cp, map_location="cpu", weights_only=False)
+    if isinstance(sd_raw, dict) and "meta" in sd_raw and not mp.is_file():
+        meta = sd_raw["meta"]
+    else:
+        meta = json.loads(mp.read_text())
+    if not bool(meta.get("distilled", False)):
+        raise ValueError(f"load_frozen_lv75 requires a distilled 1/2-step student checkpoint, got non-distilled meta from {cp}")
+    sd = sd_raw
+    if isinstance(sd_raw, dict):
+        for k in ("ema", "net", "state_dict"):
+            if k in sd_raw and isinstance(sd_raw[k], dict):
+                sd = sd_raw[k].get("0.05", sd_raw[k]) if k == "ema" and "0.05" in sd_raw[k] else sd_raw[k]
+                break
+    sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
+    attn_levels = tuple(meta["attn_levels"]) if meta.get("attn_levels") is not None else None
+    net = LN.LevelUNet(
+        cin=int(meta["spatial_in"]), cond_dim=int(meta["cond_dim"]),
+        ch=tuple(meta["ch"]), blocks=tuple(meta["blocks"]), td=int(meta["td"]),
+        attn=bool(meta["attn"]), attn_levels=attn_levels,
+    ).to(dev)
+    net.load_state_dict(sd, strict=True)
+    net.eval().requires_grad_(False)
+    return net, meta
+
+
+@torch.no_grad()
+def synthesize_lv75_c8_gpu(lv75_net, lv75_meta: dict, c96: torch.Tensor,
+                           gen: torch.Generator, amp: bool = True,
+                           fam_vec: torch.Tensor | None = None) -> torch.Tensor:
+    """Coarsen c96 [B, 96, 96] @ 8 m -> 24x24 @ 32 m -> reflect-pad 96x96 @ 30 m -> lv75 1-step 256x256 -> center crop [96, 96]."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import level_inputs as LI
+    import level_net as LN
+
+    dev = c96.device
+    B = c96.shape[0]
+    c_m = c96.mean((-2, -1), keepdim=True)
+    c30_24 = F.avg_pool2d((c96 - c_m)[:, None].float(), 4, 4)[:, 0]               # [B, 24, 24] @ ~30 m
+    c30_96 = _reflect_pad_any(c30_24[:, None], 36)[:, 0]                          # [B, 96, 96] @ ~30 m
+    cop_pad = LI.up30_t(c30_96, n=384, first=0)                                   # [B, 384, 384] @ ~7.5 m
+    hp_c = float(lv75_meta.get("hp_cells", LI.HP))
+    bd_c = float(lv75_meta.get("band_cells", LI.BAND))
+    sf_c = float(lv75_meta.get("s_floor", LI.S_FLOOR))
+    hp_pad = cop_pad - LI.gauss_t(cop_pad, hp_c)
+    s_pad = torch.sqrt(LI.gauss_t(hp_pad ** 2, bd_c).clamp(min=sf_c ** 2))
+    sl = slice(LI.MARGIN7, LI.MARGIN7 + 256)
+    cop7 = cop_pad[:, sl, sl]
+    cop_hp = (hp_pad[:, sl, sl] / 20.0).clamp(-30.0, 30.0)
+    sc = float(lv75_meta["a0"]) * s_pad[:, sl, sl] ** float(lv75_meta["beta"])
+    cop0 = ((cop7 - cop7.mean((-2, -1), keepdim=True)) / 200.0).clamp(-30.0, 30.0)
+    lsc = (torch.log(sc.clamp(min=1e-5)) / 3.0).clamp(-4.0, 4.0)
+    zeros = torch.zeros_like(cop0)
+    # Keep drain=0, beds=0 cleanly (reflect-padded c30_96 would mirror watersheds)
+    csp = torch.nan_to_num(torch.stack([cop0, cop_hp, lsc, zeros, zeros, zeros, zeros], dim=1), nan=0.0)
+    cv = torch.zeros((B, int(lv75_meta["cond_dim"])), device=dev, dtype=torch.float32)
+    if fam_vec is not None and fam_vec.shape[1] >= 26 and cv.shape[1] >= 26:
+        cv[:, 6:26] = fam_vec[:, 6:26]
+
+    z = torch.randn((B, 1, 256, 256), generator=gen).to(dev, non_blocking=True)
+    s_max = torch.full((B,), LN.SMAX, device=dev)
+    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
+        y = LN.denoise(lv75_net, z * LN.SMAX, s_max, csp, cv).float()
+    if int(lv75_meta.get("student_steps", 1)) >= 2:
+        smid = float(lv75_meta.get("mid_sigma", 1.8))
+        z2 = torch.randn((B, 1, 256, 256), generator=gen).to(dev, non_blocking=True)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda" and smid >= 0.25):
+            y = LN.denoise(lv75_net, y + z2 * smid, torch.full((B,), smid, device=dev), csp, cv).float()
+    h75 = cop7 + y[:, 0] * sc * float(lv75_meta["y_scale"])                       # [B, 256, 256] @ 7.5 m
+    c8_syn = h75[:, 80:176, 80:176]                                               # exact [B, 96, 96] center!
+    c8_syn = c8_syn + (c_m - c8_syn.mean((-2, -1), keepdim=True))
+    return c8_syn.contiguous()

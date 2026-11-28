@@ -110,7 +110,10 @@ def main():
     ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
     ap.add_argument("--mid-sigma", type=float, default=1.8)
     ap.add_argument("--also-eval-2step", action="store_true", help="Also run & save 2-step exam alongside 1-step")
-    ap.add_argument("--g2-onpolicy-ckpt", default="", help="Optional frozen G2 v2 1-step student for unpaired Phase B")
+    ap.add_argument("--g2-onpolicy-ckpt", default="", help="Optional frozen G2 checkpoint (1/2-step student OR baked multi-step teacher) for unpaired Phase B")
+    ap.add_argument("--g2-guide-ckpt", default="", help="Optional G2 autoguidance checkpoint (e.g. ema-step20000.pt) when using baked multi-step G2 teacher")
+    ap.add_argument("--g2-steps", type=int, default=0, help="Sampling steps for G2 synthesizer (0=auto from ckpt, e.g. 16 for baked teacher)")
+    ap.add_argument("--g2-guide", type=float, default=1.25, help="Autoguidance scale when using baked multi-step G2 teacher")
     ap.add_argument("--onpolicy-prob", type=float, default=0.35, help="Fraction of Phase B batch using synthetic G2 s240")
     ap.add_argument("--exam-every", type=int, default=500)
     ap.add_argument("--exam-quick", action="store_true")
@@ -167,8 +170,11 @@ def main():
 
     g2_net, g2_meta, g2_scale = None, None, None
     if a.g2_onpolicy_ckpt and Path(a.g2_onpolicy_ckpt).is_file() and a.onpolicy_prob > 0.0:
-        g2_net, g2_meta, g2_scale = OP.load_frozen_g2(a.g2_onpolicy_ckpt, dev)
-        print(f"Loaded frozen G2 on-policy synthesizer: {a.g2_onpolicy_ckpt} (prob={a.onpolicy_prob})", flush=True)
+        g2_net, g2_meta, g2_scale = OP.load_frozen_g2(
+            a.g2_onpolicy_ckpt, dev, guide_ckpt=a.g2_guide_ckpt or None,
+            compile_for_multistep=(int(a.g2_steps) > 2),
+        )
+        print(f"Loaded frozen G2 on-policy synthesizer: {a.g2_onpolicy_ckpt} (prob={a.onpolicy_prob}, steps={a.g2_steps}, guide={a.g2_guide})", flush=True)
 
     student = make_net()
     student.load_state_dict(t_sd)
@@ -197,6 +203,7 @@ def main():
                 student_steps=int(a.student_steps), mid_sigma=float(a.mid_sigma),
                 gan_w=a.gan_w, demgrad_w=a.demgrad_w, anchor_w=a.anchor_w, ttur=a.ttur,
                 g2_onpolicy=bool(g2_net is not None), onpolicy_prob=float(a.onpolicy_prob),
+                g2_steps=int(a.g2_steps), g2_guide=float(a.g2_guide),
                 zero_worldclim=True)
     meta_f = out / "meta.json"
     meta_f.write_text(json.dumps(meta, indent=1) + "\n")
@@ -306,7 +313,10 @@ def main():
             do_syn_c = torch.rand(B, generator=gen) < float(a.onpolicy_prob)
             if bool(do_syn_c.any()):
                 idx_syn_g = torch.nonzero(do_syn_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
-                s24_syn = OP.synthesize_g2_s240_gpu(g2_net, g2_meta, g2_scale, s24[idx_syn_g], gen, amp=a.amp)
+                s24_syn = OP.synthesize_g2_s240_gpu(
+                    g2_net, g2_meta, g2_scale, s24[idx_syn_g], gen, amp=a.amp,
+                    steps=int(a.g2_steps), guide=float(a.g2_guide),
+                )
                 s24_in = s24.clone()
                 s24_in[idx_syn_g] = s24_syn
                 # Recompute D8 drainage on synthesized s240 (NEVER leak GT coarse drainage!) & consistent residual

@@ -276,12 +276,11 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
 
     # Two-sided realistic G2->30m coarse degradation (85% soft/HP-attenuated, 15% mild chattery overshoot), ZERO blur_s oracle leak!
     s240_b = s240_c.clone()
+    sm_c = (skip_deg_mask.detach().cpu().bool() if (skip_deg_mask is not None and skip_deg_mask.device.type != "cpu")
+            else (skip_deg_mask.bool() if skip_deg_mask is not None else torch.zeros(B, dtype=torch.bool)))
     do_deg_c = torch.zeros(B, dtype=torch.bool)
     if blur_prob > 0.0:
-        do_deg_c = torch.rand(B, generator=gen) < float(blur_prob)
-        if skip_deg_mask is not None:
-            sm_c = skip_deg_mask.detach().cpu().bool() if skip_deg_mask.device.type != "cpu" else skip_deg_mask.bool()
-            do_deg_c = do_deg_c & (~sm_c)
+        do_deg_c = (torch.rand(B, generator=gen) < float(blur_prob)) & (~sm_c)
         if bool(do_deg_c.any()):
             u_m_c = torch.rand(B, generator=gen)
             do_soft_c = do_deg_c & (u_m_c < 0.85)
@@ -344,7 +343,7 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
     keep_all = keep(drop.get("all", 0.10))
     keep_hp = keep(drop.get("skel_hp", 0.15))
     keep_dr = keep(drop.get("drain", 0.20))
-    keep_am = keep(drop.get("amount", 0.40)) * (~do_deg_c.to(dev, non_blocking=True)).float()
+    keep_am = keep(drop.get("amount", 0.40)) * (~(do_deg_c | sm_c)).to(dev, non_blocking=True).float()
     keep_cl = keep(drop.get("climate", 0.15))
     keep_fm = keep(drop.get("family", 0.15))
     keep_li = keep(drop.get("is_lidar", 0.20))

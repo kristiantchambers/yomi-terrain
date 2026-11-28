@@ -165,7 +165,7 @@ def up30_t(c30, n=384, first=0):
     return sum(w[a].view(1, 1, -1) * rows[:, :, idx[a]] for a in range(4))
 
 
-def gpu_planes(res, c30, area30, a0, beta, y_scale, amount_mean=0.0, tgt_override=None):
+def gpu_planes(res, c30, area30, a0, beta, y_scale, amount_mean=0.0, tgt_override=None, am_override=None):
     """Vectorized GPU plane builder from batch (res [B,256,256], c30 [B,96,96], area30 [B,96,96]). Zero syncs.
     Clamps BEFORE sqrt so cuDNN FFT/TF32 negative ringing (~-1e-6 on flat ground) can never produce NaN!"""
     import torch
@@ -179,10 +179,13 @@ def gpu_planes(res, c30, area30, a0, beta, y_scale, amount_mean=0.0, tgt_overrid
     sc = a0 * s_pad[:, sl, sl] ** beta
     tgt = tgt_override if tgt_override is not None else res
     y = torch.nan_to_num(tgt / (sc * y_scale), nan=0.0, posinf=0.0, neginf=0.0).clamp(-12.0, 12.0)
-    # De-leaked per-tile regional roughness scalar centered on dataset median amount_mean
-    r_rms = torch.sqrt((tgt[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
-    n_rms = torch.sqrt((sc[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
-    amount = (torch.log(r_rms / n_rms) - float(amount_mean)).clamp(-2.5, 2.5)
+    if am_override is not None:
+        amount = am_override.clamp(-2.5, 2.5)
+    else:
+        # De-leaked per-tile regional roughness scalar centered on dataset median amount_mean
+        r_rms = torch.sqrt((tgt[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
+        n_rms = torch.sqrt((sc[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
+        amount = (torch.log(r_rms / n_rms) - float(amount_mean)).clamp(-2.5, 2.5)
     drain = (F.interpolate(area30[:, None, 16:-16, 16:-16], size=(256, 256), mode="bilinear", align_corners=False)[:, 0] / 10.0).clamp(0.0, 2.0)
     return {"y": y, "cop7": cop7, "cop_hp": cop_hp, "log_scale": (torch.log(sc) / 3.0).clamp(-4.0, 4.0), "drain": drain, "amount": amount}
 

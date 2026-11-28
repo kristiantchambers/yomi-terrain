@@ -125,6 +125,9 @@ def main():
     ap.add_argument("--scarce-share", type=float, default=0.20)
     ap.add_argument("--pass1-ckpt", default="", help="Optional frozen 1-step Pass-1 ckpt (or 'ect' to use Phase A anchor)")
     ap.add_argument("--pass1-prob", type=float, default=0.35, help="Fraction of 0.5 m samples conditioned on Pass-1 rollout")
+    ap.add_argument("--lv75-onpolicy-ckpt", default="", help="Optional frozen lv75 1-step student for unpaired Phase B (7.5m -> 2m)")
+    ap.add_argument("--lv75-onpolicy-meta", default="", help="Optional meta.json path for lv75 student")
+    ap.add_argument("--lv75-onpolicy-prob", type=float, default=0.30, help="Fraction of 2 m samples conditioned on lv75 on-policy rollout")
     ap.add_argument("--also-eval-2step", action="store_true", help="Also run & save 2-step exam alongside 1-step")
     ap.add_argument("--exam-every", type=int, default=500)
     ap.add_argument("--exam-quick", action="store_true")
@@ -198,6 +201,11 @@ def main():
         set_requires_grad(pass1_net, False)
         print(f"Loaded frozen Pass-1 rollout ckpt: {a.pass1_ckpt} (prob={a.pass1_prob})", flush=True)
 
+    lv75_net, lv75_meta = None, None
+    if a.lv75_onpolicy_ckpt and Path(a.lv75_onpolicy_ckpt).is_file() and a.lv75_onpolicy_prob > 0.0:
+        lv75_net, lv75_meta = OP.load_frozen_lv75(a.lv75_onpolicy_ckpt, a.lv75_onpolicy_meta or None, dev)
+        print(f"Loaded frozen lv75 on-policy synthesizer: {a.lv75_onpolicy_ckpt} (prob={a.lv75_onpolicy_prob})", flush=True)
+
     fake_net = make_net()
     fake_net.load_state_dict(t_sd)
     tap_ch = [ch[-3], ch[-2], ch[-1]] if len(ch) >= 3 else [ch[-1]]
@@ -217,7 +225,9 @@ def main():
                 student_steps=int(a.student_steps), mid_sigma=float(a.mid_sigma),
                 blur_prob=float(a.blur_prob), scarce_share=float(a.scarce_share),
                 gan_w=a.gan_w, demgrad_w=a.demgrad_w, anchor_w=a.anchor_w, ttur=a.ttur,
-                pass1_prob=float(a.pass1_prob), zero_worldclim=True)
+                pass1_prob=float(a.pass1_prob),
+                lv75_onpolicy=bool(lv75_net is not None), lv75_onpolicy_prob=float(a.lv75_onpolicy_prob),
+                zero_worldclim=True)
     meta_f = out / "meta.json"
     meta_f.write_text(json.dumps(meta, indent=1) + "\n")
 
@@ -316,12 +326,34 @@ def main():
         c_rel = c96 - c96.mean((-2, -1), keepdim=True)
         h_real_clean = IW.up4_t(c_rel)[:, IW.I0:IW.I0 + IW.WIN, IW.I0:IW.I0 + IW.WIN] + r0
 
+        # Optional on-policy lv75 (30m -> 7.5m/8m) synthesis for 2 m Pass-1 rows in Phase B
+        B = r0.shape[0]
+        r0_in, c96_in, ar_in = r0, c96, ar
+        do_lv75_c = torch.zeros(B, dtype=torch.bool)
+        if allow_pass1 and lv75_net is not None and a.lv75_onpolicy_prob > 0.0:
+            do_lv75_c = (dx_c >= 1.5) & (torch.rand(B, generator=gen) < float(a.lv75_onpolicy_prob))
+            if bool(do_lv75_c.any()):
+                idx_75_g = torch.nonzero(do_lv75_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
+                c8_syn = OP.synthesize_lv75_c8_gpu(
+                    lv75_net, lv75_meta, c96[idx_75_g], gen, amp=a.amp, fam_vec=cv[idx_75_g],
+                )
+                c96_in = c96.clone()
+                c96_in[idx_75_g] = c8_syn
+                c8_np = c8_syn.detach().cpu().numpy()
+                ar_syn = np.stack([IW.drain_log10_cells(c8_np[j]).astype(np.float32) for j in range(len(c8_np))], axis=0)
+                ar_in = ar.clone()
+                ar_in[idx_75_g] = torch.from_numpy(ar_syn).to(dev, non_blocking=True)
+                c_syn_rel = c8_syn - c8_syn.mean((-2, -1), keepdim=True)
+                u4_syn = IW.up4_t(c_syn_rel)[:, IW.I0:IW.I0 + IW.WIN, IW.I0:IW.I0 + IW.WIN]
+                r0_in = r0.clone()
+                r0_in[idx_75_g] = h_real_clean[idx_75_g] - u4_syn
+
         use_p1 = pass1_net if (allow_pass1 and pass1_net is not None and a.pass1_prob > 0.0) else None
         y, cond_sp, cond_vec, is_syn = TW.assemble_gpu_batch_walk(
-            r0, c96, ar, bd, cv, dx,
+            r0_in, c96_in, ar_in, bd, cv, dx,
             meta, drop, 0.08, gen, blur_prob=float(a.blur_prob),
             pass1_net=use_p1, pass1_prob=(a.pass1_prob if use_p1 is not None else 0.0),
-            amp=a.amp, return_syn_mask=True,
+            amp=a.amp, return_syn_mask=True, dx_cpu=dx_c, extra_syn_mask=do_lv75_c,
         )
         return y, cond_sp, cond_vec, dx, is_syn, h_real_clean
 

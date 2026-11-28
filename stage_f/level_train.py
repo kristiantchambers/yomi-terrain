@@ -269,32 +269,43 @@ def fit_scale(packs, rng, n=1500):
 
 
 def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount_noise, gen,
-                       return_sc=False, coarse_deg_prob=0.30, skip_deg_mask=None):
-    """Fully vectorized GPU assembly with two-sided lv30 coarse degradation (soft + chattery) against clean h75."""
+                       return_sc=False, coarse_deg_prob=0.28, skip_deg_mask=None):
+    """Fully vectorized GPU assembly with clean unblurred intrinsic amount, zero degraded amount-dial leakage,
+    and 85/15 two-sided lv30 coarse degradation (soft + chattery) against clean bare-earth h75."""
     dev = res.device
     B = res.shape[0]
     sl = slice(LI.MARGIN7, LI.MARGIN7 + 256)
+    # Always compute clean unblurred intrinsic am_clean strictly from (res, sc_sharp) so blur never leaks into amount!
+    cop_sharp_pad = LI.up30_t(c30, n=384, first=0)
+    hp_sharp_pad = cop_sharp_pad - LI.gauss_t(cop_sharp_pad, LI.HP)
+    sc_sharp = meta["a0"] * torch.sqrt(
+        LI.gauss_t(hp_sharp_pad ** 2, LI.BAND).clamp(min=LI.S_FLOOR ** 2)
+    )[:, sl, sl] ** meta["beta"]
+    r_rms_c = torch.sqrt((res[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
+    n_rms_c = torch.sqrt((sc_sharp[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
+    am_clean = (torch.log(r_rms_c / n_rms_c) - float(meta.get("amount_mean", 0.0))).clamp(-2.5, 2.5)
+
     tgt_ov = None
     c_in = c30
+    sm_c = (skip_deg_mask.detach().cpu().bool() if (skip_deg_mask is not None and skip_deg_mask.device.type != "cpu")
+            else (skip_deg_mask.bool() if skip_deg_mask is not None else torch.zeros(B, dtype=torch.bool)))
+    do_deg_c = torch.zeros(B, dtype=torch.bool)
     if coarse_deg_prob > 0.0:
         # Compute 1D boolean selection masks on CPU (ZERO GPU->CPU .any()/.sum() pipeline stalls!)
-        do_deg_c = torch.rand(B, generator=gen) < float(coarse_deg_prob)
-        if skip_deg_mask is not None:
-            sm_c = skip_deg_mask.detach().cpu().bool() if skip_deg_mask.device.type != "cpu" else skip_deg_mask.bool()
-            do_deg_c = do_deg_c & (~sm_c)
+        do_deg_c = (torch.rand(B, generator=gen) < float(coarse_deg_prob)) & (~sm_c)
         if bool(do_deg_c.any()):
             # Reconstruct exact clean h75 before degrading c30 so target stays true bare-earth LiDAR!
-            h75_clean = LI.up30_t(c30, n=384, first=0)[:, sl, sl] + res
+            h75_clean = cop_sharp_pad[:, sl, sl] + res
             c_in = c30.clone()
             u_mode_c = torch.rand(B, generator=gen)
-            do_soft_c = do_deg_c & (u_mode_c < 0.60)
-            do_chat_c = do_deg_c & (u_mode_c >= 0.60)
+            do_soft_c = do_deg_c & (u_mode_c < 0.85)
+            do_chat_c = do_deg_c & (u_mode_c >= 0.85)
             if bool(do_soft_c.any()):
                 u_k_c = torch.rand(B, generator=gen)
                 do_bl_c = do_soft_c & (u_k_c < 0.55)
                 do_at_c = do_soft_c & (u_k_c >= 0.55)
                 if bool(do_bl_c.any()):
-                    buckets = (0.15, 0.25, 0.40, 0.55)
+                    buckets = (0.25, 0.35, 0.45, 0.55)
                     b_idx_c = torch.randint(0, len(buckets), (B,), generator=gen)
                     for bi, sig in enumerate(buckets):
                         sel_c = do_bl_c & (b_idx_c == bi)
@@ -312,14 +323,14 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
                 sel_ch = torch.nonzero(do_chat_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
                 c_sub = c30[sel_ch]
                 hp_c = c_sub - LI.gauss_t(c_sub, 0.8)
-                rms_c = torch.sqrt((hp_c ** 2).mean((-2, -1), keepdim=True).clamp(min=0.01))
+                rms_c = torch.sqrt((hp_c ** 2).mean((-2, -1), keepdim=True).clamp(min=1e-4))
                 alpha = (0.06 + 0.12 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
                 eps = (0.02 + 0.05 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
                 c_in[sel_ch] = c_sub + alpha * hp_c + eps * rms_c * torch.randn_like(c_sub)
             cop_deg = LI.up30_t(c_in, n=384, first=0)[:, sl, sl]
             tgt_ov = torch.where(do_deg_c.to(dev, non_blocking=True).view(B, 1, 1), h75_clean - cop_deg, res)
     p = LI.gpu_planes(res, c_in, area, meta["a0"], meta["beta"], meta["y_scale"],
-                      amount_mean=meta.get("amount_mean", 0.0), tgt_override=tgt_ov)
+                      amount_mean=meta.get("amount_mean", 0.0), tgt_override=tgt_ov, am_override=am_clean)
 
     # Optional center/random crop (when crop < 256 for fast Mac CPU smoke tests)
     if crop < 256:
@@ -338,7 +349,8 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
     keep_hp = (u[1] >= drop.get("cop_hp", 0.0)).float()
     keep_dr = (u[2] >= drop.get("drain", 0.0)).float()
     keep_bd = (u[3] >= drop.get("beds", 0.5)).float()
-    keep_am = (u[4] >= drop.get("amount", 0.4)).float()
+    # Force keep_am=0 on all degraded and synthetic on-policy rows so coarse blur/rollouts never leak via amount!
+    keep_am = (u[4] >= drop.get("amount", 0.4)).float() * (~(do_deg_c | sm_c)).to(dev, non_blocking=True).float()
     keep_cl = (u[5] >= drop.get("climate", 0.15)).float()
     keep_fm = (u[6] >= drop.get("family", 0.2)).float()
 
@@ -589,6 +601,7 @@ def main():
     ap.add_argument("--land-share", type=float, default=0.6)
     ap.add_argument("--family-balance", type=float, default=0.80, help="Fraction of batch drawn equally across all terrain families")
     ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
+    ap.add_argument("--coarse-deg-prob", type=float, default=0.28, help="Fraction of batch with 85/15 two-sided coarse degradation (keep_am forced to 0)")
     ap.add_argument("--struct-w", type=float, default=0.0, help="Optional strictly signed-only low-sigma (<=0.03) Laplacian+gradient match weight (0.0 = pure Tweedie MSE)")
     ap.add_argument("--drop", default="amount:0.45,beds:0.30,drain:0.20,cop_hp:0.10,climate:1.0,family:0.20,all:0.10")
     ap.add_argument("--amount-noise", type=float, default=0.12)
@@ -624,6 +637,8 @@ def main():
     state = torch.load(ck, map_location="cpu", weights_only=False) if (a.resume and ck.exists()) else None
     if state:
         meta = state["meta"]
+        meta["drop"] = drop
+        meta["coarse_deg_prob"] = float(a.coarse_deg_prob)
     else:
         t0 = time.time()
         b_spec = [int(v) for v in a.blocks.split(",")] if "," in str(a.blocks) else int(a.blocks)
@@ -717,7 +732,8 @@ def main():
             y, cond_sp, cond_vec, lsc_u, keep_all_u = assemble_gpu_batch(
                 r_c.to(dev, non_blocking=True), c30_c.to(dev, non_blocking=True),
                 ar_c.to(dev, non_blocking=True), bd_c.to(dev, non_blocking=True),
-                cv_c.to(dev, non_blocking=True), meta, H, drop, a.amount_noise, gen, return_sc=True,
+                cv_c.to(dev, non_blocking=True), meta, H, drop, a.amount_noise, gen,
+                return_sc=True, coarse_deg_prob=a.coarse_deg_prob,
             )
             B = y.shape[0]
             n_fine = int(round(B * float(a.fine_sigma_prob))) if a.fine_sigma_prob > 0.0 else 0

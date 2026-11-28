@@ -369,7 +369,7 @@ def synthesize_pass1_coarse_gpu(pass1_net, c96_c, meta, dev, gen, amp=True, fam_
 @torch.no_grad()
 def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop, amount_noise, gen,
                             blur_prob=0.20, pass1_net=None, pass1_prob=0.0, amp=True, return_syn_mask=False,
-                            return_sc=False, dx_cpu=None):
+                            return_sc=False, dx_cpu=None, extra_syn_mask=None):
     """Vectorized GPU batch builder matching exam_walk.py and C++ runtime bit-for-bit, with on-policy Pass-1
     rollout conditioning, clean unblurred intrinsic am_raw, and zero blur_s / amount-dial leakage."""
     B = r0.shape[0]
@@ -387,10 +387,11 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     c_b = c_c.clone()
     ar_in = ar96
     dx_cpu = dx_cpu if dx_cpu is not None else (dx_t.detach().cpu() if dx_t.device.type != "cpu" else dx_t)
-    is_syn_c = torch.zeros(B, dtype=torch.bool)
+    is_syn_c = (extra_syn_mask.detach().cpu().bool() if (extra_syn_mask is not None and extra_syn_mask.device.type != "cpu")
+                else (extra_syn_mask.bool().clone() if extra_syn_mask is not None else torch.zeros(B, dtype=torch.bool)))
     do_deg_c = torch.zeros(B, dtype=torch.bool)
     if pass1_net is not None and pass1_prob > 0.0:
-        do_p1_c = (dx_cpu < 0.75) & (torch.rand(B, generator=gen) < pass1_prob)
+        do_p1_c = (dx_cpu < 0.75) & (~is_syn_c) & (torch.rand(B, generator=gen) < pass1_prob)
         if bool(do_p1_c.any()):
             idx_p1_g = torch.nonzero(do_p1_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
             c_syn = synthesize_pass1_coarse_gpu(
@@ -401,7 +402,7 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
             ar_syn = np.stack([I.drain_log10_cells(c_np[j]).astype(np.float32) for j in range(len(c_np))], axis=0)
             ar_in = ar96.clone()
             ar_in[idx_p1_g] = torch.from_numpy(ar_syn).to(dev, non_blocking=True)
-            is_syn_c = do_p1_c
+            is_syn_c = is_syn_c | do_p1_c
 
     # Mild two-sided Pass-1 coarse degradation (0.18 on dx<0.75 for 2-pass cascade, blur_prob=0.10 on 1m/2m):
     # Heavy synthetic blur/chatter without a blur_s oracle makes Pass 2 fight itself (chatter on casc_glacial + soft w05_canyon);
