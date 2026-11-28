@@ -114,8 +114,8 @@ class Packs30:
             "pillars_karst": len(self.pool_pillars), "family_named": n_fam, "with_climate": 0, "coastal": n_coast,
         }
 
-    def sample_indices(self, rng, batch, lidar_share=0.65, paired_share=0.15, family_balance=0.65):
-        """Sample (pack_idx, row_idx) pairs respecting 65% lidar / 15% paired cop / 20% global cop with equal family balance."""
+    def sample_indices(self, rng, batch, lidar_share=0.65, paired_share=0.15, family_balance=0.80, scarce_share=0.15):
+        """Sample (pack_idx, row_idx) pairs respecting 65% lidar / 15% paired cop / 20% global cop with equal family balance & scarce cliff/karst boost."""
         if len(self.pool_lid) == 0 or (len(self.pool_cop_pair) == 0 and len(self.pool_cop_glob) == 0):
             sel = rng.integers(0, len(self.all_pairs), size=batch)
             return self.all_pairs[sel]
@@ -126,8 +126,12 @@ class Packs30:
         n_lid += rem
         out = []
         if n_lid > 0:
-            n_bal = int(round(n_lid * float(family_balance))) if (self.lid_fam_pools and family_balance > 0.0) else 0
-            n_uni = n_lid - n_bal
+            n_sc = int(round(n_lid * float(scarce_share))) if (len(self.pool_pillars) > 0 and scarce_share > 0.0) else 0
+            n_rem = n_lid - n_sc
+            n_bal = int(round(n_rem * float(family_balance))) if (self.lid_fam_pools and family_balance > 0.0) else 0
+            n_uni = n_rem - n_bal
+            if n_sc > 0:
+                out.append(self.pool_pillars[rng.integers(0, len(self.pool_pillars), size=n_sc)])
             if n_bal > 0:
                 f_idx = rng.integers(0, len(self.lid_fam_pools), size=n_bal)
                 for fi in f_idx:
@@ -143,9 +147,9 @@ class Packs30:
         rng.shuffle(pairs)
         return pairs
 
-    def make_raw_batch(self, rng, batch, lidar_share=0.65, paired_share=0.15, family_balance=0.65):
+    def make_raw_batch(self, rng, batch, lidar_share=0.65, paired_share=0.15, family_balance=0.80, scarce_share=0.15):
         """Fast CPU batch fetch + D4 dihedral flips/rotations -> pinned tensors for GPU assembly."""
-        pairs = self.sample_indices(rng, batch, lidar_share, paired_share, family_balance=family_balance)
+        pairs = self.sample_indices(rng, batch, lidar_share, paired_share, family_balance=family_balance, scarce_share=scarce_share)
         rs = np.empty((batch, I.WIN, I.WIN), dtype=np.float32)
         s24 = np.empty((batch, I.BOX240, I.BOX240), dtype=np.float32)
         ar = np.empty((batch, I.BOX240, I.BOX240), dtype=np.float32)
@@ -255,7 +259,7 @@ def fit_scale_30(packs, dev, n_samples=1024, seed=7):
 
 
 @torch.no_grad()
-def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount_noise, gen, blur_prob=0.30):
+def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount_noise, gen, blur_prob=0.30, return_sc=False):
     """Vectorized GPU batch builder matching live runtime bit-for-bit (B6, H1, H4, S2, S5)."""
     B = r0.shape[0]
     dev = r0.device
@@ -339,6 +343,8 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
     cvec[:, 26:28] *= keep_li[:, None]
     cvec *= keep_all[:, None]
 
+    if return_sc:
+        return y[:, None], cond_sp, cvec, sc_w[:, None], keep_all
     return y[:, None], cond_sp, cvec
 
 
@@ -368,11 +374,13 @@ def main():
     ap.add_argument("--td", type=int, default=192)
     ap.add_argument("--lidar-share", type=float, default=0.65)
     ap.add_argument("--paired-share", type=float, default=0.15)
-    ap.add_argument("--family-balance", type=float, default=0.65, help="Equal terrain-family balancing inside bare-earth LiDAR slots")
-    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low-sigma [0.02, 0.50] for 1-px sharpness")
+    ap.add_argument("--family-balance", type=float, default=0.80, help="Equal terrain-family balancing inside bare-earth LiDAR slots")
+    ap.add_argument("--scarce-share", type=float, default=0.15, help="Fraction of LiDAR slots drawn from scarce karst/pillar/cliff pool")
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.35, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
+    ap.add_argument("--struct-w", type=float, default=0.25, help="Low-sigma (<=0.15) tapered signed+unsigned 1-px Laplacian+gradient structural match weight")
     ap.add_argument("--blur-prob", type=float, default=0.30)
     ap.add_argument("--exam-every", type=int, default=20000)
-    ap.add_argument("--exam-steps", type=int, default=20)
+    ap.add_argument("--exam-steps", type=int, default=36)
     ap.add_argument("--exam-quick", action="store_true")
     ap.add_argument("--milestone-every", type=int, default=20000)
     ap.add_argument("--log-every", type=int, default=200)
@@ -456,7 +464,8 @@ def main():
     nparams = sum(p.numel() for p in net.parameters()) / 1e6
     print(f"Lv30 Teacher | {nparams:.2f}M params | dev={dev} | amp={a.amp} | speed={a.speed}", flush=True)
 
-    stream = batch_stream(lambda rng: packs.make_raw_batch(rng, a.batch, a.lidar_share, a.paired_share, family_balance=a.family_balance),
+    stream = batch_stream(lambda rng: packs.make_raw_batch(rng, a.batch, a.lidar_share, a.paired_share,
+                                                           family_balance=a.family_balance, scarce_share=a.scarce_share),
                           seed=a.seed + 17 * step, workers=a.workers)
     gen = torch.Generator(device="cpu").manual_seed(a.seed + step)
     t_start, t_log, seen, nan_streak = time.time(), time.time(), [], 0
@@ -472,10 +481,11 @@ def main():
 
     while step < a.steps:
         r0_c, s24_c, ar_c, cv_c, il_c = next(stream)
-        y, cond_sp, cond_vec = assemble_gpu_batch_30(
+        y, cond_sp, cond_vec, sc_w_u, keep_all_u = assemble_gpu_batch_30(
             r0_c.to(dev, non_blocking=True), s24_c.to(dev, non_blocking=True),
             ar_c.to(dev, non_blocking=True), cv_c.to(dev, non_blocking=True),
             il_c.to(dev, non_blocking=True), meta, meta["drop"], 0.12, gen, blur_prob=a.blur_prob,
+            return_sc=True,
         )
         B = y.shape[0]
         sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX)
@@ -483,18 +493,35 @@ def main():
             use_fine = torch.rand(B, generator=gen) < float(a.fine_sigma_prob)
             if use_fine.any():
                 u_f = torch.rand(int(use_fine.sum()), generator=gen)
-                sigma[use_fine] = torch.exp(math.log(0.02) + u_f * (math.log(0.50) - math.log(0.02)))
+                sigma[use_fine] = torch.exp(math.log(LN.SMIN) + u_f * (math.log(0.50) - math.log(LN.SMIN)))
         sigma = sigma.to(dev, non_blocking=True)
         noise = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
         x_t = y + sigma.view(-1, 1, 1, 1) * noise
 
-        # Pure EDM MSE + learned Uncertainty(sigma), uniform rim_w=1.0 (H3 & H5 fixes!)
+        # Pure EDM MSE + learned Uncertainty(sigma) + low-sigma tapered signed+unsigned 1-px structural match
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
             pred = LN.denoise(run, x_t, sigma, cond_sp, cond_vec)
+        pred_f = pred.float()
         w_edm = ((sigma ** 2 + 1.0) / (sigma ** 2)).view(-1, 1, 1, 1)
-        mse = (w_edm * ((pred.float() - y) ** 2)).mean((1, 2, 3))
+        mse = (w_edm * ((pred_f - y) ** 2)).mean((1, 2, 3))
         u_w = unc(sigma)
         loss = (mse / torch.exp(u_w) + u_w).mean()
+        if a.struct_w > 0.0:
+            w_sig = ((1.0 - sigma / 0.15).clamp(min=0.0) * keep_all_u).view(B, 1, 1, 1)
+            if float(w_sig.sum()) > 0.0:
+                sc_e = sc_w_u.float().clamp(min=0.05) * float(meta["y_scale"])
+                hp_d = pred_f * sc_e
+                hp_y = y.float() * sc_e
+                lp_d = hp_d[:, :, :-2, 1:-1] + hp_d[:, :, 2:, 1:-1] + hp_d[:, :, 1:-1, :-2] + hp_d[:, :, 1:-1, 2:] - 4.0 * hp_d[:, :, 1:-1, 1:-1]
+                lp_y = hp_y[:, :, :-2, 1:-1] + hp_y[:, :, 2:, 1:-1] + hp_y[:, :, 1:-1, :-2] + hp_y[:, :, 1:-1, 2:] - 4.0 * hp_y[:, :, 1:-1, 1:-1]
+                gx_d, gy_d = hp_d[:, :, 1:-1, 2:] - hp_d[:, :, 1:-1, :-2], hp_d[:, :, 2:, 1:-1] - hp_d[:, :, :-2, 1:-1]
+                gx_y, gy_y = hp_y[:, :, 1:-1, 2:] - hp_y[:, :, 1:-1, :-2], hp_y[:, :, 2:, 1:-1] - hp_y[:, :, :-2, 1:-1]
+                gd_d = torch.sqrt(gx_d * gx_d + gy_d * gy_d + 1e-6)
+                gd_y = torch.sqrt(gx_y * gx_y + gy_y * gy_y + 1e-6)
+                st_err = (0.5 * (lp_d - lp_y).abs() + 0.5 * (lp_d.abs() - lp_y.abs()).abs()
+                          + 0.25 * ((gx_d - gx_y).abs() + (gy_d - gy_y).abs())
+                          + 0.25 * (gd_d - gd_y).abs()) / sc_e[:, :, 1:-1, 1:-1]
+                loss = loss + float(a.struct_w) * (st_err * w_sig).sum() / (B * st_err.shape[-2] * st_err.shape[-1])
 
         if not torch.isfinite(loss):
             nan_streak += 1

@@ -147,9 +147,15 @@ def kid_poly(x, y):
 def window_scores(drawn, truth):
     hd, ht = hp240(drawn)[16:-16, 16:-16], hp240(truth)[16:-16, 16:-16]
     am = float(hd.std() / max(ht.std(), 0.05))
+    ld = ndimage.laplace(np.asarray(drawn, np.float64))[16:-16, 16:-16]
+    lt = ndimage.laplace(np.asarray(truth, np.float64))[16:-16, 16:-16]
+    lap_1px = float(np.sqrt(np.mean(ld * ld)) / max(float(np.sqrt(np.mean(lt * lt))), 0.05))
+    crest_p98 = float(np.percentile(np.abs(ld), 98) / max(float(np.percentile(np.abs(lt), 98)), 0.05))
     flat = slope_deg(ndimage.gaussian_filter(truth, 4.0, mode="reflect"))[16:-16, 16:-16] < 5.0
     out = {
         "amount": round(am, 3),
+        "lap_1px": round(lap_1px, 3),
+        "crest_p98": round(crest_p98, 3),
         "bands": [round(a / max(b, 0.05), 3) for a, b in zip(band_rms(drawn), band_rms(truth))],
         "over35_drawn": round(float((slope_deg(drawn)[16:-16, 16:-16] > 35).mean() * 100), 2),
         "over35_truth": round(float((slope_deg(truth)[16:-16, 16:-16] > 35).mean() * 100), 2),
