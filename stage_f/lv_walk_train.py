@@ -318,7 +318,7 @@ def fit_scale_walk(packs, dev, n_samples=1536, seed=7):
 
 
 @torch.no_grad()
-def synthesize_pass1_coarse_gpu(pass1_net, c96_c, meta, dev, gen, amp=True):
+def synthesize_pass1_coarse_gpu(pass1_net, c96_c, meta, dev, gen, amp=True, fam_vec=None):
     """Blueprint v3.2 Phase 5 fix: synthesize on-policy Pass-1 (8m -> 2m) 96x96 coarse grids for 0.5 m Pass-2.
     Coarsens c96_c (96x96 @ 2m) -> 24x24 @ 8m -> reflect-pads to 96x96 @ 8m -> runs frozen 1-step pass1_net
     at dx=2.0m (256x256 output) -> center-crops [80:176, 80:176] (exact 96x96 @ 2m aligned with c96_c)."""
@@ -345,6 +345,8 @@ def synthesize_pass1_coarse_gpu(pass1_net, c96_c, meta, dev, gen, amp=True):
     zeros = torch.zeros_like(cop0)
     csp_p1 = torch.stack([cop0, cop_hp, log_sc, zeros, zeros, zeros, zeros], dim=1)
     cv_p1 = torch.zeros((B, I.COND_DIM), device=dev, dtype=torch.float32)
+    if fam_vec is not None:
+        cv_p1[:, 6:26] = fam_vec[:, 6:26]
     cv_p1[:, 26] = float(I.dx_to_log(2.0))
     cv_p1[:, 27] = 1.0
     z_p1 = torch.randn((B, 1, I.WIN, I.WIN), generator=gen).to(dev, non_blocking=True)
@@ -368,15 +370,17 @@ def synthesize_pass1_coarse_gpu(pass1_net, c96_c, meta, dev, gen, amp=True):
 def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop, amount_noise, gen,
                             blur_prob=0.20, pass1_net=None, pass1_prob=0.0, amp=True, return_syn_mask=False,
                             return_sc=False, dx_cpu=None):
-    """Vectorized GPU batch builder matching exam_walk.py and C++ runtime bit-for-bit, with two-sided
-    Pass-1 coarse degradation (soft/HP-attenuated AND chattery/oversharp) and zero blur_s oracle leak."""
+    """Vectorized GPU batch builder matching exam_walk.py and C++ runtime bit-for-bit, with on-policy Pass-1
+    rollout conditioning, clean unblurred intrinsic am_raw, and zero blur_s / amount-dial leakage."""
     B = r0.shape[0]
     dev = r0.device
     dxb = dx_t.view(B, 1, 1)
+    sl = slice(I.I0, I.I0 + I.WIN)
 
     c_mean = c96.mean((-2, -1), keepdim=True)
     c_c = c96 - c_mean
-    u4_sharp = I.up4_t(c_c)[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
+    u4_sharp_pad = I.up4_t(c_c)
+    u4_sharp = u4_sharp_pad[:, sl, sl]
     fine = u4_sharp + r0
 
     # Optional on-policy synthetic Pass-1 rollout conditioning on 0.5 m samples (recomputes D8 ar96; zero GT drain leak!)
@@ -384,11 +388,14 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     ar_in = ar96
     dx_cpu = dx_cpu if dx_cpu is not None else (dx_t.detach().cpu() if dx_t.device.type != "cpu" else dx_t)
     is_syn_c = torch.zeros(B, dtype=torch.bool)
+    do_deg_c = torch.zeros(B, dtype=torch.bool)
     if pass1_net is not None and pass1_prob > 0.0:
         do_p1_c = (dx_cpu < 0.75) & (torch.rand(B, generator=gen) < pass1_prob)
         if bool(do_p1_c.any()):
             idx_p1_g = torch.nonzero(do_p1_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
-            c_syn = synthesize_pass1_coarse_gpu(pass1_net, c_c[idx_p1_g], meta, dev, gen, amp=amp)
+            c_syn = synthesize_pass1_coarse_gpu(
+                pass1_net, c_c[idx_p1_g], meta, dev, gen, amp=amp, fam_vec=cvec_base[idx_p1_g]
+            )
             c_b[idx_p1_g] = c_syn
             c_np = c_syn.detach().cpu().numpy()
             ar_syn = np.stack([I.drain_log10_cells(c_np[j]).astype(np.float32) for j in range(len(c_np))], axis=0)
@@ -401,7 +408,8 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     # true 2-pass cascade alignment is finished in lv_walk_distill.py Phase B with frozen on-policy --pass1-ckpt.
     if blur_prob > 0.0:
         u_b_c = torch.rand(B, generator=gen)
-        p_deg_c = torch.where(dx_cpu < 0.75, torch.full_like(dx_cpu, max(float(blur_prob), 0.18)),
+        p_05 = 0.0 if (pass1_net is not None and pass1_prob > 0.0) else max(float(blur_prob), 0.18)
+        p_deg_c = torch.where(dx_cpu < 0.75, torch.full_like(dx_cpu, p_05),
                               torch.full_like(dx_cpu, float(blur_prob)))
         do_deg_c = (u_b_c < p_deg_c) & (~is_syn_c)
         if bool(do_deg_c.any()):
@@ -451,9 +459,11 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     dr_jit = (torch.rand((B, 1, 1), generator=gen).to(dev, non_blocking=True) * 0.30 - 0.15)
     dr = ((F.interpolate(a_core, size=(I.WIN, I.WIN), mode="bilinear", align_corners=False)[:, 0] + dr_jit) / I.DRAIN_DIV).clamp(0.0, 1.5)
 
-    # De-leaked per-tile roughness scalar centered per scale
-    r_tile = torch.sqrt((tgt[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
-    s_tile = torch.sqrt((sc_m[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
+    # Clean intrinsic per-tile roughness scalar from UNBLURRED (r0, sc_m_sharp) — never leaks Pass-1/blur inflation!
+    hp_sharp_pad = u4_sharp_pad - I.gauss_t(u4_sharp_pad, I.HP_CELLS)
+    sc_m_sharp = dxb * I.scale_rel_t(hp_sharp_pad, dxb, meta["a0"], meta["beta"], meta.get("alpha_dx", 0.0))
+    r_tile = torch.sqrt((r0[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
+    s_tile = torch.sqrt((sc_m_sharp[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
     am_c = torch.where(dx_t >= 1.5, float(meta.get("amount_mean_2m", 0.0)),
                        torch.where(dx_t >= 0.75, float(meta.get("amount_mean_1m", 0.0)),
                                    float(meta.get("amount_mean_05m", 0.0))))
@@ -466,7 +476,8 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     keep_hp = keep(drop.get("skel_hp", 0.10))
     keep_dr = keep(drop.get("drain", 0.25))
     keep_bd = keep(drop.get("beds", 0.50))
-    keep_am = keep(drop.get("amount", 0.50))
+    # Force keep_am=0 on Pass-1 synthetic & degraded rows so unconditioned denoiser learns full cascade recovery!
+    keep_am = keep(drop.get("amount", 0.50)) * (~(is_syn_c | do_deg_c).to(dev, non_blocking=True)).float()
     keep_cl = keep(drop.get("climate", 0.20))
     keep_fm = keep(drop.get("family", 0.20))
 
@@ -476,12 +487,12 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     log_sc = (torch.log(sc_rel.clamp(min=1e-5)) / 3.0).clamp(-4.0, 4.0)
 
     if beds256.ndim == 2:
-        # 1D LUT [B, LUT_N+2] evaluated on full 256x256 cubic-upsampled elevation u4_sharp + c_mean on GPU!
+        # 1D LUT [B, LUT_N+2] evaluated on actual coarse elevation u4_w + c_mean (matches runtime & Pass-1 cascade!)
         z_lo_rel = beds256[:, 0].view(B, 1, 1)
         inv_step = beds256[:, 1].view(B, 1, 1)
         lut = beds256[:, 2:]
         lut_n = lut.shape[1]
-        z_rel = u4_sharp + c_mean  # matches c0 (un-centered) since z_lo_rel = z_lo - cm
+        z_rel = u4_w + c_mean
         u_lut = ((z_rel - z_lo_rel) * inv_step).clamp(0.0, float(lut_n - 1) - 1e-4)
         lo_idx = u_lut.long()
         frac = u_lut - lo_idx.float()
@@ -625,9 +636,8 @@ def main():
         pass1_net.load_state_dict(sd_p1, strict=True)
         for p in pass1_net.parameters():
             p.requires_grad_(False)
-        if dev.type == "cuda" and a.speed.startswith("compile"):
-            pass1_net = torch.compile(pass1_net)
-        print(f"Loaded frozen Pass-1 rollout conditioner from {a.pass1_ckpt} (p={a.pass1_prob})", flush=True)
+        # Keep frozen pass1_net eager bf16 (variable-length idx_p1_g sub-batches would trigger torch.compile recompiles!)
+        print(f"Loaded frozen Pass-1 rollout conditioner from {a.pass1_ckpt} (p={a.pass1_prob}, eager bf16)", flush=True)
 
     ck = out / "ckpt.pt"
     step = 0

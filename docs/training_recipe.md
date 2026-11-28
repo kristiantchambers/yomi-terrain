@@ -143,17 +143,18 @@ python3 -u stage_f/level_train.py \
 ```
 
 ### 4.5 Walkable Detail (2 m / 1 m / 0.5 m) — A100-40GB / A100-80GB (Static-Shape Split-FP32 `--amp`, Native `--batch 64`, Strict FP32 Exams)
-*(Mild two-sided coarse Pass-1 degradation in `stage_f/lv_walk_train.py`: `p_deg = 0.18` on `dx < 0.75` and `--blur-prob 0.10` on `1 m / 2 m`; `BLUR_BUCKETS=(0.10,0.16,0.22,0.28)`; 60% soft/HP-attenuated + 40% mild chattery `alpha ∈ [0.04, 0.10]`, `eps ∈ [0.01, 0.03]`. True 2-pass cascade alignment runs in Phase B distillation with real frozen `--pass1-ckpt`.)*
+*(On-policy chained 2-pass conditioning in `stage_f/lv_walk_train.py`: when `--pass1-ckpt` is supplied (e.g., frozen 1-step `student-g2000.pt`), `0.5 m` rows use `--pass1-prob 0.35` with fallback synthetic `p_05=0.0` (exact 50/50 clean vs on-policy Pass-1 inside `keep_am=0` at `--drop-amount 0.55`), forwarding `fam_vec[:, 6:26]` into eager bf16 `pass1_net`, computing intrinsic `am_raw` strictly from unblurred `(r0, sc_m_sharp)` with `keep_am=0` forced on all `is_syn_c | do_deg_c` rows, and evaluating 1D strata LUT `beds256` on actual coarse `u4_w + c_mean`; `1 m / 2 m` keep `--blur-prob 0.10`. When `--pass1-ckpt` is empty, `0.5 m` falls back to `p_05=0.18` mild two-sided degradation.)*
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 python3 -u stage_f/lv_walk_train.py \
   --packs '/content/lvwalk_unpacked/lv_walk-*' \
   --out /content/lvwalk_v5_clean_teacher \
-  --steps 100000 --batch 64 --grad-accum 1 --lr 2e-4 --lr-ref 20000 \
+  --steps 80000 --batch 64 --grad-accum 1 --lr 2e-4 --lr-ref 20000 \
   --share-2m 0.30 --share-1m 0.30 --share-05m 0.40 \
   --family-balance 0.80 --scarce-share 0.20 \
   --drop-beds 0.25 --drop-amount 0.55 \
   --fine-sigma-prob 0.25 --struct-w 0.0 --blur-prob 0.10 \
+  --pass1-ckpt /content/student-g2000.pt --pass1-prob 0.35 \
   --exam-every 10000 --exam-steps 36 \
   --ckpt-every 2000 --milestone-every 10000 --minutes 300.0 \
   --workers 8 --speed compile --amp \
