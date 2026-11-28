@@ -43,7 +43,7 @@ from train_util import PowerEma, batch_stream, cuda_speed, device, sample_split_
 
 EMAS = (0.05, 0.10)
 P_MEAN, P_STD = math.log(1.5), 1.4
-BLUR_BUCKETS = (0.15, 0.25, 0.35, 0.45)
+BLUR_BUCKETS = (0.12, 0.20, 0.28, 0.35)
 
 
 class PacksWalk:
@@ -100,7 +100,7 @@ class PacksWalk:
                 # Commercial-clean: climate strictly None (cv[2:6]=0.0)
                 cv[k] = I.build_cond_vec_np(dx, 0.0, False, None, False, fi, fi >= 0)
                 pair = (p_idx, k)
-                is_sc = fam in ("karst", "karst_plateau", "sandstone_pillars", "badlands", "sand_sea", "canyon", "table_mountains", "fjords")
+                is_sc = fam in ("canyon", "table_mountains", "karst_plateau", "fjords")
                 if dx >= 1.5:
                     self.pool_2m.append(pair)
                     if fam:
@@ -383,13 +383,13 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
             c_b[do_p1] = synthesize_pass1_coarse_gpu(pass1_net, c_c[do_p1], meta, dev, gen, amp=amp)
             is_syn_c = do_p1_c
 
-    # Realistic two-sided Pass-1 coarse degradation (0.42 on dx<1.5 for 2-pass cascade, blur_prob on 2m):
+    # Realistic two-sided Pass-1 coarse degradation (0.28 on dx<0.75 for 2-pass cascade, blur_prob on 1m/2m):
     # - 60% soft / HP-attenuated Pass-1 (fixes casc_canyon / karst / volcanic collapse)
-    # - 40% chattery / oversharp Pass-1 (fixes casc_glacial 147% noise amplification)
+    # - 40% mild chattery Pass-1 (guards casc_glacial without cliff-edge ringing)
     # CRITICAL: blur_s is NEVER passed into scale_rel_t (eliminates train/test oracle leak!).
     if blur_prob > 0.0:
         u_b_c = torch.rand(B, generator=gen)
-        p_deg_c = torch.where(dx_cpu < 1.5, torch.full_like(dx_cpu, max(float(blur_prob), 0.42)),
+        p_deg_c = torch.where(dx_cpu < 0.75, torch.full_like(dx_cpu, max(float(blur_prob), 0.28)),
                               torch.full_like(dx_cpu, float(blur_prob)))
         do_deg_c = (u_b_c < p_deg_c) & (~is_syn_c)
         if bool(do_deg_c.any()):
@@ -419,8 +419,8 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
                 c_sub = c_c[sel_ch]
                 hp_c = c_sub - I.gauss_t(c_sub, 0.8)
                 rms_c = torch.sqrt((hp_c ** 2).mean((-2, -1), keepdim=True).clamp(min=0.0025))
-                alpha = (0.08 + 0.17 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
-                eps = (0.03 + 0.07 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                alpha = (0.05 + 0.10 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                eps = (0.02 + 0.05 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
                 c_b[sel_ch] = c_sub + alpha * hp_c + eps * rms_c * torch.randn_like(c_sub)
 
     u4_pad = I.up4_t(c_b)
@@ -533,12 +533,12 @@ def main():
     ap.add_argument("--share-1m", type=float, default=0.30)
     ap.add_argument("--share-05m", type=float, default=0.40)
     ap.add_argument("--family-balance", type=float, default=0.80, help="Fraction of each scale pool drawn equally across terrain families")
-    ap.add_argument("--scarce-share", type=float, default=0.15, help="Fraction of each scale pool drawn from scarce steep/cliff families")
+    ap.add_argument("--scarce-share", type=float, default=0.20, help="Fraction of each scale pool drawn from scarce steep/cliff families")
     ap.add_argument("--drop-beds", type=float, default=0.25, help="Strata beds dropout probability (overrides meta on resume)")
-    ap.add_argument("--drop-amount", type=float, default=0.30, help="Amount dial dropout probability (overrides meta on resume)")
+    ap.add_argument("--drop-amount", type=float, default=0.55, help="Amount dial dropout probability (overrides meta on resume)")
     ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
     ap.add_argument("--struct-w", type=float, default=0.0, help="Optional strictly signed-only low-sigma (<=0.03) Laplacian+gradient match (0.0 = pure Tweedie MSE)")
-    ap.add_argument("--blur-prob", type=float, default=0.20)
+    ap.add_argument("--blur-prob", type=float, default=0.15)
     ap.add_argument("--exam-every", type=int, default=20000)
     ap.add_argument("--exam-steps", type=int, default=36)
     ap.add_argument("--exam-quick", action="store_true")
