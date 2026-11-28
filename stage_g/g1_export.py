@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import warnings
 from pathlib import Path
@@ -89,16 +90,30 @@ def export_g1(ckpt_path: Path | None, out_dir: Path, fixture_path: Path | None =
         if not skip_coreml:
             cm = E2.export_coreml_ane(net, hw=G1.WIN, out_dir=out_dir, stem=f"g1_ane_{tag}", sigma=sig,
                                       unit_noise_input=unit_z, fixture_path=None, scale_meta=scale_meta)
+            assert cm["off_ane"] == 0, f"G1 {tag} ops fell off ANE: {cm['off_ane_details']}"
+            assert math.isfinite(cm["fp16_rel_rms"]) and cm["fp16_rel_rms"] < 0.05, (
+                f"G1 {tag} Core ML FP16 parity failed: {cm['fp16_rel_rms']}"
+            )
             if fixture_path is not None and Path(fixture_path).is_file() and unit_z:
                 import coremltools as ct
                 net.set_ane_mode(True)
-                mod = E2.BakedG2Step(net.eval(), sigma=sig, unit_noise_input=unit_z).eval()
-                ml = ct.models.CompiledMLModel(str(out_dir / f"g1_ane_{tag}.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE)
-                cm["real_earth_parity"] = _real_earth_g1_parity(mod, ml, cm["output"], Path(fixture_path), scale_meta, v2_channels=v2_ch)
-                net.set_ane_mode(False)
+                try:
+                    mod = E2.BakedG2Step(net.eval(), sigma=sig, unit_noise_input=unit_z).eval()
+                    ml = ct.models.CompiledMLModel(str(out_dir / f"g1_ane_{tag}.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE)
+                    cm["real_earth_parity"] = _real_earth_g1_parity(mod, ml, cm["output"], Path(fixture_path), scale_meta, v2_channels=v2_ch)
+                finally:
+                    net.set_ane_mode(False)
+                for sname, srep in cm["real_earth_parity"].items():
+                    assert math.isfinite(srep["y_rel_rms"]) and srep["y_rel_rms"] < 0.05, (
+                        f"G1 real-earth ANE FP16 drift on {sname}: {srep}"
+                    )
             rep[f"coreml_{tag}"] = cm
         if not skip_onnx and unit_z:
-            rep[f"onnx_s{student_steps}"] = E2.export_onnx(net, out_dir / f"g1_s{student_steps}.onnx")
+            onnx_rep = E2.export_onnx(net, out_dir / f"g1_s{student_steps}.onnx")
+            assert onnx_rep["b4_256_rel_rms"] < 1e-3 and onnx_rep["b3_128_rel_rms"] < 1e-3, (
+                f"G1 ONNX parity failed: {onnx_rep}"
+            )
+            rep[f"onnx_s{student_steps}"] = onnx_rep
 
     (out_dir / "g1_export_report.json").write_text(json.dumps(rep, indent=2) + "\n")
     print(json.dumps(rep, indent=2), flush=True)

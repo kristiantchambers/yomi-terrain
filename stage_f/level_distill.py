@@ -32,7 +32,7 @@ import level_inputs as LI  # noqa: E402
 import level_net as LN  # noqa: E402
 import level_train as LT  # noqa: E402
 import onpolicy as OP  # noqa: E402
-from train_util import PowerEma, batch_stream, cuda_speed, device  # noqa: E402
+from train_util import PowerEma, batch_stream, cuda_speed, device, pull_resume_distill  # noqa: E402
 
 
 @torch.no_grad()
@@ -328,6 +328,8 @@ def main():
     meta_f.write_text(json.dumps(meta, indent=1) + "\n")
 
     ck = out / "ckpt.pt"
+    if a.resume and a.push:
+        pull_resume_distill(a.push, out)
     ect_done, dmd_done, d_warmed, best_score = 0, 0, False, float("inf")
     if a.resume and ck.exists():
         st = torch.load(ck, map_location="cpu", weights_only=False)

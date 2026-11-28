@@ -377,8 +377,10 @@ def export_checkpoint(ckpt_path: Path, out_dir: Path, stem: str = "g2", hw: int 
         print("ANE_S2:", json.dumps(ane_s2), flush=True)
     print("ONNX:", json.dumps(onnx), flush=True)
     assert ane_s1["off_ane"] == 0, f"S1 ops fell off ANE: {ane_s1['off_ane_details']}"
+    assert math.isfinite(ane_s1["fp16_rel_rms"]) and ane_s1["fp16_rel_rms"] < 0.05, f"S1 FP16 parity failed: {ane_s1}"
     if ane_s2 is not None:
         assert ane_s2["off_ane"] == 0, f"S2 ops fell off ANE: {ane_s2['off_ane_details']}"
+        assert math.isfinite(ane_s2["fp16_rel_rms"]) and ane_s2["fp16_rel_rms"] < 0.05, f"S2 FP16 parity failed: {ane_s2}"
     assert onnx["b4_256_rel_rms"] < 1e-4 and onnx["b3_128_rel_rms"] < 1e-4, "ONNX parity failed"
     for sname, srep in (ane_s1.get("real_earth_fp16") or {}).items():
         assert srep.get("finite", True) and srep["y_rel_rms"] < 0.05 and srep["elev_rms_m"] < 2.5 and srep.get("res_corr", 1.0) > 0.995, (

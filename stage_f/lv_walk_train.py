@@ -6,7 +6,7 @@ One `LevelUNet-v2` (ch=(48,96,192,384), blocks=(2,2,3,3), td=192, attn=True, SPA
   - Pass 1: 7.5 m -> 1.875 m     (4x, near-field ~1.92 km, dx_log =  0.000)
   - Pass 2: 1.875 m -> 0.46875 m (4x, foot-level 120 m,   dx_log = -2.000)
 
-Trained continuously across three native float32 bare-earth lidar scales (48% 2.0m / 20% 1.0m / 32% 0.5m) with:
+Trained continuously across three native float32 bare-earth lidar scales (30% 2.0m / 30% 1.0m / 40% 0.5m) with:
   - Scale-invariant dimensionless spatial channels + continuous log2(dx / 1.875) conditioning.
   - Dynamic full-square 1D cliff-bed strata injection (`beds`, smooth_m in [4, 15] m + z_jitter, 50% dropout).
   - Mild 20% coarse-grid blur augmentation (sigma in [0.15, 0.40]) to eliminate 2-pass recursive cascade drift.
@@ -183,7 +183,7 @@ class PacksWalk:
         rs = np.empty((batch, I.WIN, I.WIN), dtype=np.float32)
         cs = np.empty((batch, I.BOX, I.BOX), dtype=np.float32)
         ar = np.empty((batch, I.BOX, I.BOX), dtype=np.float32)
-        bd = np.zeros((batch, LUT_N + 2), dtype=np.float32)  # [z_lo, inv_step, lut[0..127]]
+        bd = np.zeros((batch, LUT_N + 2), dtype=np.float32)  # [z_lo, inv_step, lut[0..LUT_N-1]]
         cv = np.empty((batch, I.COND_DIM), dtype=np.float32)
         dxs = np.empty((batch,), dtype=np.float32)
         for b, (pi, k) in enumerate(pairs):

@@ -13,7 +13,7 @@ Trained continuously across three native float32 bare-earth lidar scales:
   - 0.5 m   (log2(dx/1.875) = -1.907, IGN France + Reunion + SwissALTI3D float32)
 
 Key properties:
-  - Mirror-safe filters: HP_CELLS=6 (4σ=24) + BAND_CELLS=10 (4σ=40) -> reach 64 == I0=64 (ZERO edge reflection error!).
+  - Mirror-safe filters: HP_CELLS=6 (4σ=24) + BAND_CELLS=5 (4σ=20) -> reach 44 <= I0=64 (ZERO edge reflection error!).
   - Exact separable cubic B-spline upsampling 96x96 -> 384x384 on GPU/CPU matching C++ `walk::bspline_at`.
   - Scale-invariant dimensionless spatial channels (`SPATIAL_IN=8`):
       ch[0] = c_in * x_noisy
@@ -29,7 +29,7 @@ Key properties:
       cv[2:6]   = [T_norm, sd_norm, logP_norm, climate_told]
       cv[6:26]  = [family_onehot(19), family_told]
       cv[26:28] = [log2(dx / 1.875), 1.0]         # physical grid spacing in octaves (always told)
-  - Exact residual target: `tgt = fine - up4(avg_4x4(fine))` (97%+ energy above BAND=10, zero DC bias, exact sum).
+  - Exact residual target: `tgt = fine - up4(avg_4x4(fine))` (tight BAND=5 scale law, zero DC bias, exact sum).
 
     build/td-venv/bin/python runtime/tdrt/tools/train/lv_walk_inputs.py --selftest
 """

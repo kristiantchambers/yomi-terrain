@@ -317,3 +317,36 @@ def sample_split_sigma(B, n_fine, p_mean, p_std, smin, smax, split_sig, dev, gpu
     z_draw = math.sqrt(2.0) * torch.erfinv((2.0 * u_hi - 1.0).clamp(-1.0 + 1e-6, 1.0 - 1e-6))
     sig_hi = torch.exp(p_mean + p_std * z_draw).clamp(split_sig, smax)
     return torch.cat([sig_lo, sig_hi], dim=0)
+
+
+def pull_resume_distill(remote, out_dir):
+    """Compare local vs Drive distill ckpt.pt progress (ect_done + dmd_done) and pull newer ckpt.pt + meta.json."""
+    if not remote:
+        return
+    import os, subprocess
+    from pathlib import Path
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    ck = out_p / "ckpt.pt"
+    drv = out_p / "ckpt.drive.pt"
+    env = os.environ.copy()
+    if "RCLONE_CONFIG" not in env and Path("/content/.rclone.conf").is_file():
+        env["RCLONE_CONFIG"] = "/content/.rclone.conf"
+    r = subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/ckpt.pt", str(drv)],
+                       env=env, capture_output=True, text=True)
+    def _prog(p):
+        try:
+            if not p.exists():
+                return -1
+            st = torch.load(p, map_location="cpu", weights_only=False)
+            return int(st.get("ect_done", 0)) + int(st.get("dmd_done", 0))
+        except Exception:
+            return -1
+    sp, sd = _prog(ck), _prog(drv)
+    if r.returncode == 0 and sd > sp:
+        os.replace(drv, ck)
+        subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/meta.json", str(out_p / "meta.json")],
+                       env=env, capture_output=True, text=True)
+        print(f"Pulled newer distill ckpt.pt from {remote} (progress {sd} > local {sp})", flush=True)
+    elif drv.exists():
+        drv.unlink()
