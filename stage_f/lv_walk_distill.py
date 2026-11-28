@@ -113,7 +113,7 @@ def main():
     ap.add_argument("--huber-c", type=float, default=0.03)
     ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
     ap.add_argument("--mid-sigma", type=float, default=1.8)
-    ap.add_argument("--blur-prob", type=float, default=0.15)
+    ap.add_argument("--blur-prob", type=float, default=0.10)
     ap.add_argument("--scarce-share", type=float, default=0.20)
     ap.add_argument("--pass1-ckpt", default="", help="Optional frozen 1-step Pass-1 ckpt (or 'ect' to use Phase A anchor)")
     ap.add_argument("--pass1-prob", type=float, default=0.35, help="Fraction of 0.5 m samples conditioned on Pass-1 rollout")

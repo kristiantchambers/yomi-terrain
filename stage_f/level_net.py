@@ -259,8 +259,9 @@ def denoise(net, x, sigma, cond_sp, cond_vec, sd=1.0, return_mid=False, return_f
 
 
 @torch.no_grad()
-def sample(net, cond_sp, cond_vec, steps, seed, noise=None, guide=1.0, guide_net=None, amp=False):
-    """Karras Heun sampler. Always runs FP32 below sigma<0.25 to eliminate 7-bit bfloat16 flat-ground sandpaper."""
+def sample(net, cond_sp, cond_vec, steps, seed, noise=None, guide=1.0, guide_net=None, amp=False,
+           sig_lo=0.4, sig_hi=25.0):
+    """Karras Heun sampler. Runs FP32 below sigma<0.25 and bands autoguidance to [sig_lo, sig_hi] matching distillers."""
     dev = cond_sp.device
     g = torch.Generator(device="cpu").manual_seed(seed)
     ts = ((SMAX ** (1 / 7) + torch.arange(steps, dtype=torch.float32) / (steps - 1) * (SMIN ** (1 / 7) - SMAX ** (1 / 7))) ** 7
@@ -274,10 +275,11 @@ def sample(net, cond_sp, cond_vec, steps, seed, noise=None, guide=1.0, guide_net
 
     def step_fn(xi, ti):
         sig = ti.expand(xi.shape[0])
-        use_amp = bool(amp and (float(ti) >= 0.25) and dev.type in ("cuda", "cpu"))
+        t_val = float(ti)
+        use_amp = bool(amp and (t_val >= 0.25) and dev.type in ("cuda", "cpu"))
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp):
             d = denoise(net, xi, sig, cond_sp, cond_vec).float()
-            if guide != 1.0:
+            if guide != 1.0 and (float(sig_lo) <= t_val <= float(sig_hi)):
                 if guide_net is not None:
                     u = denoise(guide_net, xi, sig, cond_sp, cond_vec).float()
                 else:
