@@ -482,7 +482,24 @@ def distill(args):
                 err_o = ((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)
                 per_o = (err_o * oc_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0)
                 l_ocean = (per_o * has_o).sum() / float(bs)
-        l_ov = h_gen.new_zeros(())
+        gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
+        loss_main = (
+            loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc
+            + 0.22 * l_spec + 0.28 * l_nyq + 0.15 * l_lake
+            + float(args.w_sink) * l_sink + float(args.w_flat) * l_flat + float(args.w_ocean) * l_ocean
+        )
+        if not torch.isfinite(loss_main):
+            nan_streak_b += 1
+            if nan_streak_b >= 20:
+                raise RuntimeError(f"g1_distill Phase B aborted after {nan_streak_b} consecutive non-finite losses")
+            continue
+
+        opt_g.zero_grad(set_to_none=True)
+        # Backward main losses first so 2-step + fake_net activation graphs free before disjoint overlap pass (saves ~35GB VRAM, identical grads!)
+        loss_main.backward()
+        del x_gen, h_gen, loss_main
+
+        l_ov = y.new_zeros(())
         if g_done % 4 == 0:
             dy_s, dx_s = 24, 24
             z_pad = torch.randn((bs, G1.OUT_CH, G1.PAD_WIN, G1.PAD_WIN), generator=gen_b).to(dev)
@@ -502,28 +519,21 @@ def distill(args):
                 xb1 = N.denoise_g2(run_s, zb * N.SMAX, s_max, csp_b, cv).float()
                 if use_step2:
                     s_mid = torch.full((bs,), float(args.sigma_mid), device=dev)
-                    xb = N.denoise_g2(run_s, xb1.detach() + float(args.sigma_mid) * z2_pad[:, :, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s], s_mid, csp_b, cv).float()
+                    xb1_in = xb1.detach() if args.detach_first else xb1
+                    xb = N.denoise_g2(run_s, xb1_in + float(args.sigma_mid) * z2_pad[:, :, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s], s_mid, csp_b, cv).float()
                 else:
                     xb = xb1
             hb = G1.decode_target_t(xb, b["sk_pad"][:, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s],
                                     b["sc_pad"][:, 32 + dy_s:288 + dy_s, 32 + dx_s:288 + dx_s], scale_meta)
             l_ov = O.overlap_consistency_loss(ha, hb, dy_s, dx_s, halo=G1.HALO) / 50.0
+            if not torch.isfinite(l_ov):
+                opt_g.zero_grad(set_to_none=True)
+                nan_streak_b += 1
+                if nan_streak_b >= 20:
+                    raise RuntimeError(f"g1_distill Phase B aborted after {nan_streak_b} consecutive non-finite overlap losses")
+                continue
+            (0.05 * l_ov).backward()
 
-        gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
-        loss_g = (
-            loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc
-            + 0.22 * l_spec + 0.28 * l_nyq + 0.15 * l_lake
-            + float(args.w_sink) * l_sink + float(args.w_flat) * l_flat + float(args.w_ocean) * l_ocean
-            + 0.05 * l_ov
-        )
-        if not torch.isfinite(loss_g):
-            nan_streak_b += 1
-            if nan_streak_b >= 20:
-                raise RuntimeError(f"g1_distill Phase B aborted after {nan_streak_b} consecutive non-finite losses")
-            continue
-
-        opt_g.zero_grad(set_to_none=True)
-        loss_g.backward()
         gn_g = float(torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0))
         if not math.isfinite(gn_g):
             opt_g.zero_grad(set_to_none=True)
