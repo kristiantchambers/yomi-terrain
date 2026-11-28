@@ -88,8 +88,8 @@ python3 -u stage_g/g1_train.py \
   --sync-dir gdrive:yomi-terrain/g1/v4_clean/teacher \
   --g1-arch v2 \
   --steps-256 100000 --bs-256 64 --warmup 2000 --lr-ref 20000 \
-  --family-share 0.65 --sketch-prob 0.45 \
-  --fine-sigma-prob 0.20 --sink-w 0.08 --flat-w 0.015 --ocean-w 0.025 \
+  --family-share 0.65 --sketch-prob 0.55 \
+  --fine-sigma-prob 0.20 --sink-w 0.12 --flat-w 0.025 --ocean-w 0.025 \
   --guide-steps 15000,30000,50000 \
   --exam-every 10000 --exam-steps 20 --save-every 2500 --max-minutes 300.0 \
   --speed compile --amp
