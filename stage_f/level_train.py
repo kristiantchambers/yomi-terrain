@@ -40,7 +40,7 @@ import hygiene as HYG  # noqa: E402
 import level_data as LD  # noqa: E402
 import level_inputs as LI  # noqa: E402
 import level_net as LN  # noqa: E402
-from train_util import PowerEma, batch_stream, cuda_speed, device, sqrt_lr  # noqa: E402
+from train_util import PowerEma, batch_stream, cuda_speed, device, sample_split_sigma, sqrt_lr  # noqa: E402
 
 FAMILIES = [
     "canyon", "glacial", "karst", "karst_plateau", "sandstone_hills", "basin_and_range", "sandstone_pillars",
@@ -267,40 +267,44 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
     tgt_ov = None
     c_in = c30
     if coarse_deg_prob > 0.0:
-        u_deg = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-        do_deg = u_deg < float(coarse_deg_prob)
-        if do_deg.any():
+        # Compute 1D boolean selection masks on CPU (ZERO GPU->CPU .any()/.sum() pipeline stalls!)
+        do_deg_c = torch.rand(B, generator=gen) < float(coarse_deg_prob)
+        if bool(do_deg_c.any()):
             # Reconstruct exact clean h75 before degrading c30 so target stays true bare-earth LiDAR!
             h75_clean = LI.up30_t(c30, n=384, first=0)[:, sl, sl] + res
             c_in = c30.clone()
-            u_mode = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            do_soft = do_deg & (u_mode < 0.60)
-            do_chat = do_deg & (u_mode >= 0.60)
-            if do_soft.any():
-                u_k = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-                do_bl = do_soft & (u_k < 0.55)
-                do_at = do_soft & (u_k >= 0.55)
-                if do_bl.any():
+            u_mode_c = torch.rand(B, generator=gen)
+            do_soft_c = do_deg_c & (u_mode_c < 0.60)
+            do_chat_c = do_deg_c & (u_mode_c >= 0.60)
+            if bool(do_soft_c.any()):
+                u_k_c = torch.rand(B, generator=gen)
+                do_bl_c = do_soft_c & (u_k_c < 0.55)
+                do_at_c = do_soft_c & (u_k_c >= 0.55)
+                if bool(do_bl_c.any()):
                     buckets = (0.15, 0.25, 0.35, 0.45)
-                    b_idx = torch.randint(0, len(buckets), (B,), generator=gen).to(dev, non_blocking=True)
+                    b_idx_c = torch.randint(0, len(buckets), (B,), generator=gen)
                     for bi, sig in enumerate(buckets):
-                        sel = do_bl & (b_idx == bi)
-                        if sel.any():
+                        sel_c = do_bl_c & (b_idx_c == bi)
+                        if bool(sel_c.any()):
+                            sel = torch.nonzero(sel_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
                             c_in[sel] = LI.gauss_t(c30[sel], sig)
-                if do_at.any():
-                    c_low = LI.gauss_t(c30[do_at], 1.2)
-                    g = 0.75 + 0.18 * torch.rand((int(do_at.sum()), 1, 1), generator=gen).to(dev, non_blocking=True)
-                    c_in[do_at] = c_low + g * (c30[do_at] - c_low)
-            if do_chat.any():
-                n_ch = int(do_chat.sum())
-                c_sub = c30[do_chat]
+                if bool(do_at_c.any()):
+                    n_at = int(do_at_c.sum())
+                    sel_at = torch.nonzero(do_at_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
+                    c_low = LI.gauss_t(c30[sel_at], 1.2)
+                    g = (0.75 + 0.18 * torch.rand((n_at, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                    c_in[sel_at] = c_low + g * (c30[sel_at] - c_low)
+            if bool(do_chat_c.any()):
+                n_ch = int(do_chat_c.sum())
+                sel_ch = torch.nonzero(do_chat_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
+                c_sub = c30[sel_ch]
                 hp_c = c_sub - LI.gauss_t(c_sub, 0.8)
                 rms_c = torch.sqrt((hp_c ** 2).mean((-2, -1), keepdim=True).clamp(min=0.01))
-                alpha = 0.06 + 0.12 * torch.rand((n_ch, 1, 1), generator=gen).to(dev, non_blocking=True)
-                eps = 0.02 + 0.05 * torch.rand((n_ch, 1, 1), generator=gen).to(dev, non_blocking=True)
-                c_in[do_chat] = c_sub + alpha * hp_c + eps * rms_c * torch.randn(c_sub.shape, generator=gen).to(dev, non_blocking=True)
+                alpha = (0.06 + 0.12 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                eps = (0.02 + 0.05 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                c_in[sel_ch] = c_sub + alpha * hp_c + eps * rms_c * torch.randn_like(c_sub)
             cop_deg = LI.up30_t(c_in, n=384, first=0)[:, sl, sl]
-            tgt_ov = torch.where(do_deg.view(B, 1, 1), h75_clean - cop_deg, res)
+            tgt_ov = torch.where(do_deg_c.to(dev, non_blocking=True).view(B, 1, 1), h75_clean - cop_deg, res)
     p = LI.gpu_planes(res, c_in, area, meta["a0"], meta["beta"], meta["y_scale"],
                       amount_mean=meta.get("amount_mean", 0.0), tgt_override=tgt_ov)
 
@@ -525,7 +529,7 @@ def main():
     ap.add_argument("--no-attn", action="store_true")
     ap.add_argument("--speed", default="compile", choices=("eager", "cudnn", "cl", "compile", "compile_cl"))
     ap.add_argument("--lr", type=float, default=2e-4)
-    ap.add_argument("--warmup", type=int, default=4000)
+    ap.add_argument("--warmup", type=int, default=2000)
     ap.add_argument("--lr-ref", type=int, default=20000)
     ap.add_argument("--land-share", type=float, default=0.6)
     ap.add_argument("--family-balance", type=float, default=0.80, help="Fraction of batch drawn equally across all terrain families")
@@ -655,6 +659,7 @@ def main():
         seed=a.seed + 13 * step, workers=a.workers,
     )
     gen = torch.Generator(device="cpu").manual_seed(a.seed + step)
+    gpu_gen = torch.Generator(device=dev).manual_seed(a.seed + step + 997)
     t_start, t_log, seen_loss, nan_streak = time.time(), time.time(), [], 0
 
     def save():
@@ -674,22 +679,32 @@ def main():
                 cv_c.to(dev, non_blocking=True), meta, H, drop, a.amount_noise, gen, return_sc=True,
             )
             B = y.shape[0]
-            sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX)
-            if a.fine_sigma_prob > 0.0:
-                use_fine = torch.rand(B, generator=gen) < float(a.fine_sigma_prob)
-                if use_fine.any():
-                    u_f = torch.rand(int(use_fine.sum()), generator=gen)
-                    sigma[use_fine] = torch.exp(math.log(LN.SMIN) + u_f * (math.log(0.50) - math.log(LN.SMIN)))
-            sigma = sigma.to(dev, non_blocking=True)
-            x = y + sigma.view(-1, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
+            n_fine = int(round(B * float(a.fine_sigma_prob))) if a.fine_sigma_prob > 0.0 else 0
+            split_fp32 = bool(a.amp and dev.type == "cuda" and 0 < n_fine < B)
+            if split_fp32:
+                sigma = sample_split_sigma(B, n_fine, P_MEAN, P_STD, LN.SMIN, LN.SMAX, 0.25, dev, gpu_gen)
+            else:
+                sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, device=dev, generator=gpu_gen)).clamp(LN.SMIN, LN.SMAX)
+                if n_fine > 0:
+                    u_f = torch.rand(n_fine, device=dev, generator=gpu_gen)
+                    sigma[:n_fine] = torch.exp(math.log(LN.SMIN) + u_f * (math.log(0.50) - math.log(LN.SMIN)))
+            x = y + sigma.view(-1, 1, 1, 1) * torch.randn(y.shape, device=dev, generator=gpu_gen)
 
         lr = sqrt_lr(a.lr, step + 1, a.warmup, a.lr_ref)
         for g in opt.param_groups:
             g["lr"] = lr
 
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
-            d = LN.denoise(run_net, x, sigma, cond_sp, cond_vec)
-        d_f = d.float()
+        if split_fp32:
+            # Static-shape split-FP32: [:n_fine] (sigma<0.25) strict FP32, [n_fine:] (sigma>=0.25) bf16 Tensor Cores + FlashAttn
+            with torch.autocast(dev.type, enabled=False):
+                d_lo = LN.denoise(run_net, x[:n_fine], sigma[:n_fine], cond_sp[:n_fine], cond_vec[:n_fine])
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=True):
+                d_hi = LN.denoise(run_net, x[n_fine:], sigma[n_fine:], cond_sp[n_fine:], cond_vec[n_fine:])
+            d_f = torch.cat([d_lo.float(), d_hi.float()], dim=0)
+        else:
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
+                d = LN.denoise(run_net, x, sigma, cond_sp, cond_vec)
+            d_f = d.float()
         mse = (((d_f - y) ** 2) * rim_w).mean((1, 2, 3))
         u = unc(sigma)
         loss = ((sigma ** 2 + 1.0) / (sigma ** 2) * mse / torch.exp(u) + u).mean()
@@ -708,37 +723,24 @@ def main():
                 w_st = w_sig * rim_w[:, :, 1:-1, 1:-1]
                 loss = loss + float(a.struct_w) * (st_err * w_st).sum() / (B * rim_w[:, :, 1:-1, 1:-1].sum())
 
-        if not torch.isfinite(loss):
-            nan_streak += 1
-            print("NAN_GUARD " + json.dumps({
-                "step": step + 1, "streak": nan_streak,
-                "y_ok": bool(y.isfinite().all()), "csp_ok": bool(cond_sp.isfinite().all()),
-                "cv_ok": bool(cond_vec.isfinite().all()), "d_ok": bool(d.isfinite().all()),
-                "u_ok": bool(u.isfinite().all()), "y_max": round(float(y.abs().max()), 2),
-                "csp_max": round(float(cond_sp.abs().max()), 2),
-                "sig_min": round(float(sigma.min()), 5), "sig_max": round(float(sigma.max()), 2),
-            }), flush=True)
-            opt.zero_grad(set_to_none=True)
-            if nan_streak >= 5:
-                sys.exit("aborting: 5 consecutive non-finite losses")
-            continue
-        nan_streak = 0
-
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        gn = float(torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(unc.parameters()), 1.0))
-        if not math.isfinite(gn):
+        gn_t = torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(unc.parameters()), 1.0)
+        gn = float(gn_t)
+        loss_v = float(loss.detach())
+        if not (math.isfinite(loss_v) and math.isfinite(gn)):
             nan_streak += 1
-            print(f"NAN_GRAD step {step + 1} streak {nan_streak} skipping opt.step", flush=True)
+            print(f"NAN_GUARD step {step + 1} streak {nan_streak} loss={loss_v} gn={gn} skipping opt.step", flush=True)
             opt.zero_grad(set_to_none=True)
             if nan_streak >= 5:
-                sys.exit("aborting: 5 consecutive non-finite grad norms")
+                sys.exit("aborting: 5 consecutive non-finite losses/grads")
             continue
+        nan_streak = 0
         opt.step()
         step += 1
         for s in EMAS:
             emas[s].update(net, step)
-        seen_loss.append(float(loss.detach()))
+        seen_loss.append(loss_v)
 
         if step in (1, 10) or step % 100 == 0 or step == a.steps:
             ms = (time.time() - t_log) * 1000.0 / len(seen_loss)
@@ -754,7 +756,7 @@ def main():
             pushed = []
             for s in EMAS:
                 t0 = time.time()
-                rec, grounds = sit_exam(emas[s].net, meta, dev, a.exam_steps, tile=H, quick=a.exam_quick, amp=a.amp)
+                rec, grounds = sit_exam(emas[s].net, meta, dev, a.exam_steps, tile=H, quick=a.exam_quick, amp=False)
                 rec["run"] = {"step": step, "ema": s, "steps": a.exam_steps, "seconds": round(time.time() - t0)}
                 ef = out / f"exam-{step}-{s}.json"
                 ef.write_text(json.dumps(rec, indent=1) + "\n")

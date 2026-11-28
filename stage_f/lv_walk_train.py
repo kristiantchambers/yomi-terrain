@@ -39,7 +39,7 @@ import hygiene as HYG  # noqa: E402
 import level_net as LN  # noqa: E402
 import level_train as LT  # noqa: E402
 import lv_walk_inputs as I  # noqa: E402
-from train_util import PowerEma, batch_stream, cuda_speed, device, sqrt_lr  # noqa: E402
+from train_util import PowerEma, batch_stream, cuda_speed, device, sample_split_sigma, sqrt_lr  # noqa: E402
 
 EMAS = (0.05, 0.10)
 P_MEAN, P_STD = math.log(1.5), 1.4
@@ -360,7 +360,7 @@ def synthesize_pass1_coarse_gpu(pass1_net, c96_c, meta, dev, gen, amp=True):
 @torch.no_grad()
 def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop, amount_noise, gen,
                             blur_prob=0.20, pass1_net=None, pass1_prob=0.0, amp=True, return_syn_mask=False,
-                            return_sc=False):
+                            return_sc=False, dx_cpu=None):
     """Vectorized GPU batch builder matching exam_walk.py and C++ runtime bit-for-bit, with two-sided
     Pass-1 coarse degradation (soft/HP-attenuated AND chattery/oversharp) and zero blur_s oracle leak."""
     B = r0.shape[0]
@@ -372,52 +372,56 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     u4_sharp = I.up4_t(c_c)[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
     fine = u4_sharp + r0
 
-    # Optional on-policy synthetic Pass-1 rollout conditioning on 0.5 m samples
+    # Optional on-policy synthetic Pass-1 rollout conditioning on 0.5 m samples (CPU masks -> ZERO GPU sync stalls!)
     c_b = c_c.clone()
-    is_syn = torch.zeros(B, device=dev, dtype=torch.bool)
+    dx_cpu = dx_cpu if dx_cpu is not None else (dx_t.detach().cpu() if dx_t.device.type != "cpu" else dx_t)
+    is_syn_c = torch.zeros(B, dtype=torch.bool)
     if pass1_net is not None and pass1_prob > 0.0:
-        u_p1 = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-        do_p1 = (dx_t < 0.75) & (u_p1 < pass1_prob)
-        if do_p1.any():
+        do_p1_c = (dx_cpu < 0.75) & (torch.rand(B, generator=gen) < pass1_prob)
+        if bool(do_p1_c.any()):
+            do_p1 = do_p1_c.to(dev, non_blocking=True)
             c_b[do_p1] = synthesize_pass1_coarse_gpu(pass1_net, c_c[do_p1], meta, dev, gen, amp=amp)
-            is_syn = do_p1
+            is_syn_c = do_p1_c
 
     # Realistic two-sided Pass-1 coarse degradation (0.42 on dx<1.5 for 2-pass cascade, blur_prob on 2m):
     # - 60% soft / HP-attenuated Pass-1 (fixes casc_canyon / karst / volcanic collapse)
     # - 40% chattery / oversharp Pass-1 (fixes casc_glacial 147% noise amplification)
     # CRITICAL: blur_s is NEVER passed into scale_rel_t (eliminates train/test oracle leak!).
     if blur_prob > 0.0:
-        u_b = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-        p_deg = torch.where(dx_t < 1.5, torch.full_like(dx_t, max(float(blur_prob), 0.42)),
-                            torch.full_like(dx_t, float(blur_prob)))
-        do_deg = (u_b < p_deg) & (~is_syn)
-        if do_deg.any():
-            u_mode = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            do_soft = do_deg & (u_mode < 0.60)
-            do_chat = do_deg & (u_mode >= 0.60)
-            if do_soft.any():
-                u_kind = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-                do_blur = do_soft & (u_kind < 0.55)
-                do_atten = do_soft & (u_kind >= 0.55)
-                if do_blur.any():
-                    b_idx = torch.randint(0, len(BLUR_BUCKETS), (B,), generator=gen).to(dev, non_blocking=True)
+        u_b_c = torch.rand(B, generator=gen)
+        p_deg_c = torch.where(dx_cpu < 1.5, torch.full_like(dx_cpu, max(float(blur_prob), 0.42)),
+                              torch.full_like(dx_cpu, float(blur_prob)))
+        do_deg_c = (u_b_c < p_deg_c) & (~is_syn_c)
+        if bool(do_deg_c.any()):
+            u_mode_c = torch.rand(B, generator=gen)
+            do_soft_c = do_deg_c & (u_mode_c < 0.60)
+            do_chat_c = do_deg_c & (u_mode_c >= 0.60)
+            if bool(do_soft_c.any()):
+                u_kind_c = torch.rand(B, generator=gen)
+                do_blur_c = do_soft_c & (u_kind_c < 0.55)
+                do_atten_c = do_soft_c & (u_kind_c >= 0.55)
+                if bool(do_blur_c.any()):
+                    b_idx_c = torch.randint(0, len(BLUR_BUCKETS), (B,), generator=gen)
                     for bi, sig in enumerate(BLUR_BUCKETS):
-                        sel = do_blur & (b_idx == bi)
-                        if sel.any():
+                        sel_c = do_blur_c & (b_idx_c == bi)
+                        if bool(sel_c.any()):
+                            sel = torch.nonzero(sel_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
                             c_b[sel] = I.gauss_t(c_c[sel], sig)
-                if do_atten.any():
-                    c_low = I.gauss_t(c_c[do_atten], 1.2)
-                    g = (0.65 + 0.25 * torch.rand((int(do_atten.sum()), 1, 1), generator=gen).to(dev, non_blocking=True))
-                    c_b[do_atten] = c_low + g * (c_c[do_atten] - c_low)
-            if do_chat.any():
-                n_ch = int(do_chat.sum())
-                c_sub = c_c[do_chat]
+                if bool(do_atten_c.any()):
+                    n_at = int(do_atten_c.sum())
+                    sel_at = torch.nonzero(do_atten_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
+                    c_low = I.gauss_t(c_c[sel_at], 1.2)
+                    g = (0.65 + 0.25 * torch.rand((n_at, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                    c_b[sel_at] = c_low + g * (c_c[sel_at] - c_low)
+            if bool(do_chat_c.any()):
+                n_ch = int(do_chat_c.sum())
+                sel_ch = torch.nonzero(do_chat_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
+                c_sub = c_c[sel_ch]
                 hp_c = c_sub - I.gauss_t(c_sub, 0.8)
                 rms_c = torch.sqrt((hp_c ** 2).mean((-2, -1), keepdim=True).clamp(min=0.0025))
-                alpha = (0.08 + 0.17 * torch.rand((n_ch, 1, 1), generator=gen).to(dev, non_blocking=True))
-                eps = (0.03 + 0.07 * torch.rand((n_ch, 1, 1), generator=gen).to(dev, non_blocking=True))
-                n_grid = torch.randn(c_sub.shape, generator=gen).to(dev, non_blocking=True)
-                c_b[do_chat] = c_sub + alpha * hp_c + eps * rms_c * n_grid
+                alpha = (0.08 + 0.17 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                eps = (0.03 + 0.07 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                c_b[sel_ch] = c_sub + alpha * hp_c + eps * rms_c * torch.randn_like(c_sub)
 
     u4_pad = I.up4_t(c_b)
     hp_pad = u4_pad - I.gauss_t(u4_pad, I.HP_CELLS)
@@ -496,7 +500,7 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     if return_sc:
         return y[:, None], cond_sp, cvec, sc_rel[:, None], keep_all
     if return_syn_mask:
-        return y[:, None], cond_sp, cvec, is_syn
+        return y[:, None], cond_sp, cvec, is_syn_c.to(dev, non_blocking=True)
     return y[:, None], cond_sp, cvec
 
 
@@ -643,6 +647,7 @@ def main():
         seed=a.seed + 17 * step, workers=a.workers,
     )
     gen = torch.Generator(device="cpu").manual_seed(a.seed + step)
+    gpu_gen = torch.Generator(device=dev).manual_seed(a.seed + step + 997)
     t_start, t_log, seen, nan_streak = time.time(), time.time(), [], 0
 
     def save():
@@ -666,22 +671,31 @@ def main():
                 cv_c.to(dev, non_blocking=True), dx_c.to(dev, non_blocking=True),
                 meta, meta["drop"], 0.10, gen, blur_prob=a.blur_prob,
                 pass1_net=pass1_net, pass1_prob=(a.pass1_prob if pass1_net is not None else 0.0),
-                amp=a.amp, return_sc=True,
+                amp=a.amp, return_sc=True, dx_cpu=dx_c,
             )
             B = y.shape[0]
-            sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX)
-            if a.fine_sigma_prob > 0.0:
-                use_fine = torch.rand(B, generator=gen) < float(a.fine_sigma_prob)
-                if use_fine.any():
-                    u_f = torch.rand(int(use_fine.sum()), generator=gen)
-                    sigma[use_fine] = torch.exp(math.log(LN.SMIN) + u_f * (math.log(0.50) - math.log(LN.SMIN)))
-            sigma = sigma.to(dev, non_blocking=True)
-            noise = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
-            x_t = y + sigma.view(-1, 1, 1, 1) * noise
+            n_fine = int(round(B * float(a.fine_sigma_prob))) if a.fine_sigma_prob > 0.0 else 0
+            split_fp32 = bool(a.amp and dev.type == "cuda" and 0 < n_fine < B)
+            if split_fp32:
+                sigma = sample_split_sigma(B, n_fine, P_MEAN, P_STD, LN.SMIN, LN.SMAX, 0.25, dev, gpu_gen)
+            else:
+                sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, device=dev, generator=gpu_gen)).clamp(LN.SMIN, LN.SMAX)
+                if n_fine > 0:
+                    u_f = torch.rand(n_fine, device=dev, generator=gpu_gen)
+                    sigma[:n_fine] = torch.exp(math.log(LN.SMIN) + u_f * (math.log(0.50) - math.log(LN.SMIN)))
+            x_t = y + sigma.view(-1, 1, 1, 1) * torch.randn(y.shape, device=dev, generator=gpu_gen)
 
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
-                pred = LN.denoise(run, x_t, sigma, cond_sp, cond_vec)
-            pred_f = pred.float()
+            if split_fp32:
+                # Static-shape split-FP32: [:n_fine] (sigma<0.25) strict FP32, [n_fine:] (sigma>=0.25) bf16 Tensor Cores + FlashAttn
+                with torch.autocast(dev.type, enabled=False):
+                    pred_lo = LN.denoise(run, x_t[:n_fine], sigma[:n_fine], cond_sp[:n_fine], cond_vec[:n_fine])
+                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=True):
+                    pred_hi = LN.denoise(run, x_t[n_fine:], sigma[n_fine:], cond_sp[n_fine:], cond_vec[n_fine:])
+                pred_f = torch.cat([pred_lo.float(), pred_hi.float()], dim=0)
+            else:
+                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
+                    pred = LN.denoise(run, x_t, sigma, cond_sp, cond_vec)
+                pred_f = pred.float()
             w_edm = ((sigma ** 2 + 1.0) / (sigma ** 2)).view(-1, 1, 1, 1)
             mse = (w_edm * ((pred_f - y) ** 2)).mean((1, 2, 3))
             u_w = unc(sigma)
@@ -701,11 +715,12 @@ def main():
                     st_err = (0.5 * (lp_d - lp_y).abs() + 0.25 * ((gx_d - gx_y).abs() + (gy_d - gy_y).abs())) / sc_e[:, :, 1:-1, 1:-1]
                     loss = loss + float(a.struct_w) * (st_err * w_sig).sum() / (B * st_err.shape[-2] * st_err.shape[-1])
 
-            if not torch.isfinite(loss):
+            (loss / ga).backward()
+            mse_v = float(mse.mean().detach())
+            if not math.isfinite(mse_v):
                 ok_step = False
                 break
-            (loss / ga).backward()
-            mse_sum += float(mse.mean().detach())
+            mse_sum += mse_v
 
         if not ok_step:
             opt.zero_grad(set_to_none=True)
@@ -756,7 +771,7 @@ def main():
                 for p, em in emas.items():
                     t_e = time.time()
                     rec, grounds = EW.evaluate_model(
-                        em.net, meta, dev, steps=a.exam_steps, quick=a.exam_quick, amp=a.amp, return_grounds=True,
+                        em.net, meta, dev, steps=a.exam_steps, quick=a.exam_quick, amp=False, return_grounds=True,
                     )
                     rec["step"] = step
                     rec["ema"] = p

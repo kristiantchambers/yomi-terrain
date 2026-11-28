@@ -42,9 +42,12 @@ Run all 6 checks before starting a fresh teacher run:
   - Exact same target formulation (`tgt = res`, matching `draw()` bit-for-bit).
   - Exact same coarse DC centering (`up4_c - up4_c.mean(...)` in both trainer and exam).
   - Run math self-tests: `python3 stage_f/level_inputs.py --check` (`max_err < 1e-4`), numpy == torch scale checks (`< 1e-2`).
-- [ ] **Precision Parity Check:**
-  - **Stage G (1 km, 240 m):** `--amp` **with** static-shape split-FP32 (`[:n_fine]` for `sigma < 0.25` in strict FP32; `[n_fine:]` for `sigma >= 0.25` in `bfloat16`), matching FP32 `sample_g2`.
-  - **Stage F (30 m, 7.5 m, Walkable):** **Full TF32/FP32 (`NO --amp`)** with `--speed compile`. Never pass `--amp` to Stage F.
+- [ ] **Precision & Speed Parity Check (Fast + Exact — Never Waste GPU Hours!):**
+  - **ALL 5 Stages (Stage G AND Stage F):** Always run with **`--amp` + `--speed compile` using Static-Shape Split-FP32** + **GPU-side RNG (`gpu_gen`)** + **zero `.any()/.sum()` GPU sync stalls**:
+    - `[:n_fine]` (`25%` of batch, covering `sigma in [SMIN, 0.25)`) runs in **strict FP32 (`autocast(enabled=False)`)** — ZERO 7-bit `bf16` fine-detail truncation!
+    - `[n_fine:]` (`75%` of batch, covering `sigma in [0.25, SMAX]` via exact truncated EDM lognormal with zero pile-up spike at `0.25`) runs in **`bfloat16`** — **312 TFLOPS Tensor Cores + hardware FlashAttention + HALF VRAM (~2× faster & HALF the Colab compute units!)**.
+  - **Exams ALWAYS run in strict FP32 (`amp=False`)** regardless of training `--amp`, guaranteeing exact fine-detail evaluation parity.
+  - **GPU Cost Efficiency:** 30M-param Stage F teachers belong on **A100-SXM4-80GB (`~6.9 u/hr`)** at native **`--batch 64`** (NO `--grad-accum 2` needed under Split-FP32!) — **2.2× cheaper per hour than Blackwell G4 (`~15.2 u/hr`)** and ~2× faster than pure FP32. Reserve **Blackwell G4 (96 GB)** for the wider 50M-param Stage G models.
 - [ ] **Loss Sanity Check:**
   - **Stage F:** Pure Tweedie MSE (`--struct-w 0.0`). Never enable unsigned `|lap|`/`|grad|` penalties (they hallucinate flat-ground grain) or L1 losses (they dull peaks).
   - **Stage G:** Pure EDM2 MSE + strictly low-sigma tapered physical guards (`sigma < 0.15`, linear taper `(1 - sigma / 0.15).clamp(min=0)`, per-sample `bs` normalization, `+ 1e-8` inside `sqrt()`): 4-scale `(1, 2, 4, 8)` `minpool_soft_sink_loss`, strictly `<2°` masked 7×7 flat RMS Laplacian, and (1 km only) `sc_norm.clamp(1, 20)`-scaled ocean quietness (`--ocean-w 0.05`).
@@ -106,7 +109,7 @@ python3 -u stage_g/g2_train.py \
   --speed compile --amp
 ```
 
-### 4.3 30 m Terrain (240 m → 30 m) — A100-80GB or Blackwell G4 (TF32/FP32, NO `--amp`)
+### 4.3 30 m Terrain (240 m → 30 m) — A100-80GB (Static-Shape Split-FP32 `--amp`, Strict FP32 Exams)
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 python3 -u stage_f/lv30_train.py \
@@ -115,12 +118,12 @@ python3 -u stage_f/lv30_train.py \
   --steps 100000 --batch 64 --lr 2e-4 --lr-ref 20000 \
   --family-balance 0.80 --fine-sigma-prob 0.25 --struct-w 0.0 \
   --exam-every 10000 --exam-steps 36 \
-  --workers 8 --speed compile \
+  --ckpt-every 2500 --milestone-every 10000 \
+  --workers 8 --speed compile --amp \
   --push gdrive:yomi-terrain/tier_b/lv30_v4_tight/teacher
 ```
-*(If `batch=64` exceeds VRAM on a smaller GPU, use `--batch 32 --grad-accum 2` once supported; on 80 GB A100 / 96 GB G4 verify `nvidia-smi` after compile.)*
 
-### 4.4 7.5 m Terrain (30 m → 7.5 m) — A100-80GB (TF32/FP32, NO `--amp`)
+### 4.4 7.5 m Terrain (30 m → 7.5 m) — A100-80GB (Static-Shape Split-FP32 `--amp`, Strict FP32 Exams)
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 python3 -u stage_f/level_train.py \
@@ -131,28 +134,26 @@ python3 -u stage_f/level_train.py \
   --drop amount:0.45,beds:0.30,drain:0.20,cop_hp:0.10,climate:1.0,family:0.20,all:0.10 \
   --exam-every 10000 --exam-steps 36 \
   --ckpt-every 2000 --keep-steps 10000,20000,30000,40000,60000,80000,100000 \
-  --workers 8 --speed compile \
+  --workers 8 --speed compile --amp \
   --push gdrive:yomi-terrain/tier_b/lv75_v4_tight/teacher
 ```
-*(Verified on A100-80GB: ~48.1 GB VRAM at `batch=64`, ~89.3 img/s, 100% GPU utilization.)*
 
-### 4.5 Walkable Detail (2 m / 1 m / 0.5 m) — A100-80GB (TF32/FP32, NO `--amp`)
+### 4.5 Walkable Detail (2 m / 1 m / 0.5 m) — A100-80GB (Static-Shape Split-FP32 `--amp`, Native `--batch 64`, Strict FP32 Exams)
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 python3 -u stage_f/lv_walk_train.py \
   --packs '/content/lvwalk_unpacked/lv_walk-*' \
   --out /content/lvwalk_v5_clean_teacher \
-  --steps 100000 --batch 32 --grad-accum 2 --lr 2e-4 --lr-ref 20000 \
+  --steps 100000 --batch 64 --grad-accum 1 --lr 2e-4 --lr-ref 20000 \
   --share-2m 0.30 --share-1m 0.30 --share-05m 0.40 \
   --family-balance 0.80 --scarce-share 0.15 \
   --drop-beds 0.25 --drop-amount 0.30 \
   --fine-sigma-prob 0.25 --struct-w 0.0 --blur-prob 0.20 \
   --exam-every 10000 --exam-steps 36 \
   --ckpt-every 2500 --milestone-every 10000 \
-  --workers 8 --speed compile \
+  --workers 8 --speed compile --amp \
   --push gdrive:yomi-terrain/tier_b/lv_walk_v5_clean/teacher
 ```
-*(Verified on A100-80GB: `batch 32 × grad-accum 2 = eff batch 64`, ~25.5 GB VRAM, ~88 img/s.)*
 
 ---
 

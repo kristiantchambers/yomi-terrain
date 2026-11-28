@@ -293,3 +293,20 @@ def device():
 def sqrt_lr(lr, seen, warmup, ref):
     """Upstream's SqrtLRScheduler: a linear rise over `warmup` samples, then lr / sqrt(seen / ref) past `ref` samples."""
     return lr / math.sqrt(max(seen / ref, 1)) * min(seen / max(warmup, 1), 1)
+
+
+def sample_split_sigma(B, n_fine, p_mean, p_std, smin, smax, split_sig, dev, gpu_gen):
+    """Static-shape split-precision sigma sampler (100% on GPU, ZERO pile-up spike at split_sig):
+    - [:n_fine]: log-uniform on [smin, split_sig) -> strict FP32 (zero 7-bit bf16 fine-detail truncation)
+    - [n_fine:]: exact truncated EDM lognormal on [split_sig, smax] -> bf16 Tensor Cores + FlashAttention
+    """
+    u_lo = torch.rand(n_fine, device=dev, generator=gpu_gen)
+    sig_lo = torch.exp(math.log(smin) + u_lo * (math.log(split_sig) - math.log(smin)))
+    z_lo = (math.log(split_sig) - p_mean) / p_std
+    z_hi = (math.log(smax) - p_mean) / p_std
+    cdf_lo = 0.5 * (1.0 + math.erf(z_lo / math.sqrt(2.0)))
+    cdf_hi = 0.5 * (1.0 + math.erf(z_hi / math.sqrt(2.0)))
+    u_hi = cdf_lo + (cdf_hi - cdf_lo) * torch.rand(B - n_fine, device=dev, generator=gpu_gen).clamp(1e-6, 1.0 - 1e-6)
+    z_draw = math.sqrt(2.0) * torch.erfinv((2.0 * u_hi - 1.0).clamp(-1.0 + 1e-6, 1.0 - 1e-6))
+    sig_hi = torch.exp(p_mean + p_std * z_draw).clamp(split_sig, smax)
+    return torch.cat([sig_lo, sig_hi], dim=0)
