@@ -5,8 +5,8 @@ Critic-hardened design (all B1-B7, H1-H6, S1-S5 fixes):
   - Backbone: 5-level dual-attention LevelUNet-v2 ch=(48,96,192,256,384), blocks=(2,2,2,3,3), attn_levels=(3,4),
     cond_dim=28 (38.2 M params, verified 100.0% ANE off=0, 22.7 ms/tile, fp16_rel=0.0089).
   - Pure EDM MSE + learned Uncertainty(sigma) + uniform rim_w=1.0 (exact Tweedie score identity, crisp stride=192 seams).
-  - Mirror-safe scale law (hp_cells=8, band_cells=20 -> 4σ reach 112 < 128 margin) with empirical blur_s quadratic
-    compensation keeping std(y)~1 and E[amount|blur_s,is_lidar]~0.
+  - Mirror-safe scale law (hp_cells=8, band_cells=7 -> I.BAND_CELLS=7.0) with clean unblurred intrinsic `am_raw`
+    and zero blur_s oracle leak (`keep_am=0` on degraded skeletons, `85/15` soft/chattery G2->30m degradation).
   - Balanced batch mix: 65% bare-earth lidar (is_lidar=1), 15% paired US/EU Copernicus (is_lidar=0, kills H1 confound),
     20% global bare Copernicus (is_lidar=0, Himalayas/Andes/Sahara/coasts). 70% sharp / 30% blurred s240 (S5).
   - Evaluates exam30.py (including H1 source_probe kill gate at step 40k, dial_probe, soft_skel_probe, seam_probe).
@@ -269,11 +269,14 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
     dev = r0.device
     s_mean = s240.mean((-2, -1), keepdim=True)
     s240_c = s240 - s_mean
-    sk_sharp = I.up240_t(s240_c)[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
+    sl = slice(I.I0, I.I0 + I.WIN)
+    sk_sharp_512 = I.up240_t(s240_c)
+    sk_sharp = sk_sharp_512[:, sl, sl]
     g30 = sk_sharp + r0
 
-    # Two-sided realistic G2->30m coarse degradation (70% soft/HP-attenuated, 30% mild chattery overshoot), ZERO blur_s oracle leak!
+    # Two-sided realistic G2->30m coarse degradation (85% soft/HP-attenuated, 15% mild chattery overshoot), ZERO blur_s oracle leak!
     s240_b = s240_c.clone()
+    do_deg_c = torch.zeros(B, dtype=torch.bool)
     if blur_prob > 0.0:
         do_deg_c = torch.rand(B, generator=gen) < float(blur_prob)
         if skip_deg_mask is not None:
@@ -281,14 +284,14 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
             do_deg_c = do_deg_c & (~sm_c)
         if bool(do_deg_c.any()):
             u_m_c = torch.rand(B, generator=gen)
-            do_soft_c = do_deg_c & (u_m_c < 0.70)
-            do_chat_c = do_deg_c & (u_m_c >= 0.70)
+            do_soft_c = do_deg_c & (u_m_c < 0.85)
+            do_chat_c = do_deg_c & (u_m_c >= 0.85)
             if bool(do_soft_c.any()):
                 u_k_c = torch.rand(B, generator=gen)
                 do_bl_c = do_soft_c & (u_k_c < 0.55)
                 do_at_c = do_soft_c & (u_k_c >= 0.55)
                 if bool(do_bl_c.any()):
-                    buckets = (0.32, 0.40, 0.48, 0.56)
+                    buckets = (0.28, 0.36, 0.44)
                     b_idx_c = torch.randint(0, len(buckets), (B,), generator=gen)
                     for bi, sig in enumerate(buckets):
                         sel_c = do_bl_c & (b_idx_c == bi)
@@ -315,7 +318,6 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
     hp512 = sk512 - I.gauss_t(sk512, I.HP_CELLS)
     sc512 = meta["a0"] * torch.sqrt(I.gauss_t(hp512 ** 2, I.BAND_CELLS).clamp(min=I.S_FLOOR ** 2)) ** meta["beta"]
 
-    sl = slice(I.I0, I.I0 + I.WIN)
     sk_w = sk512[:, sl, sl]
     hp_w = hp512[:, sl, sl]
     sc_w = sc512[:, sl, sl]
@@ -327,20 +329,22 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
     # Water/coast mask from true uncentered elevation (s240_b + s_mean) (S2)
     wc = I.water_coast_mask_t(s240_b + s_mean)
 
-    # De-leaked per-tile amount centered by (is_lidar) (H4)
-    r_tile = torch.sqrt((tgt ** 2).mean((-2, -1)).clamp(min=I.S_FLOOR ** 2))
-    s_tile = torch.sqrt((sc_w ** 2).mean((-2, -1)).clamp(min=I.S_FLOOR ** 2))
+    # Clean intrinsic per-tile amount from UNBLURRED (r0, sc_sharp_w) centered by (is_lidar) — never leaks blur inflation!
+    hp_sharp_512 = sk_sharp_512 - I.gauss_t(sk_sharp_512, I.HP_CELLS)
+    sc_sharp_w = meta["a0"] * torch.sqrt(I.gauss_t(hp_sharp_512 ** 2, I.BAND_CELLS).clamp(min=I.S_FLOOR ** 2))[:, sl, sl] ** meta["beta"]
+    r_tile = torch.sqrt((r0 ** 2).mean((-2, -1)).clamp(min=I.S_FLOOR ** 2))
+    s_tile = torch.sqrt((sc_sharp_w ** 2).mean((-2, -1)).clamp(min=I.S_FLOOR ** 2))
     am_center = torch.where(is_lid > 0.5, float(meta["amount_mean_lid"]), float(meta["amount_mean_cop"]))
     am_raw = torch.log(r_tile / s_tile) - am_center
 
-    # Independent condition dropout
+    # Independent condition dropout (force keep_am=0 on degraded skeletons so uncond denoiser learns soft-handoff recovery!)
     def keep(p):
         return (torch.rand(B, generator=gen).to(dev, non_blocking=True) >= p).float()
 
     keep_all = keep(drop.get("all", 0.10))
     keep_hp = keep(drop.get("skel_hp", 0.15))
     keep_dr = keep(drop.get("drain", 0.20))
-    keep_am = keep(drop.get("amount", 0.40))
+    keep_am = keep(drop.get("amount", 0.40)) * (~do_deg_c.to(dev, non_blocking=True)).float()
     keep_cl = keep(drop.get("climate", 0.15))
     keep_fm = keep(drop.get("family", 0.15))
     keep_li = keep(drop.get("is_lidar", 0.20))
