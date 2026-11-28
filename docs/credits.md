@@ -4,55 +4,42 @@ Started from Pilgrim's `docs/project/credits.md` (AT85, 17 Oct 2026), scoped to 
 used in training or baked into shipped weights is recorded here with its licence and attribution notice.
 
 **Clean-to-sell rule (`AGENTS.md`):** Train only on data whose licence allows commercial use. No copied non-commercial
-code (EDM2, DMD2, IMM); no Terrain Diffusion code or weights; no MERIT DEM, WorldClim, or Japan GSI in Stage G.
+code (EDM2, DMD2, IMM); no Terrain Diffusion code or weights; **zero MERIT DEM, zero WorldClim, zero Japan GSI, zero ArcticDEM/REMA stereo, and zero Alaska IFSAR** across **all 5 stages** of our clean `yomi-terrain` stack.
 
 ## Stage G (`G1` 960 m & `G2` 240 m) — commercial-clean sources
 
 | Name | Provider | Licence | Used for | Ships | Notice |
 |---|---|---|---|---|---|
-| Copernicus DEM GLO-30 (WorldDEM-30) | ESA and Airbus Defence and Space (TanDEM-X data © DLR), under the EU's Copernicus programme; AWS `copernicus-dem-30m` | Copernicus WorldDEM-30 licence: free; reproduction, distribution, modification and combination allowed, commercial use included | G2 240 m (`cop240_global.tif`), G1 960 m (`cop960_global_v2.tif`, 4× area-averaged from `cop240_global.tif`), and `exam240` / `exam960` ground via Pilgrim's bare-earth mosaic (`lv30_mosaic.py` from bare-earth GLO-30 tiles) | Ships (derived) | **Mandatory**: N1 |
-| High Resolution Canopy Height Maps (CHM), global 0.00025° average | Meta and World Resources Institute (WRI), 2024; source imagery © 2016 Maxar | CC BY 4.0 (AWS Open Data registry) | Bare-earth adjustment subtracted from Copernicus GLO-30 before `cop240_global.tif` / `cop960_global_v2.tif` downsampling (`meta-canopy-curve-v1`) | Ships (derived) | **Mandatory** (CC BY 4.0): N2 (Meta/WRI line) |
+| Copernicus DEM GLO-30 (WorldDEM-30) + Water Body Mask (WBM) | ESA and Airbus Defence and Space (TanDEM-X data © DLR), under the EU's Copernicus programme; AWS `copernicus-dem-30m` | Copernicus WorldDEM-30 licence: free; reproduction, distribution, modification and combination allowed, commercial use included | G2 240 m (`cop240_global.tif`), G1 960 m (`cop960_global_v2.tif`, `cop120_global_dm.tif`, `cop120_wbm.tif` lake/coast masks), and `exam240` / `exam960` ground via bare-earth mosaic (`lv30_mosaic.py`) | Ships (derived) | **Mandatory**: N1 |
+| High Resolution Canopy Height Maps (CHM), global 0.00025° average | Meta and World Resources Institute (WRI), 2024; source imagery © 2016 Maxar | CC BY 4.0 (AWS Open Data registry) | Bare-earth adjustment subtracted from Copernicus GLO-30 before `cop240_global.tif` / `cop960_global_v2.tif` / `cop120_global_dm.tif` downsampling (`meta-canopy-curve-v1`) | Ships (derived) | **Mandatory** (CC BY 4.0): N2 (Meta/WRI line) |
 | ETOPO 2022 (60 arc-second surface global relief model) | NOAA NCEI | CC0 1.0 ("not subject to copyright protection in the United States"); NCEI asks for its citation | Ocean bathymetry and coastline join (`etopo_60s_surface.tif`) in G1/G2 training and `exam960`/`exam240` | Ships (derived) | N3 (requested, not mandatory) |
-| USGS 3DEP 1/3 arc-second (~10 m) DEM | U.S. Geological Survey, National Geospatial Program | Public domain; credit requested | Downsampled to 240 m LAEA as held-out bare-earth reference windows in `exam240` only | Offline (`exam240` reference) | N3 (requested) |
+| USGS 3DEP 1/3 arc-second (~10 m) & 1 m bare-earth LiDAR DEM | U.S. Geological Survey, National Geospatial Program | Public domain; credit requested | Downsampled to 240 m LAEA as bare-earth training & held-out reference windows in G2 (`pack_data.py`, `exam240`) | Ships (derived) | N3 (requested) |
+| National bare-earth LiDAR DTMs (Europe, Canada, New Zealand) | IGN France, NRCan, Kartverket, LINZ, IGN/CNIG, Gobierno de Navarra, GURS/ARSO, Province of Bolzano, Bayerische Vermessungsverwaltung, ČÚZK, swisstopo | Commercial-allowed open government / CC BY 4.0 / CC0 / Etalab 2.0 / OGL-Canada / swisstopo terms | Downsampled bare-earth 240 m G2 training windows (paired with Copernicus GLO-30) | Ships (derived) | **Mandatory**: N4, N12 |
 
 > **External evaluation reference only:** Terrain Diffusion's release / `fork240-models` and `skeleton-head-d8` in
 > Pilgrim (`build/tdrt/`) are read from Pilgrim's built artifacts solely as a held-out benchmark reference inside
-> `exam240` (`stage_g/fork240_ref.py`). Neither Terrain Diffusion code/weights nor WorldClim data enter Stage G's model,
+> `exam240` (`stage_g/fork240_ref.py`). Neither Terrain Diffusion code/weights nor WorldClim data enter any model,
 > training data, or shipping weights.
 
-## Inherited finer levels (`lv30-v2-karst`, `lv75-v2-karst`, `lv-walk-v2`)
+## Stage F (30 m, 7.5 m, and Walkable 2 m / 1 m / 0.5 m) — commercial-clean rebuilds
 
-Carried over from Pilgrim (`docs/project/credits.md`). These three trained levels currently remain in Pilgrim pending
-Stage G adoption and commercial-clearance review of flags **F1**, **F11**, and **F12** below. Stage G uses none of those
-flagged sources.
+All Stage F models (`lv30_v4_tight`, `lv75_v4_tight`, `lv_walk_v5_clean`) are trained **clean from Step 0** using `stage_f/hygiene.py`, permanently eliminating **F1 (WorldClim 2.1)**, **F11 (Japan GSI)**, **F12 (untracked scripts)**, **ArcticDEM/REMA stereo**, and **Alaska IFSAR** (`lat > 50, -170 <= lon <= -129`):
 
 | Name | Provider | Licence | Used for | Ships | Notice |
 |---|---|---|---|---|---|
-| Copernicus DEM GLO-30 (WorldDEM-30) | ESA / Airbus / DLR | Copernicus WorldDEM-30 licence (commercial use allowed) | `lv30-v2` 30 m conditioning and targets; karst fine-tune Asian windows (F12) | Ships (file and derived) | **Mandatory**: N1 |
-| USGS 3DEP 1 m lidar DEM | U.S. Geological Survey, National Geospatial Program | Public domain; credit requested | `lv-walk-v2` US sites, ~84% of `lv75-v2` windows, karst Puerto Rico replay | Ships (derived) | N3 (requested) |
-| swissALTI3D | Federal Office of Topography swisstopo | swisstopo free geodata terms (commercial use allowed; mandatory source reference) | `lv-walk-v2` 10 Alpine & Jura sites | Ships (derived) | **Mandatory**: N4 |
-| National lidar terrain models abroad (France & Réunion, Canada, Norway, New Zealand, Canary Islands, Slovenia, Spain, Navarra, Bolzano, Bavaria, Czechia) | IGN France (LiDAR HD); NRCan (HRDEM); Kartverket (NHM DTM); LINZ; IGN/CNIG (MDT05); Gobierno de Navarra; GURS/ARSO; Province of Bolzano; Bayerische Vermessungsverwaltung; ČÚZK | Etalab Open Licence 2.0 (IGN France); Open Government Licence – Canada (NRCan); CC0 1.0 (Bolzano); CC BY 4.0 (the rest) | ~16% of `lv75-v2` windows, `lv30-v2` lidar packs, `lv-walk-v2` | Ships (derived) | **Mandatory**: N12 |
-| GSI DEM5A (5 m lidar DTM) & 2 m Japan lidar | Geospatial Information Authority of Japan (GSI) | Government of Japan Standard Terms of Use 2.0; Survey Act procedure may apply **(uncertain)** | 77 tiles (~0.3%) in `lv75-v2`, `lv30-v2`, and karst replay; Japan 2 m shard in `lv-walk-v2` | Ships (derived) | N12; **flag F11** |
-| ESA WorldCover 2021 v200 | ESA; WorldCover consortium (VITO et al.) | CC BY 4.0 (mandatory acknowledgement & citation) | Farmland masks in `lv-walk-v2` training | Ships (derived) | **Mandatory**: N2 |
-| OpenStreetMap | OpenStreetMap contributors (OSMF) | ODbL 1.0 | Built-ground loss weights in `lv-walk-v2` training (private training weights only) | Ships (derived, masks only) | **Mandatory**: N6 (docs/credits) |
-| WorldClim 2.1 (bioclimatic, 10' and 30") | Fick and Hijmans, `worldclim.org` | **Non-commercial** without prior permission | Climate conditioning planes in `lv30-v2`, `lv75-v2`, `lv-walk-v2` | Ships (derived) | N5; **flag F1** |
+| Copernicus DEM GLO-30 (WorldDEM-30) | ESA / Airbus / DLR | Copernicus WorldDEM-30 licence (commercial use allowed) | 30 m conditioning & bare-earth-adjusted targets (`lv30_v4_tight`), coarse context in 7.5 m | Ships (derived) | **Mandatory**: N1 |
+| USGS 3DEP 1 m bare-earth LiDAR DEM (CONUS + Puerto Rico; zero Alaska IFSAR) | U.S. Geological Survey, National Geospatial Program | Public domain; credit requested | US sites in 30 m, 7.5 m (`~84%` of windows), and Walkable 2 m / 1 m / 0.5 m | Ships (derived) | N3 (requested) |
+| swissALTI3D | Federal Office of Topography swisstopo | swisstopo free geodata terms (commercial use allowed; mandatory source reference) | Alpine & Jura sites in 7.5 m and Walkable Detail | Ships (derived) | **Mandatory**: N4 |
+| National bare-earth LiDAR DTMs (France & Réunion, Canada, Norway, New Zealand, Canary Islands, Slovenia, Spain, Navarra, Bolzano, Bavaria, Czechia) | IGN France (LiDAR HD); NRCan (HRDEM); Kartverket (NHM DTM); LINZ; IGN/CNIG (MDT05); Gobierno de Navarra; GURS/ARSO; Province of Bolzano; Bayerische Vermessungsverwaltung; ČÚZK | Etalab Open Licence 2.0 (IGN France); Open Government Licence – Canada (NRCan); CC0 1.0 (Bolzano); CC BY 4.0 (the rest) | Non-US bare-earth windows across 30 m, 7.5 m, and Walkable Detail | Ships (derived) | **Mandatory**: N12 |
+| ESA WorldCover 2021 v200 | ESA; WorldCover consortium (VITO et al.) | CC BY 4.0 (mandatory acknowledgement & citation) | Farmland masks in Walkable Detail training | Ships (derived) | **Mandatory**: N2 |
+| OpenStreetMap | OpenStreetMap contributors (OSMF) | ODbL 1.0 | Built-ground loss masks in Walkable Detail training (private training weights only) | Ships (derived, masks only) | **Mandatory**: N6 (docs/credits) |
 
-## Commercial-readiness flags (inherited finer levels only)
+## Commercial-readiness audit status (ALL FLAGS RESOLVED)
 
-- **F1, WorldClim 2.1 is non-commercial.** `worldclim.org` bars commercial use without prior permission. All three
-  inherited `LevelUNet-v2` levels received WorldClim planes during training (`with_climate`). Measuring them with vs
-  without climate (`23 Nov` in Pilgrim) shifts ground by 4–14% of a seed change and roughness by <1%. Commercial shipping
-  requires either WorldClim's written permission (`info@worldclim.org`) or retraining those finer levels without WorldClim
-  (as Stage G already does).
-- **F11, Japan GSI tiles.** 77 GSI DEM5A tiles (~0.3% of `lv75-v2`) and the Japan 2 m shard in `lv-walk-v2` carry a
-  potential Japanese Survey Act approval requirement. Ask GSI or retrain those levels without Japan tiles before commercial
-  release.
-- **F12, karst fine-tune scripts outside git.** `lv30-v2-karst` and `lv75-v2-karst` were fine-tuned by scripts kept
-  outside git in Pilgrim (`build/karst-packs/`). Retain provenance before commercial release or fold cleanly into our own
-  open training pipeline.
-
-> Stage G (`G1` & `G2`) avoids **F1**, **F11**, and **F12** completely by training strictly on bare-earth Copernicus GLO-30 + Meta
-> CHM curve + NOAA ETOPO 2022 60s with zero climate inputs and zero Japan GSI or MERIT data.
+- **F1 (WorldClim 2.1) — ELIMINATED:** Climate channels `cv[2:6]` are strictly zeroed (`with_climate: 0`) across all 5 stages from Step 0.
+- **F11 (Japan GSI DEM5A / 2 m) — ELIMINATED:** Blocked by `stage_f/hygiene.py` (`BANNED_RE`) at both pack and shard-load time; verified `0` Japan windows in live training shards.
+- **F12 (Untracked karst scripts) — ELIMINATED:** All karst & scarce-landform pools are loaded directly inside version-controlled `stage_f/` and `stage_g/` trainers.
+- **Satellite Stereo (ArcticDEM / REMA) & Alaska IFSAR — ELIMINATED:** Blocked by `stage_f/hygiene.py` (`BANNED_RE` + `lat > 50, -170 <= lon <= -129` + fail-closed Alaska name guard); verified `0` Alaska/stereo windows in live training shards.
 
 ## Notices, ready to paste
 
@@ -78,27 +65,22 @@ NOAA National Centers for Environmental Information. 2022: ETOPO 2022 60 Arc-Sec
 Map services and data available from U.S. Geological Survey, National Geospatial Program.
 ```
 
-### N4. swisstopo (mandatory source reference, inherited `lv-walk-v2`)
+### N4. swisstopo (mandatory source reference, Walkable Detail & 7.5 m)
 
 ```
 ©swisstopo
 ```
 
-### N5. WorldClim (inherited finer levels only; flag F1)
-
-```
-Fick, S.E. and R.J. Hijmans, 2017. WorldClim 2: new 1km spatial resolution climate surfaces for global land areas. International Journal of Climatology 37 (12): 4302-4315.
-```
-
-### N6. OpenStreetMap (ODbL, inherited `lv-walk-v2` loss masks)
+### N6. OpenStreetMap (ODbL, Walkable Detail private training loss masks only)
 
 ```
 © OpenStreetMap contributors. Available under the Open Database License: https://www.openstreetmap.org/copyright
 ```
 
-### N12. National lidar terrain models abroad & GSI (inherited finer levels only)
+### N12. National bare-earth lidar terrain models abroad (commercial-allowed open licences)
 
 Credits required by each provider before commercial distribution: IGN France (LiDAR HD, Etalab Open Licence 2.0),
-Natural Resources Canada (HRDEM, Open Government Licence – Canada), Kartverket (NHM DTM), LINZ (Toitū Te Whenua Land
-Information New Zealand), IGN/CNIG (MDT05), Gobierno de Navarra, GURS/ARSO, Bayerische Vermessungsverwaltung, ČÚZK,
-and GSI (subject to F11 clearance). Province of Bolzano is CC0 1.0.
+Natural Resources Canada (HRDEM, Open Government Licence – Canada), Kartverket (NHM DTM, CC BY 4.0), LINZ (Toitū Te
+Whenua Land Information New Zealand, CC BY 4.0), IGN/CNIG (MDT05, CC BY 4.0), Gobierno de Navarra (CC BY 4.0),
+GURS/ARSO (CC BY 4.0), Bayerische Vermessungsverwaltung (CC BY 4.0), ČÚZK (CC BY 4.0). Province of Bolzano is CC0 1.0.
+*(Japan GSI DEM5A and WorldClim 2.1 are permanently excluded from all `yomi-terrain` stages.)*
