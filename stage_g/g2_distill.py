@@ -369,12 +369,14 @@ def _sample_student_train(run_s: torch.nn.Module, y_shape: tuple, csp: torch.Ten
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
                 x0_1 = N.denoise_g2(run_s, x_init, s_max, csp, cv).float()
         x_mid = x0_1.detach() + float(sigma_mid) * z2
+    else:
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
-            x_gen = N.denoise_g2(run_s, x_mid, s_mid, csp, cv).float()
-        return x_gen, x_mid, s_mid
-    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
-        x_gen = N.denoise_g2(run_s, x_init, s_max, csp, cv).float()
-    return x_gen, x_init, s_max
+            x0_1 = N.denoise_g2(run_s, x_init, s_max, csp, cv).float()
+        x_mid = x0_1 + float(sigma_mid) * z2
+    use_amp2 = bool(amp and dev.type == "cuda" and float(sigma_mid) >= 0.25)
+    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp2):
+        x_gen = N.denoise_g2(run_s, x_mid, s_mid, csp, cv).float()
+    return x_gen, x_mid, s_mid
 
 
 def distill(args):
@@ -500,6 +502,10 @@ def distill(args):
         opt_g.load_state_dict(ck["opt_g"])
         opt_fake.load_state_dict(ck["opt_fake"])
         opt_disc.load_state_dict(ck["opt_disc"])
+        for pg in opt_ect.param_groups: pg["lr"] = args.lr_ect
+        for pg in opt_g.param_groups: pg["lr"] = args.lr_g
+        for pg in opt_fake.param_groups: pg["lr"] = args.lr_fake
+        for pg in opt_disc.param_groups: pg["lr"] = args.lr_disc
         ect_done = int(ck["ect_done"])
         d_warm_done = int(ck["d_warm_done"])
         g_done = int(ck["g_done"])
@@ -788,7 +794,7 @@ def distill(args):
         save_ckpt(wait_sync=True)
         return
 
-    hist: dict[str, list[float]] = {k: [] for k in ("dmd", "gan", "anc", "spec", "nyq", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce", "ms")}
+    hist: dict[str, list[float]] = {k: [] for k in ("dmd", "gan", "anc", "spec", "nyq", "flat", "oc", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce", "ms")}
     nan_streak_b = 0
     while g_done < args.g_steps:
         if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
@@ -796,7 +802,7 @@ def distill(args):
             break
 
         t0 = time.perf_counter()
-        use_step2 = (args.student_steps >= 2) and (g_done % 4 != 3)
+        use_step2 = (args.student_steps >= 2)
         last_d = {}
         for _ in range(args.ttur):
             last_d = _d_step(use_step2=use_step2)
@@ -813,7 +819,7 @@ def distill(args):
         s_max = torch.full((bs,), N.SMAX, device=dev)
         x_gen, x_in_anc, sig_anc = _sample_student_train(
             run_s, y.shape, csp, cv, gen_b, dev, args.amp,
-            student_steps=(2 if use_step2 else 1), sigma_mid=args.sigma_mid, detach_first=True,
+            student_steps=(2 if use_step2 else 1), sigma_mid=args.sigma_mid, detach_first=args.detach_first,
         )
 
         # 1) DMD2 weighted by decoupled JS f-distill w_JS (Split-FP32 <0.25 down to sigma=0.10)
@@ -854,11 +860,43 @@ def distill(args):
                 x_anc = N.denoise_g2(run_anc, x_in_anc, sig_anc, csp, cv).float()
         loss_anc = ((torch.sqrt((x_gen - x_anc).pow(2) + 0.03 ** 2) - 0.03) * mask).sum() / mask.sum().clamp(min=1.0)
 
-        # 4) 6-band spectral + Nyquist sharpness + lake flatness + minpool soft-sink + overlap consistency
+        # 4) 6-band spectral + Nyquist sharpness + lake flatness + minpool soft-sink + flat/ocean guards + overlap consistency
         l_spec = O.spectral_6band_loss(h_gen, b["h"], b["sea"])
         l_nyq = O.nyquist_sharpness_loss(h_gen, b["h"], b["sea"])
         l_lake = O.lake_flatness_loss(h_gen, b["lake"], b["lake_told"])
         l_sink = O.minpool_soft_sink_loss(h_gen, b["h"], b["sc"], b["sea"], b["is_karst"])
+        h_true = b["h"]
+        l_flat = h_gen.new_zeros(())
+        if args.w_flat > 0.0:
+            gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
+            gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
+            sl_t = 0.5 * torch.hypot(gx_t, gy_t)
+            lap_p = (h_gen[:, :-2, 1:-1] + h_gen[:, 2:, 1:-1] + h_gen[:, 1:-1, :-2] + h_gen[:, 1:-1, 2:] - 4.0 * h_gen[:, 1:-1, 1:-1]).abs()
+            lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
+            land_in = (b["sea"][:, 1:-1, 1:-1] < 0.25).float()
+            flat_m = (sl_t < (G.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 4.5).float() * land_in
+            f_cnt = flat_m.sum(dim=(1, 2))
+            has_f = (f_cnt >= 16.0).float()
+            if float(has_f.sum()) > 0.0:
+                f_den = torch.nn.functional.avg_pool2d(flat_m[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=1e-4)
+                lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
+                lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
+                per_f = ((torch.log(lp7 + 0.05) - torch.log(lt7 + 0.05)).pow(2) * flat_m).sum(dim=(1, 2)) / f_cnt.clamp(min=16.0)
+                l_flat = (per_f * has_f).sum() / float(bs)
+        l_ocean = h_gen.new_zeros(())
+        if args.w_ocean > 0.0:
+            oc_m = (b["sea"][:, 1:-1, 1:-1] > 0.55).float()
+            o_cnt = oc_m.sum(dim=(1, 2))
+            has_o = (o_cnt >= 16.0).float()
+            if float(has_o.sum()) > 0.0:
+                lap_p_o = h_gen[:, :-2, 1:-1] + h_gen[:, 2:, 1:-1] + h_gen[:, 1:-1, :-2] + h_gen[:, 1:-1, 2:] - 4.0 * h_gen[:, 1:-1, 1:-1]
+                lap_t_o = h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]
+                hp_p_o = (h_gen - G.gauss_t(h_gen, 1.0))[:, 1:-1, 1:-1]
+                hp_t_o = (h_true - G.gauss_t(h_true, 1.0))[:, 1:-1, 1:-1]
+                sc_oc = b["sc"][:, 1:-1, 1:-1].clamp(1.0, 10.0)
+                err_o = ((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)
+                per_o = (err_o * oc_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0)
+                l_ocean = (per_o * has_o).sum() / float(bs)
         l_ov = h_gen.new_zeros(())
         if g_done % 4 == 0:
             max_sh = min(28, G.PAD_MARGIN)
@@ -891,7 +929,7 @@ def distill(args):
             l_ov = O.overlap_consistency_loss(ha, hb, dy_s, dx_s, halo=G.HALO) / 50.0
 
         gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
-        loss_phys = 0.22 * l_spec + 0.28 * l_nyq + 0.15 * l_lake + 0.08 * l_sink + 0.05 * l_ov
+        loss_phys = 0.22 * l_spec + 0.28 * l_nyq + 0.15 * l_lake + 0.08 * l_sink + float(args.w_flat) * l_flat + float(args.w_ocean) * l_ocean + 0.05 * l_ov
         loss_g = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + loss_phys
         if not torch.isfinite(loss_g):
             nan_streak_b += 1
@@ -921,6 +959,8 @@ def distill(args):
         hist["anc"].append(float(loss_anc.detach()))
         hist["spec"].append(float(l_spec.detach()))
         hist["nyq"].append(float(l_nyq.detach()))
+        hist["flat"].append(float(l_flat.detach()))
+        hist["oc"].append(float(l_ocean.detach()))
         hist["ov"].append(float(l_ov.detach()))
         hist["wjs_std"].append(float(w_js.std()))
         for k in ("f_loss", "d_r3", "d_dem", "d_bce"):
@@ -931,7 +971,7 @@ def distill(args):
             vram = round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev.type == "cuda" else 0.0
             rec = {
                 "phase": "phase_b", "g_step": g_done,
-                **{k: round(float(np.mean(hist[k])), 4) for k in ("dmd", "gan", "anc", "spec", "nyq", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce")},
+                **{k: round(float(np.mean(hist[k])), 4) for k in ("dmd", "gan", "anc", "spec", "nyq", "flat", "oc", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce")},
                 "ms_gstep": round(float(np.median(hist["ms"])), 1),
                 "vram_gb": vram, "elapsed_min": round((time.time() - t_global) / 60.0, 2),
             }
@@ -976,6 +1016,7 @@ def main():
     ap.add_argument("--sync-dir", default="")
     ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
     ap.add_argument("--sigma-mid", type=float, default=N.SIGMA_MID_2STEP)
+    ap.add_argument("--detach-first", action="store_true", help="Detach Step-1 in 2-step mode (default: end-to-end backprop)")
     ap.add_argument("--ect-steps", type=int, default=3000)
     ap.add_argument("--bs-ect", type=int, default=32)
     ap.add_argument("--d-warmup", type=int, default=200)
@@ -988,6 +1029,8 @@ def main():
     ap.add_argument("--lr-disc", type=float, default=2e-4)
     ap.add_argument("--w-gan", type=float, default=0.045)
     ap.add_argument("--w-anc", type=float, default=0.02)
+    ap.add_argument("--w-flat", type=float, default=0.12)
+    ap.add_argument("--w-ocean", type=float, default=0.20)
     ap.add_argument("--family-share", type=float, default=0.65)
     ap.add_argument("--blur-prob", type=float, default=0.30)
     ap.add_argument("--log-every", type=int, default=50)
