@@ -95,7 +95,7 @@ python3 -u stage_g/g1_train.py \
   --speed compile --amp
 ```
 
-### 4.2 Mid-Scale Terrain (1 km → 240 m) — Blackwell G4 (96 GB)
+### 4.2 Mid-Scale Terrain (1 km → 240 m) — Blackwell G4 (96 GB), A100-80GB, or A100-40GB (`--bs-256 32 --grad-accum 2` for exact effective batch 64)
 ```bash
 python3 -u stage_g/g2_train.py \
   --pack /content/g2_shards_v3 \
