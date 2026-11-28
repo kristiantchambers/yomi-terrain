@@ -269,7 +269,7 @@ def fit_scale(packs, rng, n=1500):
 
 
 def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount_noise, gen,
-                       return_sc=False, coarse_deg_prob=0.45, skip_deg_mask=None):
+                       return_sc=False, coarse_deg_prob=0.30, skip_deg_mask=None):
     """Fully vectorized GPU assembly with two-sided lv30 coarse degradation (soft + chattery) against clean h75."""
     dev = res.device
     B = res.shape[0]
@@ -294,7 +294,7 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
                 do_bl_c = do_soft_c & (u_k_c < 0.55)
                 do_at_c = do_soft_c & (u_k_c >= 0.55)
                 if bool(do_bl_c.any()):
-                    buckets = (0.20, 0.35, 0.55, 0.75)
+                    buckets = (0.15, 0.25, 0.40, 0.55)
                     b_idx_c = torch.randint(0, len(buckets), (B,), generator=gen)
                     for bi, sig in enumerate(buckets):
                         sel_c = do_bl_c & (b_idx_c == bi)
@@ -305,7 +305,7 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
                     n_at = int(do_at_c.sum())
                     sel_at = torch.nonzero(do_at_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
                     c_low = LI.gauss_t(c30[sel_at], 1.2)
-                    g = (0.60 + 0.28 * torch.rand((n_at, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                    g = (0.68 + 0.22 * torch.rand((n_at, 1, 1), generator=gen)).to(dev, non_blocking=True)
                     c_in[sel_at] = c_low + g * (c30[sel_at] - c_low)
             if bool(do_chat_c.any()):
                 n_ch = int(do_chat_c.sum())

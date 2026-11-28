@@ -455,10 +455,10 @@ def main():
                 r_in[idx_syn_g] = (cop_real[idx_syn_g] + r[idx_syn_g]) - cop_syn
                 is_syn = do_syn_c.to(dev, non_blocking=True)
 
-        # Skip coarse blur ONLY on synthetic rows via per-row mask (keep full coarse_deg_prob=0.45 on real rows!)
+        # Skip coarse blur ONLY on synthetic rows via per-row mask (aligned with level_train.py coarse_deg_prob=0.30!)
         y, cond_sp, cond_vec = LT.assemble_gpu_batch(
             r_in, c30_in, ar_in, bd, cv, meta, H, drop, 0.12, gen,
-            coarse_deg_prob=0.45, skip_deg_mask=do_syn_c,
+            coarse_deg_prob=0.30, skip_deg_mask=do_syn_c,
         )
         return y, cond_sp, cond_vec, is_syn, h_real_clean
 
