@@ -349,23 +349,20 @@ def lake_flatness_loss(h_gen: torch.Tensor, lake_mask: torch.Tensor, lake_told: 
 
 def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: torch.Tensor,
                            sea_mask: torch.Tensor, is_karst: torch.Tensor | None = None) -> torch.Tensor:
-    """Scale-normalized excess soft-sink across 1x/2x/4x/8x thalweg min-pools on non-karst dry land.
-    Clamps sc_eff in [1, 6] so steep above-60 mountains get strong gradient; applies 3x3 real-sink
-    tolerance only at fine scales k in (1, 2) and exact 1x1 comparison at coarse valley scales k in (4, 8)."""
+    """Scale-normalized excess soft-sink across 2x/4x/8x macro thalweg min-pools on non-karst dry land.
+    Drops k=1 so Nyquist rock peaks/karst towers/buttes are never damped, clamps sc_eff in [1, 12] so steep
+    mountains aren't over-amplified, and uses 3x3 real-sink tolerance at k=2 with exact 1x1 at k in (4, 8)."""
     hg, hr = h_gen.float(), h_real.float().detach()
-    sc = sc_eff.float().clamp(1.0, 6.0)
+    sc = sc_eff.float().clamp(1.0, 12.0)
     land = (sea_mask.float() < 0.10).float()
     if is_karst is not None:
         land = land * (1.0 - is_karst.float().view(-1, 1, 1))
     tot = hg.new_zeros(())
-    for k in (1, 2, 4, 8):
-        if k == 1:
-            g_k, r_k, l_k, s_k = hg, hr, land, sc
-        else:
-            g_k = -F.max_pool2d(-hg[:, None], kernel_size=k, stride=k)[:, 0]
-            r_k = -F.max_pool2d(-hr[:, None], kernel_size=k, stride=k)[:, 0]
-            l_k = -F.max_pool2d(-land[:, None], kernel_size=k, stride=k)[:, 0]
-            s_k = F.avg_pool2d(sc[:, None], kernel_size=k, stride=k)[:, 0].clamp(1.0, 6.0)
+    for k in (2, 4, 8):
+        g_k = -F.max_pool2d(-hg[:, None], kernel_size=k, stride=k)[:, 0]
+        r_k = -F.max_pool2d(-hr[:, None], kernel_size=k, stride=k)[:, 0]
+        l_k = -F.max_pool2d(-land[:, None], kernel_size=k, stride=k)[:, 0]
+        s_k = F.avg_pool2d(sc[:, None], kernel_size=k, stride=k)[:, 0].clamp(1.0, 12.0)
         # 8-neighbor minimum via 3x3 min-pool with center masked out
         def _ss(x):
             p = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
@@ -381,7 +378,7 @@ def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: to
         sl = slice(1, -1)
         m = l_k[:, sl, sl]
         tot = tot + (excess[:, sl, sl] * m).sum() / m.sum().clamp(min=16.0)
-    return tot / 4.0
+    return tot / 3.0
 
 
 def sample_split_sigma(

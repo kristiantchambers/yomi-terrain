@@ -51,7 +51,7 @@ Run all 6 checks before starting a fresh teacher run:
 - [ ] **Loss Sanity Check:**
   - **Stage F:** Pure Tweedie MSE (`--struct-w 0.0`). Never enable unsigned `|lap|`/`|grad|` penalties (they hallucinate flat-ground grain) or L1 losses (they dull peaks).
   - **Stage G:** Pure EDM2 MSE + strictly tapered physical guards (normalized per-sample over `bs`, `+ 1e-8` inside `sqrt()`):
-    - Multi-scale 4-scale `(1, 2, 4, 8)` `minpool_soft_sink_loss` (`sc_eff` clamped `[1, 6]`, 3×3 tolerance at `k <= 2`, exact `1×1` at `k in (4, 8)`, tapered below `sigma < 0.50` where valley pits lock in): `--sink-w 0.08` (1 km) / `0.25` (240 m).
+    - Macro 3-scale `(2, 4, 8)` `minpool_soft_sink_loss` (drops `k=1` so Nyquist peaks/karst/buttes aren't damped; `sc_eff` clamped `[1, 12]`, 3×3 tolerance at `k=2`, exact `1×1` at `k in (4, 8)`, tapered below `sigma < 0.50`): `--sink-w 0.08` (both 1 km and 240 m).
     - Strictly `<2°` & `lap_t < 4.5` masked 7×7 flat RMS Laplacian (`+ 0.05` log floor, tapered strictly below `sigma < 0.08` so rolling flats are never over-smoothed): `--flat-w 0.025`.
     - World Builder 1 km ocean quietness (`sc_norm.clamp(1, 20)`-scaled, tapered `< 0.15`): `--ocean-w 0.05`.
 - [ ] **Hygiene & Held-Out Check:** Confirm `stage_f/hygiene.py` drops banned prefixes and Alaska IFSAR (`lat > 50, -170 <= lon <= -129`) across both `lonlat` and `(lon, lat)` schemas, and `lv30_inputs.py` loads all 220 held-out boxes.
@@ -64,7 +64,7 @@ Run all 6 checks before starting a fresh teacher run:
 | Stage | Module | Margin (`PAD_MARGIN` / `I0`) | `HP_CELLS` (`4σ`) | `BAND_CELLS` (`4σ`) | Reach Check (`<= Margin`) | Special Invariants |
 |---|---|---:|---:|---:|---|---|
 | **World Builder (1 km)** | `stage_g/g1_geometry.py` | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32`; `AMAP=8.0` (`4σ=32 <= 32`) | Wide `4.0/4.0` Voronoi scale floor (`sketch_s > 0`), `keep_hp=0` if `sketch_s>=0.45`, `amap * (1 - oc64)`, `>55N` shelf sea-mask repair |
-| **Mid-Scale (240 m)** | `stage_g/g2_train.py` CLI (`--hp-cells 2.0 --band-cells 2.5`) | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32` | `3×` table mountains sampling boost, 4-scale `(1,2,4,8)` sink guard, `<2°` masked flat RMS |
+| **Mid-Scale (240 m)** | `stage_g/g2_train.py` CLI (`--hp-cells 2.0 --band-cells 2.5`) | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32` | `3×` boost on `table_mountains`/`karst`/`karst_plateau`/`granite_domes`/`volcanic_highlands`, macro `(2,4,8)` sink guard (`sink_w=0.08`, `clamp[1,12]`), `<2°` masked flat RMS (`0.025`) |
 | **30 m Terrain** | `stage_f/lv30_inputs.py` | `128` px | `8.0` (`32`) | `7.0` (`28`) | `32 + 28 = 60 <= 128` | `220` held-out boxes (`boxes` + `half_km`), two-sided `s240` coarse degradation (`60%` soft / `40%` chatter), `blur_plane = 0`, 15% scarce karst/pillar pool |
 | **7.5 m Terrain** | `stage_f/level_inputs.py` | `64` px (`MARGIN7`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | Direct `tgt = res`, `fit()` `(sv>0.05)&(rv>0.015)`, feathered bare-earth margin, `beds()` `cnt>=16`, `coarse_deg_prob=0.45` (soft `0.20–0.75`, atten `0.60–0.88`), `stride=192` + `tent(256)` draw, normalized `label`, `rim_w=1.0`, `amount_mean` preserved |
 | **Walkable Detail (2/1/0.5 m)** | `stage_f/lv_walk_inputs.py` | `64` px (`I0`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | `256×256` strata beds via 128-bin GPU 1D LUT (`max_err < 0.001`), two-sided Pass-1 degradation on `42%` of `dx < 1.5`, `BLUR_BUCKETS <= 0.45`, `cop0` DC-centered in both train & exam |
@@ -103,10 +103,10 @@ python3 -u stage_g/g2_train.py \
   --out /content/g2_v3_teacher_out \
   --sync-dir gdrive:yomi-terrain/g2/v3_fresh/teacher \
   --steps-256 100000 --bs-256 64 --adam-lr 0.0002 --warmup 2000 --lr-ref 20000 \
-  --guide-steps 20000,45000,55000 \
+  --guide-steps 20000,45000,55000,75000 \
   --family-share 0.75 --paired-share 0.20 \
   --hp-cells 2.0 --band-cells 2.5 --blur-prob 0.30 \
-  --fine-sigma-prob 0.20 --sink-w 0.25 --flat-w 0.025 \
+  --fine-sigma-prob 0.20 --sink-w 0.08 --flat-w 0.025 \
   --log-every 100 --val-every 2500 --save-every 2500 \
   --exam-every 10000 --exam-steps 20 --workers 16 --max-minutes 300.0 \
   --speed compile --amp
