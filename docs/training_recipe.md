@@ -79,7 +79,7 @@ Run all 6 checks before starting a fresh teacher run:
 - **Optimizer & Schedule:** `lr = 2e-4` (240 m & Stage F) / `2.8e-4` (World Builder 1 km default), `warmup = 2000`, EDM2 inverse-sqrt `--lr-ref 20000` (independent of `--steps`, so any run can safely extend to `100,000+` via `--resume` with zero LR discontinuity), `weight_decay = 0.0`, `unc` grad clip + `isfinite(gn)` guard.
 - **Exam & Checkpointing:** `--exam-every 10000` (full held-out exam — NEVER `--exam-quick`), Stage F `--exam-steps 36`, Stage G `--exam-steps 20`, Drive sync every `2,000–2,500` steps, keep milestone/guide snapshots from the **same clean run**.
 
-### 4.1 World Builder (4 km → 1 km) — Blackwell G4 (96 GB)
+### 4.1 World Builder (4 km → 1 km) — Blackwell G4 (96 GB) or A100-40GB (`--bs-256 32 --grad-accum 2` for exact effective batch 64)
 ```bash
 python3 -u stage_g/g1_train.py \
   --pack /content/g1_pack_v2 \
