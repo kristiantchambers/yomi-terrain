@@ -96,10 +96,12 @@ def excluded_from_g1_training(lat: float, lon: float, buffer_km: float = HELD_BU
     return G.excluded_from_training(lat, lon, buffer_km=buffer_km)
 
 
-def excluded_from_g1_v2_training(lat: float, lon: float, azimuth_deg: float = 0.0, margin_km: float = 0.0) -> bool:
-    """Target-only rotated-footprint exclusion (256x256 @ 960 m = 122.88 km half-side, 0 leaks across all 11 HELD_BLOCKS)."""
+def excluded_from_g1_v2_training(lat: float, lon: float, azimuth_deg: float = 0.0, margin_km: float = 0.0,
+                                 half_side_km: float | None = None) -> bool:
+    """Padded rotated-footprint exclusion (320x320 @ 960 m = 153.60 km half-side, 0 padded leaks across HELD_BLOCKS)."""
+    hs = (0.5 * PAD_WIN * DX / 1000.0) if half_side_km is None else float(half_side_km)
     return G.footprint_excluded_from_training(
-        lat, lon, half_side_km=0.5 * WIN * DX / 1000.0, azimuth_deg=azimuth_deg, margin_km=margin_km,
+        lat, lon, half_side_km=hs, azimuth_deg=azimuth_deg, margin_km=margin_km,
     )
 
 
@@ -389,8 +391,8 @@ def build_cond_sp_t(
     kd = _b(keep_dr)
     drain = drain_norm.float() * kd
     sketch_plane = _b(sketch_s)
-    amap = _b(amount_map).clamp(-2.5, 2.5) * _b(keep_amap)
     oc = ocean_mask.float().clamp(0.0, 1.0)
+    amap = _b(amount_map).clamp(-2.5, 2.5) * (1.0 - oc) * _b(keep_amap)
     chans = [u_plan, plan_hp, log_scale, drain, kd, sketch_plane, amap, oc]
     if v2_channels:
         kl = _b(keep_lake) if lake_mask is not None else torch.zeros_like(oc)

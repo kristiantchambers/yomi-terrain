@@ -197,8 +197,7 @@ def draw_window(net, meta, s240, area240, fam, clim, steps, dev, seed=11,
     s_mean = s240_b.mean((-2, -1), keepdim=True)
     skel512 = I.up240_t(s240_b - s_mean)
     hp512 = skel512 - I.gauss_t(skel512, meta["hp_cells"])
-    sc_raw = meta["a0"] * torch.sqrt(I.gauss_t(hp512 ** 2, meta["band_cells"]).clamp(min=meta["s_floor"] ** 2)) ** meta["beta"]
-    sc512 = I.scale_eff(sc_raw, blur_s, meta.get("blur_c1", 0.0), meta.get("blur_c2", 0.0))
+    sc512 = meta["a0"] * torch.sqrt(I.gauss_t(hp512 ** 2, meta["band_cells"]).clamp(min=meta["s_floor"] ** 2)) ** meta["beta"]
 
     sl = slice(I.I0, I.I0 + I.WIN)
     skel_w = skel512[:, sl, sl]
@@ -211,7 +210,7 @@ def draw_window(net, meta, s240, area240, fam, clim, steps, dev, seed=11,
     dr_w = dr512[:, sl, sl]
 
     ones = torch.ones_like(skel_w)
-    blur_map = torch.full_like(skel_w, float(blur_s))
+    blur_map = torch.zeros_like(skel_w)  # zeroed (matches lv30_train.py; zero blur_s oracle leak!)
     wc_w = I.water_coast_mask_t(s240_b)
 
     skel_div = float(meta.get("skel_div", I.SKEL_DIV))

@@ -9,14 +9,51 @@ Enforces AGENTS.md & Blueprint v3.2 rules:
 """
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 from pathlib import Path
 
 BANNED_RE = re.compile(
-    r"(?:^|[-_/])(?:jp[a-z0-9]*|gsi[a-z0-9]*|arc[a-z0-9]*|ant[a-z0-9]*|rema|arcticdem|ak_ifsar|ifsar)",
+    r"(?:^|[-_/])(?:jp[a-z0-9]*|japan[a-z0-9]*|gsi[a-z0-9]*|arc[a-z0-9]*|ant[a-z0-9]*|rema|arcticdem|ak_ifsar|ifsar)",
     re.IGNORECASE,
 )
+_ALASKA_NAME_RE = re.compile(r"(?:^|[-_/])(?:ak|alaska)(?:[-_/0-9]|$)", re.IGNORECASE)
+_HELD_BOXES_CACHE: list[tuple[float, float, float]] | None = None
+
+
+def load_held_boxes() -> list[tuple[float, float, float]]:
+    """Load all (lat, lon, half_km) boxes from stage_f/held_out_ground.json."""
+    global _HELD_BOXES_CACHE
+    if _HELD_BOXES_CACHE is not None:
+        return _HELD_BOXES_CACHE
+    p = Path(__file__).resolve().parent / "held_out_ground.json"
+    out: list[tuple[float, float, float]] = []
+    if p.is_file():
+        data = json.loads(p.read_text())
+        for b in data.get("boxes", []):
+            la, lo = b.get("lat"), b.get("lon")
+            if la is not None and lo is not None:
+                out.append((float(la), float(lo), float(b.get("half_km", 1.0))))
+    _HELD_BOXES_CACHE = out
+    return out
+
+
+def in_held_boxes(lat: float | None, lon: float | None, pad_km: float = 1.5) -> bool:
+    """Return True if (lat, lon) overlaps any held-out box in held_out_ground.json."""
+    if lat is None or lon is None:
+        return False
+    try:
+        la, lo = float(lat), float(lon)
+    except Exception:
+        return False
+    for bla, blo, hkm in load_held_boxes():
+        dlat = abs(la - bla) * 111.0
+        dlon = abs(lo - blo) * 111.0 * max(0.1, math.cos(math.radians(bla)))
+        if dlat <= hkm + pad_km and dlon <= hkm + pad_km:
+            return True
+    return False
 
 
 def is_clean_name(name: str, lat: float | None = None, lon: float | None = None) -> bool:
@@ -31,6 +68,8 @@ def is_clean_name(name: str, lat: float | None = None, lon: float | None = None)
                 return False
         except Exception:
             pass
+    elif _ALASKA_NAME_RE.search(s):
+        return False  # fail closed if an Alaska-named tile lacks coordinates
     return True
 
 

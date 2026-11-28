@@ -73,8 +73,11 @@ class Packs30:
             il = np.zeros(N, dtype=np.float32)
             for k, m in enumerate(meta):
                 ll = m.get("lonlat")
-                lo, la = (ll[0], ll[1]) if (isinstance(ll, (list, tuple)) and len(ll) >= 2) else (None, None)
-                if not HYG.is_clean_name(m.get("name", ""), lat=la, lon=lo):
+                if isinstance(ll, (list, tuple)) and len(ll) >= 2:
+                    lo, la = ll[0], ll[1]
+                else:
+                    lo, la = m.get("lon"), m.get("lat")
+                if not HYG.is_clean_name(m.get("name", ""), lat=la, lon=lo) or HYG.in_held_boxes(la, lo, pad_km=2.0):
                     dropped_wins += 1
                     continue
                 fam = I.norm_family(m.get("family", ""))
@@ -427,6 +430,8 @@ def main():
     blocks = tuple(int(v) for v in a.blocks.split(","))
     attn_levels = tuple(int(v) for v in a.attn_levels.split(",")) if a.attn_levels else None
 
+    if a.resume and a.push:
+        LT.pull_resume_ckpt(a.push, out)
     meta_f = out / "meta.json"
     if a.resume and meta_f.exists():
         meta = json.loads(meta_f.read_text())

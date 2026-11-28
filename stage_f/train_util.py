@@ -179,6 +179,8 @@ class PowerEma:
 
     @torch.no_grad()
     def update(self, net, step):
+        if step <= 0:
+            return
         beta = (1 - 1 / step) ** (self.gamma + 1)
         mine, theirs = list(self.net.parameters()), [p.detach() for p in net.parameters()]
         if mine and all(e.device == q.device and e.dtype == q.dtype for e, q in zip(mine, theirs)):
@@ -241,8 +243,11 @@ def workers_for(streams, gb_each=2.5, keep_gb=24.0, most=12):
 def _quiet_gc(_):
     """A batch maker's collector off: the data it shares with the trainer is never garbage, and each collection's pass
     over it would write every object's header into the maker's own copy of its page. Also pin to 1 CPU thread per worker."""
-    import gc
+    import gc, os
     gc.disable()
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
     try:
         torch.set_num_threads(1)
     except Exception:
@@ -273,6 +278,8 @@ def batch_stream(make, seed, workers=None, recycle=2000):
         it = iter(loader)
         for _ in range(recycle):
             yield next(it)
+        if hasattr(it, "_shutdown_workers"):
+            it._shutdown_workers()
         del it, loader   # (its makers ended: the pages they copied given back)
         k += 1
 

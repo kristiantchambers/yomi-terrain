@@ -525,7 +525,7 @@ class G2ShardDataset:
         self._paired_cop_pool = tr[p_tr & (self.source_is_lidar[tr] <= 0.5)]
         non_p = tr[~p_tr] if (len(self._paired_lid_pool) > 0 and len(self._paired_cop_pool) > 0) else tr
         f_tr = self.fam_idx[non_p]
-        hard_fams = {G.FAMILIES.index(fn) for fn in ("karst", "karst_plateau", "granite_domes") if fn in G.FAMILIES}
+        hard_fams = {G.FAMILIES.index(fn) for fn in ("karst", "karst_plateau", "granite_domes", "volcanic_highlands") if fn in G.FAMILIES}
         tm_idx = G.FAMILIES.index("table_mountains") if "table_mountains" in G.FAMILIES else -1
         fam_pools = []
         fam_weights = []
@@ -533,7 +533,7 @@ class G2ShardDataset:
             pool = non_p[f_tr == fi]
             if len(pool) > 0:
                 fam_pools.append(pool)
-                w_f = 3.0 if fi == tm_idx else (2.0 if fi in hard_fams else 1.0)
+                w_f = 5.0 if fi == tm_idx else (3.0 if fi in hard_fams else 1.0)
                 fam_weights.append(w_f)
         self._fam_probs = np.array(fam_weights, dtype=np.float64)
         if len(self._fam_probs) > 0:

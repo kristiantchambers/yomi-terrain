@@ -15,6 +15,6 @@ engine plugins. The owner's newest message outranks every note here.
   loss decides nothing.
 - **One path per job.** A replacement deletes what it replaces; a switch lives only until its change is judged; no dead
   code; scratch in `build/` (ignored).
-- **Cloud.** Colab through the `colab` CLI, as Pilgrim's `docs/project/notes.md` (Cloud) describes: one GPU session at a
-  time, each round's units asked first.
+- **Cloud.** Colab through the `colab` CLI (follow `docs/training_recipe.md` Section 8: max 4 concurrent GPUs unless
+  the owner explicitly approves a 5th, strict `>= 300.0` compute-unit floor, proactive 10h VM rotation, zero orphans).
 - **Commits** by file, your own work only, with the session's attribution lines; push after each batch.

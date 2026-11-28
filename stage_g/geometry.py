@@ -43,9 +43,9 @@ STRIDE = 128                      # WIN - 2*HALO = 144 = STRIDE + FEATHER
 PAD_WIN = 320                     # 80 x 80 coarse 960 m cells = 76.80 km
 PAD_MARGIN = (PAD_WIN - WIN) // 2  # 32 px @ 240 m = 8 coarse cells @ 960 m
 
-# Mirror-safe lv30-style coarse-derived scale law: 4*HP_CELLS (12) + 4*BAND_CELLS (20) = 32 <= PAD_MARGIN!
-HP_CELLS = 3.0                    # 720 m sigma high-pass on upsampled 960 m plan
-BAND_CELLS = 5.0                  # 1.2 km sigma local RMS envelope (tight enough to avoid flat-valley bleed)
+# Mirror-safe tight coarse-derived scale law: 4*HP_CELLS (8) + 4*BAND_CELLS (10) = 18 <= PAD_MARGIN (32)!
+HP_CELLS = 2.0                    # 480 m sigma high-pass on upsampled 960 m plan
+BAND_CELLS = 2.5                  # 600 m sigma tight local RMS envelope (eliminates flat-valley/mesa bleed)
 S_FLOOR = 0.20                    # minimum local roughness floor (m), matching lv30-v2
 H0 = 150.0                        # asinh elevation scale height (m) for strictly local u_plan
 HP_DIV = 60.0                     # linear divisor (m) for plan_hp channel

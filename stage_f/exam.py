@@ -251,7 +251,7 @@ def sheet(names, keys=("az-x37y400-typical", "az-x38y398-typical", "az-x37y402-m
         y = 66 + i * (P + 30)
         d.text((8, y), w["land"] + "".join("   %s %.2f" % (n[:18], by[key]["amount"]) for n, _, by in runs), fill=(240, 240, 240), font=font)
         for j, x in enumerate([w["real7"]] + [g[key] for _, g, _ in runs]):
-            img.paste(Image.fromarray((35 + 220 * shade(x)).astype(np.uint8)).resize((P, P), Image.LANCZOS).convert("RGB"), (6 + j * (P + 6), y + 26))
+            img.paste(Image.fromarray((35 + 220 * shade(x)).astype(np.uint8)).resize((P, P), Image.NEAREST).convert("RGB"), (6 + j * (P + 6), y + 26))
     img.save(OUT / "sheet.jpg", quality=86)
     print(OUT / "sheet.jpg")
 

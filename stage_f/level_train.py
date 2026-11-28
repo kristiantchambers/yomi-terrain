@@ -133,17 +133,23 @@ class Packs:
             self.area.append(np.load(dp / "area30.npy", mmap_mode="r"))
             names = m.get("name", [""] * m["count"])
             lonlats = m.get("lonlat", [None] * m["count"])
+            lons = m.get("lon", [None] * m["count"])
+            lats = m.get("lat", [None] * m["count"])
             for k in range(m["count"]):
                 ll = lonlats[k]
-                lo, la = (ll[0], ll[1]) if (isinstance(ll, (list, tuple)) and len(ll) >= 2) else (None, None)
+                if isinstance(ll, (list, tuple)) and len(ll) >= 2:
+                    lo, la = ll[0], ll[1]
+                else:
+                    lo, la = lons[k], lats[k]
                 if not HYG.is_clean_name(names[k], lat=la, lon=lo):
                     dropped_wins += 1
                     continue
+                is_held = bool(m["held"][k]) or HYG.in_held_boxes(la, lo, pad_km=1.5)
                 fam = m["family"][k].replace(" ", "_")
                 rows.append((
                     len(self.res) - 1, k, m["kind"][k], m.get("sensor", [0] * m["count"])[k],
                     FAMILIES.index(fam) if fam in FAMILIES else -1, m["cop_base"][k],
-                    bool(m["held"][k]), np.nan, np.nan, np.nan,
+                    is_held, np.nan, np.nan, np.nan,
                 ))
         r = np.array(rows, dtype=np.float64)
         self.pack = r[:, 0].astype(int)
@@ -496,24 +502,60 @@ def push_files(remote, files, sync=False):
         if not p.exists():
             continue
         if not sync and p.name == "ckpt.pt":
-            snap = p.with_name("ckpt.push.pt")
+            snap = p.with_name(f"ckpt.push.{time.time_ns()}.pt")
             shutil.copy2(p, snap)
             pairs.append((snap, p.name, True))
         else:
             pairs.append((p, p.name, False))
 
+    env = os.environ.copy()
+    if "RCLONE_CONFIG" not in env and Path("/content/.rclone.conf").is_file():
+        env["RCLONE_CONFIG"] = "/content/.rclone.conf"
+    if not hasattr(push_files, "_lock"):
+        push_files._lock = threading.Lock()
+
     def _run():
-        for src, dst_name, cleanup in pairs:
-            r = subprocess.run(["rclone", "copyto", str(src), f"{remote}/{dst_name}"], capture_output=True, text=True)
-            if r.returncode != 0:
-                print(f"PUSH WARN {dst_name}: rc={r.returncode} {r.stderr.strip()[-200:]}", flush=True)
-            if cleanup:
-                src.unlink(missing_ok=True)
+        with push_files._lock:
+            for src, dst_name, cleanup in pairs:
+                r = subprocess.run(["rclone", "copyto", str(src), f"{remote.rstrip('/')}/{dst_name}"],
+                                   env=env, capture_output=True, text=True)
+                if r.returncode != 0:
+                    print(f"PUSH WARN {dst_name}: rc={r.returncode} {r.stderr.strip()[-200:]}", flush=True)
+                if cleanup:
+                    src.unlink(missing_ok=True)
 
     if sync:
         _run()
     else:
         threading.Thread(target=_run, daemon=True).start()
+
+
+def pull_resume_ckpt(remote, out_dir):
+    """Compare local vs Drive ckpt.pt step; pull newer ckpt.pt + meta.json so VM rotation never loses progress."""
+    if not remote:
+        return
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    ck = out_p / "ckpt.pt"
+    drv = out_p / "ckpt.drive.pt"
+    env = os.environ.copy()
+    if "RCLONE_CONFIG" not in env and Path("/content/.rclone.conf").is_file():
+        env["RCLONE_CONFIG"] = "/content/.rclone.conf"
+    r = subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/ckpt.pt", str(drv)],
+                       env=env, capture_output=True, text=True)
+    def _ckpt_step(p):
+        try:
+            return int(torch.load(p, map_location="cpu", weights_only=False)["step"]) if p.exists() else -1
+        except Exception:
+            return -1
+    sp, sd = _ckpt_step(ck), _ckpt_step(drv)
+    print(json.dumps({"ckpt_sync": {"local": sp, "drive": sd, "rclone_rc": r.returncode}}), flush=True)
+    if sd > sp:
+        os.replace(drv, ck)
+        subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/meta.json", str(out_p / "meta.json")],
+                       env=env, capture_output=True, text=True)
+    else:
+        drv.unlink(missing_ok=True)
 
 
 def main():
@@ -541,19 +583,17 @@ def main():
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--ckpt-every", type=int, default=2000)
-    ap.add_argument("--exam-every", type=int, default=20000)
+    ap.add_argument("--exam-every", type=int, default=10000)
     ap.add_argument("--exam-steps", type=int, default=36)
     ap.add_argument("--exam-quick", action="store_true")
-    ap.add_argument("--keep-steps", default="20000,40000,80000,120000,160000,200000")
+    ap.add_argument("--keep-steps", default="10000,20000,30000,40000,60000,80000,100000")
     ap.add_argument("--push", default=None)
-    ap.add_argument("--push-every", type=int, default=10000)
+    ap.add_argument("--push-every", type=int, default=2000)
     ap.add_argument("--minutes", type=float, default=0)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--init-from", default="", help="Warm-start teacher weights (.pt) with fresh opt/EMA/step=0")
     ap.add_argument("--init-meta", default="", help="Optional meta.json to preserve warm-start scale law")
     ap.add_argument("--no-bare-earth-c30", action="store_true", help="Disable on-the-fly bare-earth c30 re-derivation")
-    ap.add_argument("--stereo", action="store_true")
-    ap.add_argument("--held-too", action="store_true")
     ap.add_argument("--seed", type=int, default=75)
     a = ap.parse_args()
 
@@ -562,24 +602,12 @@ def main():
     dev = device()
     drop = {k: float(v) for k, v in (q.split(":") for q in a.drop.split(","))}
     keep_steps = {int(v) for v in a.keep_steps.split(",") if v.strip()}
-    packs = Packs(sorted(glob.glob(a.packs)), a.land_share, a.stereo, a.held_too, bare_earth_c30=(not a.no_bare_earth_c30))
+    packs = Packs(sorted(glob.glob(a.packs)), a.land_share, stereo=False, held_too=False, bare_earth_c30=(not a.no_bare_earth_c30))
     print(json.dumps({"packs": packs.count, "device": str(dev), "speed": a.speed}), flush=True)
 
     ck = out / "ckpt.pt"
     if a.resume and a.push:
-        drv = out / "ckpt.drive.pt"
-        r = subprocess.run(["rclone", "copyto", f"{a.push}/ckpt.pt", str(drv)], capture_output=True, text=True)
-        def _ckpt_step(p):
-            try:
-                return int(torch.load(p, map_location="cpu", weights_only=False)["step"]) if p.exists() else -1
-            except Exception:
-                return -1
-        sp, sd = _ckpt_step(ck), _ckpt_step(drv)
-        print(json.dumps({"ckpt_sync": {"local": sp, "drive": sd, "rclone_rc": r.returncode}}), flush=True)
-        if sd > sp:
-            os.replace(drv, ck)
-        else:
-            drv.unlink(missing_ok=True)
+        pull_resume_ckpt(a.push, out)
     state = torch.load(ck, map_location="cpu", weights_only=False) if (a.resume and ck.exists()) else None
     if state:
         meta = state["meta"]
@@ -744,7 +772,8 @@ def main():
 
         if step in (1, 10) or step % 100 == 0 or step == a.steps:
             ms = (time.time() - t_log) * 1000.0 / len(seen_loss)
-            print(f"step {step} loss {np.mean(seen_loss):.4f} gn {gn:.2f} {ms:.0f} ms/step lr {lr:.2e}", flush=True)
+            ips = a.batch * 1000.0 / max(ms, 1e-6)
+            print(f"step {step} loss {np.mean(seen_loss):.4f} gn {gn:.2f} {ms:.0f} ms/step ({ips:.1f} img/s) lr {lr:.2e}", flush=True)
             t_log, seen_loss = time.time(), []
 
         if step % a.ckpt_every == 0 or step == a.steps:
@@ -762,8 +791,9 @@ def main():
                 ef.write_text(json.dumps(rec, indent=1) + "\n")
                 ep = out / f"ema-{s}.pt"
                 torch.save(emas[s].net.state_dict(), ep)
-                np.savez_compressed(out / f"grounds-{s}.npz", **grounds)
-                pushed += [ef, ep]
+                gf = out / f"grounds-{step}-{s}.npz"
+                np.savez_compressed(gf, **grounds)
+                pushed += [ef, ep, gf]
                 if s == EMAS[0] and step in keep_steps:
                     mp = out / f"ema-step{step}-{s}.pt"
                     torch.save(emas[s].net.state_dict(), mp)

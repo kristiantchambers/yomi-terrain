@@ -48,12 +48,11 @@ MOSAIC_DEFAULT = REPO / "build/td-train/cop240_global.tif"
 STEREO = re.compile(r"^a7-.+-(arcr|antr)\d*-\d+$")
 TILE_RE = re.compile(r"_([NS])(\d\d)_00_([EW])(\d\d\d)_00_")
 
-# Approximate US/Europe/NZ/JP lidar coverage boxes for tagging paired_geo=1 on Copernicus tiles (H1)
+# Approximate commercial-clean US/Europe/NZ lidar coverage boxes for tagging paired_geo=1 on Copernicus tiles (H1)
 LIDAR_REGIONS = [
     (24.0, 50.0, -125.0, -66.0),  # CONUS
     (41.0, 71.0, -10.0, 26.0),    # Western/Central/Northern Europe
     (-47.0, -34.0, 166.0, 179.0), # New Zealand
-    (30.0, 46.0, 129.0, 146.0),   # Japan
 ]
 
 

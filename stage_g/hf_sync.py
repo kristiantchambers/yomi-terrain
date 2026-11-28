@@ -301,6 +301,11 @@ def sync_files_target(out_dir: Path, sync_spec: str | None, names: tuple[str, ..
             _run()
         return
     if not _LOCK.acquire(blocking=False):
+        # Coalesce instead of silently dropping: wait in background thread behind _LOCK
+        def _bg_wait():
+            with _LOCK:
+                _run()
+        threading.Thread(target=_bg_wait, daemon=True).start()
         return
 
     def _bg():

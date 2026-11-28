@@ -161,8 +161,10 @@ class DemGradDiscHead(nn.Module):
         self.head_coarse = spectral_norm(nn.Conv2d(hidden * 2, 1, 3, padding=1, padding_mode="replicate"))
 
     @staticmethod
-    def dem_features(h: torch.Tensor, sea_mask: torch.Tensor | None = None) -> torch.Tensor:
+    def dem_features(h: torch.Tensor, sea_mask: torch.Tensor | None = None, ref_m: float = 5.0) -> torch.Tensor:
         hf = h.float()
+        rm = float(ref_m)
+        rl = 0.4 * rm
         hp = hf - G.gauss_t(hf, 4.0)
         p = F.pad(hf[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
         gx = 0.5 * (p[:, 1:-1, 2:] - p[:, 1:-1, :-2])
@@ -170,12 +172,12 @@ class DemGradDiscHead(nn.Module):
         lap = p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2] + p[:, 1:-1, 2:] - 4.0 * hf
         sl = torch.sqrt(gx * gx + gy * gy + 1e-6)
         feats = torch.stack([
-            torch.arcsinh(hp / 5.0),
-            torch.arcsinh(gx / 5.0),
-            torch.arcsinh(gy / 5.0),
-            torch.arcsinh(lap / 5.0),
-            torch.log1p(sl / 2.0),
-            torch.log1p(lap.abs() / 2.0),
+            torch.arcsinh(hp / rm),
+            torch.arcsinh(gx / rm),
+            torch.arcsinh(gy / rm),
+            torch.arcsinh(lap / rm),
+            torch.log1p(sl / rl),
+            torch.log1p(lap.abs() / rl),
         ], dim=1)
         if sea_mask is not None:
             land = (1.0 - sea_mask.float()).clamp(0.0, 1.0)[:, None]
@@ -348,9 +350,10 @@ def lake_flatness_loss(h_gen: torch.Tensor, lake_mask: torch.Tensor, lake_told: 
 def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: torch.Tensor,
                            sea_mask: torch.Tensor, is_karst: torch.Tensor | None = None) -> torch.Tensor:
     """Scale-normalized excess soft-sink across 1x/2x/4x/8x thalweg min-pools on non-karst dry land.
-    Uses 3x3 real-sink tolerance and clamped sc_eff in [1, 20] so steep above-60 mountains get strong gradient."""
+    Clamps sc_eff in [1, 6] so steep above-60 mountains get strong gradient; applies 3x3 real-sink
+    tolerance only at fine scales k in (1, 2) and exact 1x1 comparison at coarse valley scales k in (4, 8)."""
     hg, hr = h_gen.float(), h_real.float().detach()
-    sc = sc_eff.float().clamp(1.0, 20.0)
+    sc = sc_eff.float().clamp(1.0, 6.0)
     land = (sea_mask.float() < 0.10).float()
     if is_karst is not None:
         land = land * (1.0 - is_karst.float().view(-1, 1, 1))
@@ -362,7 +365,7 @@ def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: to
             g_k = -F.max_pool2d(-hg[:, None], kernel_size=k, stride=k)[:, 0]
             r_k = -F.max_pool2d(-hr[:, None], kernel_size=k, stride=k)[:, 0]
             l_k = -F.max_pool2d(-land[:, None], kernel_size=k, stride=k)[:, 0]
-            s_k = F.avg_pool2d(sc[:, None], kernel_size=k, stride=k)[:, 0].clamp(1.0, 20.0)
+            s_k = F.avg_pool2d(sc[:, None], kernel_size=k, stride=k)[:, 0].clamp(1.0, 6.0)
         # 8-neighbor minimum via 3x3 min-pool with center masked out
         def _ss(x):
             p = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
@@ -373,12 +376,32 @@ def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: to
             ], dim=0).amin(dim=0)
             return F.relu(nb - x)
         ss_g = _ss(g_k)
-        ss_r = F.max_pool2d(_ss(r_k)[:, None], kernel_size=3, stride=1, padding=1)[:, 0]
+        ss_r = F.max_pool2d(_ss(r_k)[:, None], kernel_size=3, stride=1, padding=1)[:, 0] if k <= 2 else _ss(r_k)
         excess = F.relu(ss_g - ss_r) / s_k
         sl = slice(1, -1)
         m = l_k[:, sl, sl]
         tot = tot + (excess[:, sl, sl] * m).sum() / m.sum().clamp(min=16.0)
     return tot / 4.0
+
+
+def sample_split_sigma(
+    bs: int, n_fine: int, p_mean: float, p_std: float,
+    smin: float, smax: float, split_sig: float,
+    dev: torch.device, gpu_gen: torch.Generator,
+) -> torch.Tensor:
+    """Static-shape split-precision sigma sampler on GPU (ZERO pile-up spike at split_sig):
+    [:n_fine] log-uniform on [smin, split_sig) (strict FP32);
+    [n_fine:] exact truncated EDM lognormal on [split_sig, smax] (bf16)."""
+    u_lo = torch.rand(n_fine, device=dev, generator=gpu_gen)
+    sig_lo = torch.exp(math.log(smin) + u_lo * (math.log(split_sig) - math.log(smin)))
+    z_lo = (math.log(split_sig) - p_mean) / p_std
+    z_hi = (math.log(smax) - p_mean) / p_std
+    cdf_lo = 0.5 * (1.0 + math.erf(z_lo / math.sqrt(2.0)))
+    cdf_hi = 0.5 * (1.0 + math.erf(z_hi / math.sqrt(2.0)))
+    u_hi = cdf_lo + (cdf_hi - cdf_lo) * torch.rand(bs - n_fine, device=dev, generator=gpu_gen).clamp(1e-6, 1.0 - 1e-6)
+    z_draw = math.sqrt(2.0) * torch.erfinv((2.0 * u_hi - 1.0).clamp(-1.0 + 1e-6, 1.0 - 1e-6))
+    sig_hi = torch.exp(p_mean + p_std * z_draw).clamp(split_sig, smax)
+    return torch.cat([sig_lo, sig_hi], dim=0)
 
 
 def selftest():

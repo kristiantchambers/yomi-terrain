@@ -473,7 +473,8 @@ def build_fixture():
         beds2 = I.sample_beds_from_profile(prof, up2, smooth_m=6.0, z_jitter_m=0.0)
         real2 = c2[64:320, 64:320].astype(np.float32)
         real05 = c05[640:896, 640:896].astype(np.float32)
-        beds05 = I.sample_beds_from_profile(prof, real05, smooth_m=4.0, z_jitter_m=0.0)
+        up05_coarse = I.up4_np(c2[144:240, 144:240])[64:320, 64:320]
+        beds05 = I.sample_beds_from_profile(prof, up05_coarse, smooth_m=4.0, z_jitter_m=0.0)
         clim = None
         try:
             t, sd, pr = I.climate_at(lat, lon)
@@ -596,7 +597,7 @@ def render_sheet(out_jpg, grounds=None, title="exam_walk held-out ground truth")
         for k, w in enumerate(pick):
             r, c = divmod(k, cols)
             x, y = 8 + c * (P + 8), 32 + r * (P + 26)
-            tile = Image.fromarray(hs(w["real"], w["dx"])).resize((P, P), Image.BILINEAR).convert("RGB")
+            tile = Image.fromarray(hs(w["real"], w["dx"])).resize((P, P), Image.NEAREST).convert("RGB")
             im.paste(tile, (x, y + 18))
             dr.text((x, y), f"{w['dx']}m {w['family'][:14]} ({w['relief_m']:.0f}m)", fill=(215, 225, 235))
     else:
@@ -616,8 +617,8 @@ def render_sheet(out_jpg, grounds=None, title="exam_walk held-out ground truth")
         for k, (key, real, drw, dx, lbl) in enumerate(items):
             r, c = divmod(k, cols)
             x, y = 8 + c * (2 * P + 14), 32 + r * (P + 26)
-            t1 = Image.fromarray(hs(real, dx)).resize((P, P), Image.BILINEAR).convert("RGB")
-            t2 = Image.fromarray(hs(drw, dx)).resize((P, P), Image.BILINEAR).convert("RGB")
+            t1 = Image.fromarray(hs(real, dx)).resize((P, P), Image.NEAREST).convert("RGB")
+            t2 = Image.fromarray(hs(drw, dx)).resize((P, P), Image.NEAREST).convert("RGB")
             im.paste(t1, (x, y + 18))
             im.paste(t2, (x + P + 4, y + 18))
             sc = score_window(drw, real, dx)

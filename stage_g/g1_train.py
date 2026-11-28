@@ -177,14 +177,14 @@ def _eval_sweep_g1(args, dev: torch.device):
         sc_meta = N1.extract_scale_meta(info["meta"])
         configs: list[tuple[float, float, str | None, str | None, torch.nn.Module | None]] = [(1.0, 1.0, None, None, None)]
         for gname, gpath, gnet in guide_nets:
-            for g_val in (1.25, 1.35, 1.50):
+            for g_val in (1.15, 1.25, 1.35, 1.50):
                 configs.append((g_val, 1.0, gname, gpath, gnet))
         for g_val, eta_val, gname, gpath, gnet in configs:
             gtag = gname[:-3] if gname else "noag"
             tag = f"{ema_name[:-3]}_{gtag}_g{g_val}"
             rep, _, _ = EX1.evaluate_g1(
                 net, dev, fixture_path, sc_meta, steps=args.exam_steps,
-                guide=g_val, guide_net=gnet, apg_eta=eta_val, amp=args.amp,
+                guide=g_val, guide_net=gnet, apg_eta=eta_val, amp=False,
                 sheet_path=out_dir / f"sweep_{tag}.jpg", split="val",
             )
             rec = {
@@ -323,6 +323,7 @@ def train(args):
     net.train()
 
     gen = torch.Generator(device="cpu").manual_seed(args.seed + 31 * step_total)
+    gpu_gen = torch.Generator(device=dev).manual_seed(args.seed + 997 + step_total)
     stream = _make_g1_raw_stream(
         ds, train_idx, args.bs_256, seed=args.seed + 53 * step_total,
         workers=workers, family_share=args.family_share, sketch_prob=args.sketch_prob,
@@ -349,12 +350,9 @@ def train(args):
 
         n_fine = int(round(bs * float(args.fine_sigma_prob))) if args.fine_sigma_prob > 0.0 else 0
         if args.amp and dev.type == "cuda" and 0 < n_fine < bs:
-            # Exact train/inference precision parity with sample_g2: FP32 for sigma<0.25 (static n_fine), bf16 for sigma>=0.25
-            sigma_hi = torch.exp(torch.randn(bs - n_fine, generator=gen) * args.p_std + args.p_mean_256).clamp(0.25, N.SMAX)
-            u_f = torch.rand(n_fine, generator=gen)
-            sigma_lo = torch.exp(math.log(N.SMIN) + u_f * (math.log(0.25) - math.log(N.SMIN)))
-            sigma = torch.cat([sigma_lo, sigma_hi], dim=0).to(dev)
-            z = torch.randn(y.shape, generator=gen).to(dev)
+            # Exact train/inference parity: FP32 for sigma in [0.01, 0.25), exact truncated EDM lognormal bf16 for [0.25, SMAX]
+            sigma = O.sample_split_sigma(bs, n_fine, args.p_mean_256, args.p_std, 0.01, N.SMAX, 0.25, dev, gpu_gen)
+            z = torch.randn(y.shape, device=dev, generator=gpu_gen)
             noisy = y + sigma.view(bs, 1, 1, 1) * z
             with torch.autocast(dev.type, enabled=False):
                 pred_lo, feats_lo = N.denoise_g2(run_net, noisy[:n_fine], sigma[:n_fine], csp[:n_fine], cv[:n_fine], return_feats=True)
@@ -363,11 +361,11 @@ def train(args):
             pred_f = torch.cat([pred_lo.float(), pred_hi.float()], dim=0)
             feats = [torch.cat([a.float(), b.float()], dim=0) for a, b in zip(feats_lo, feats_hi)]
         else:
-            sigma = torch.exp(torch.randn(bs, generator=gen) * args.p_std + args.p_mean_256).clamp(N.SMIN, N.SMAX).to(dev)
+            sigma = torch.exp(torch.randn(bs, device=dev, generator=gpu_gen) * args.p_std + args.p_mean_256).clamp(N.SMIN, N.SMAX)
             if n_fine > 0:
-                u_f = torch.rand(n_fine, generator=gen)
-                sigma[:n_fine] = torch.exp(math.log(N.SMIN) + u_f * (math.log(0.25) - math.log(N.SMIN))).to(dev)
-            z = torch.randn(y.shape, generator=gen).to(dev)
+                u_f = torch.rand(n_fine, device=dev, generator=gpu_gen)
+                sigma[:n_fine] = torch.exp(math.log(0.01) + u_f * (math.log(0.25) - math.log(0.01)))
+            z = torch.randn(y.shape, device=dev, generator=gpu_gen)
             noisy = y + sigma.view(bs, 1, 1, 1) * z
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
                 pred, feats = N.denoise_g2(run_net, noisy, sigma, csp, cv, return_feats=True)
@@ -378,39 +376,41 @@ def train(args):
         uw = unc(sigma)
         loss = (mse / torch.exp(uw) + uw).mean()
 
-        # Strictly tapered low-sigma (<0.15) physical guards normalized per-sample over bs (NEVER overpowers EDM!):
+        # Strictly tapered physical guards normalized per-sample over bs:
         if args.sink_w > 0.0 or args.flat_w > 0.0 or args.ocean_w > 0.0:
-            w_sig = (1.0 - sigma / 0.15).clamp(min=0.0)
-            if float(w_sig.sum()) > 0.0:
+            w_sink = (1.0 - sigma / 0.50).clamp(min=0.0)
+            w_flat = (1.0 - sigma / 0.08).clamp(min=0.0)
+            w_oc = (1.0 - sigma / 0.15).clamp(min=0.0)
+            if float(w_sink.sum()) > 0.0 or float(w_flat.sum()) > 0.0 or float(w_oc.sum()) > 0.0:
                 h_pred = G1.decode_target_t(pred_f, batch["sk"], batch["sc"], scale_meta)
                 h_true = batch["h"]
                 sc_norm = batch["sc"].clamp(min=G1.S_FLOOR)
-                if args.sink_w > 0.0:
-                    idx_s = torch.nonzero(w_sig > 0.0, as_tuple=False).squeeze(1)
+                if args.sink_w > 0.0 and float(w_sink.sum()) > 0.0:
+                    idx_s = torch.nonzero(w_sink > 0.0, as_tuple=False).squeeze(1)
                     loss_sink = O.minpool_soft_sink_loss(
                         h_pred[idx_s], h_true[idx_s], sc_norm[idx_s], batch["sea"][idx_s], batch["is_karst"][idx_s],
-                    ) * (w_sig[idx_s].sum() / float(bs))
+                    ) * (w_sink[idx_s].sum() / float(bs))
                     loss = loss + float(args.sink_w) * loss_sink
-                if args.flat_w > 0.0:
+                if args.flat_w > 0.0 and float(w_flat.sum()) > 0.0:
                     gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
                     gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
                     sl_t = 0.5 * torch.hypot(gx_t, gy_t)
                     lap_p = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1]).abs()
                     lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
                     land_in = (batch["sea"][:, 1:-1, 1:-1] < 0.25).float()
-                    flat_m = (sl_t < (G1.DX * math.tan(math.radians(1.8)))).float() * (lap_t < 2.5).float() * land_in
+                    flat_m = (sl_t < (G1.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 4.5).float() * land_in
                     f_cnt = flat_m.sum(dim=(1, 2))
-                    has_f = (f_cnt >= 16.0).float() * w_sig
+                    has_f = (f_cnt >= 16.0).float() * w_flat
                     if float(has_f.sum()) > 0.0:
                         f_den = torch.nn.functional.avg_pool2d(flat_m[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=1e-4)
                         lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
                         lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
-                        per_f = ((torch.log(lp7 + 0.25) - torch.log(lt7 + 0.25)).abs() * flat_m).sum(dim=(1, 2)) / f_cnt.clamp(min=16.0)
+                        per_f = ((torch.log(lp7 + 0.05) - torch.log(lt7 + 0.05)).abs() * flat_m).sum(dim=(1, 2)) / f_cnt.clamp(min=16.0)
                         loss = loss + float(args.flat_w) * (per_f * has_f).sum() / float(bs)
-                if args.ocean_w > 0.0:
+                if args.ocean_w > 0.0 and float(w_oc.sum()) > 0.0:
                     oc_m = (batch["sea"][:, 1:-1, 1:-1] > 0.75).float()
                     o_cnt = oc_m.sum(dim=(1, 2))
-                    has_o = (o_cnt >= 16.0).float() * w_sig
+                    has_o = (o_cnt >= 16.0).float() * w_oc
                     if float(has_o.sum()) > 0.0:
                         lap_p_o = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1])
                         lap_t_o = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1])
@@ -419,19 +419,22 @@ def train(args):
                         sc_oc = sc_norm[:, 1:-1, 1:-1].clamp(1.0, 20.0)
                         per_o = ((((lap_p_o - lap_t_o).abs() + (hp_p_o - hp_t_o).abs()) / sc_oc) * oc_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0)
                         loss = loss + float(args.ocean_w) * (per_o * has_o).sum() / float(bs)
-        if not torch.isfinite(loss):
-            raise RuntimeError(f"Non-finite G1 loss at step {step_total}: {loss}")
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        gn = float(torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(unc.parameters()), 1.0))
+        loss_v = float(loss.detach())
+        if not (math.isfinite(loss_v) and math.isfinite(gn)):
+            opt.zero_grad(set_to_none=True)
+            print(f"NAN_GUARD G1 step {step_total + 1} loss={loss_v} gn={gn} skipping opt.step", flush=True)
+            continue
         opt.step()
 
         step_total += 1
         ema05.update(net, step_total)
         ema10.update(net, step_total)
 
-        loss_acc.append(float(loss.detach()))
+        loss_acc.append(loss_v)
         rms_acc.append(float(feats[-1].detach().float().pow(2).mean().sqrt()))
         dt_acc.append((time.perf_counter() - t0) * 1e3)
 
@@ -481,7 +484,7 @@ def train(args):
         ):
             rep, _, _ = EX1.evaluate_g1(
                 ema05.net, dev, fixture_path, scale_meta, steps=args.exam_steps,
-                guide=1.0, amp=args.amp, sheet_path=out_dir / f"exam_s{step_total:06d}.jpg", split="val",
+                guide=1.0, amp=False, sheet_path=out_dir / f"exam_s{step_total:06d}.jpg", split="val",
             )
             erec = {"step": step_total, "exam960": rep}
             with open(out_dir / "eval.jsonl", "a") as f:
@@ -504,21 +507,21 @@ def main():
     ap.add_argument("--fixture", default="")
     ap.add_argument("--out", required=True)
     ap.add_argument("--sync-dir", default="")
-    ap.add_argument("--steps-256", type=int, default=60000)
+    ap.add_argument("--steps-256", type=int, default=100000)
     ap.add_argument("--bs-256", type=int, default=64)
     ap.add_argument("--adam-lr", type=float, default=2.8e-4)
-    ap.add_argument("--warmup", type=int, default=1000)
-    ap.add_argument("--lr-ref", type=int, default=10000)
+    ap.add_argument("--warmup", type=int, default=2000)
+    ap.add_argument("--lr-ref", type=int, default=20000)
     ap.add_argument("--wd", type=float, default=0.0)
     ap.add_argument("--p-mean-256", type=float, default=math.log(2.0))
     ap.add_argument("--p-std", type=float, default=1.5)
-    ap.add_argument("--guide-steps", default="10000,20000")
+    ap.add_argument("--guide-steps", default="15000,30000,50000")
     ap.add_argument("--family-share", type=float, default=0.65)
     ap.add_argument("--sketch-prob", type=float, default=0.60)
-    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low sigma [0.01, 0.25] for fine karst/dune/crest detail")
-    ap.add_argument("--sink-w", type=float, default=0.05, help="Low-sigma multi-scale 1x/2x/4x minpool soft-sink weight")
-    ap.add_argument("--flat-w", type=float, default=0.015, help="Low-sigma symmetric 7x7 RMS Laplacian log-match strictly on <0.45 deg dead-flats")
-    ap.add_argument("--ocean-w", type=float, default=0.08, help="Low-sigma ocean surface quietness weight (kills 25-32m trench waves)")
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.20, help="Fraction of batch drawn from low sigma [0.01, 0.25) in strict FP32")
+    ap.add_argument("--sink-w", type=float, default=0.08, help="Mid-low-sigma (<0.50) multi-scale 1x/2x/4x/8x minpool soft-sink weight")
+    ap.add_argument("--flat-w", type=float, default=0.025, help="Ultra-low-sigma (<0.08) symmetric 7x7 RMS Laplacian log-match strictly on <2 deg flats")
+    ap.add_argument("--ocean-w", type=float, default=0.05, help="Low-sigma (<0.15) ocean surface quietness weight (kills trench waves)")
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--val-every", type=int, default=2500)
     ap.add_argument("--save-every", type=int, default=2500)

@@ -90,7 +90,7 @@ class PacksWalk:
                     lo, la = ll[0], ll[1]
                 else:
                     lo, la = m.get("lon"), m.get("lat")
-                if not HYG.is_clean_name(sq_name, lat=la, lon=lo):
+                if not HYG.is_clean_name(sq_name, lat=la, lon=lo) or HYG.in_held_boxes(la, lo, pad_km=0.5):
                     dropped_wins += 1
                     continue
                 fam = I.norm_family(m.get("family", ""))
@@ -177,9 +177,9 @@ class PacksWalk:
         return pairs
 
     def make_raw_batch(self, rng, batch, share_2m=0.30, share_1m=0.30, share_05m=0.40, family_balance=0.80, scarce_share=0.15):
-        """Ultra-fast CPU batch fetch + D4 dihedral aug + 128-entry 1D strata LUT (evaluated at full 256x256 on GPU)."""
+        """Ultra-fast CPU batch fetch + D4 dihedral aug + 512-entry 1D strata LUT (evaluated at full 256x256 on GPU)."""
         pairs = self.sample_indices(rng, batch, share_2m, share_1m, share_05m, family_balance=family_balance, scarce_share=scarce_share)
-        LUT_N = 128
+        LUT_N = 512
         rs = np.empty((batch, I.WIN, I.WIN), dtype=np.float32)
         cs = np.empty((batch, I.BOX, I.BOX), dtype=np.float32)
         ar = np.empty((batch, I.BOX, I.BOX), dtype=np.float32)
@@ -522,7 +522,7 @@ def main():
     ap.add_argument("--steps", type=int, default=160000)
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--grad-accum", type=int, default=1)
-    ap.add_argument("--ckpt-every", type=int, default=0)
+    ap.add_argument("--ckpt-every", type=int, default=2000)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--warmup", type=int, default=2000)
     ap.add_argument("--lr-ref", type=int, default=20000)
@@ -567,6 +567,8 @@ def main():
     ch = tuple(int(v) for v in a.ch.split(","))
     blocks = tuple(int(v) for v in a.blocks.split(","))
 
+    if a.resume and a.push:
+        LT.pull_resume_ckpt(a.push, out)
     meta_f = out / "meta.json"
     if a.resume and meta_f.exists():
         meta = json.loads(meta_f.read_text())

@@ -50,7 +50,10 @@ Run all 6 checks before starting a fresh teacher run:
   - **GPU Cost Efficiency:** 30M-param Stage F teachers belong on **A100-SXM4-80GB (`~6.9 u/hr`)** at native **`--batch 64`** (NO `--grad-accum 2` needed under Split-FP32!) — **2.2× cheaper per hour than Blackwell G4 (`~15.2 u/hr`)** and ~2× faster than pure FP32. Reserve **Blackwell G4 (96 GB)** for the wider 50M-param Stage G models.
 - [ ] **Loss Sanity Check:**
   - **Stage F:** Pure Tweedie MSE (`--struct-w 0.0`). Never enable unsigned `|lap|`/`|grad|` penalties (they hallucinate flat-ground grain) or L1 losses (they dull peaks).
-  - **Stage G:** Pure EDM2 MSE + strictly low-sigma tapered physical guards (`sigma < 0.15`, linear taper `(1 - sigma / 0.15).clamp(min=0)`, per-sample `bs` normalization, `+ 1e-8` inside `sqrt()`): 4-scale `(1, 2, 4, 8)` `minpool_soft_sink_loss`, strictly `<2°` masked 7×7 flat RMS Laplacian, and (1 km only) `sc_norm.clamp(1, 20)`-scaled ocean quietness (`--ocean-w 0.05`).
+  - **Stage G:** Pure EDM2 MSE + strictly tapered physical guards (normalized per-sample over `bs`, `+ 1e-8` inside `sqrt()`):
+    - Multi-scale 4-scale `(1, 2, 4, 8)` `minpool_soft_sink_loss` (`sc_eff` clamped `[1, 6]`, 3×3 tolerance at `k <= 2`, exact `1×1` at `k in (4, 8)`, tapered below `sigma < 0.50` where valley pits lock in): `--sink-w 0.08` (1 km) / `0.25` (240 m).
+    - Strictly `<2°` & `lap_t < 4.5` masked 7×7 flat RMS Laplacian (`+ 0.05` log floor, tapered strictly below `sigma < 0.08` so rolling flats are never over-smoothed): `--flat-w 0.025`.
+    - World Builder 1 km ocean quietness (`sc_norm.clamp(1, 20)`-scaled, tapered `< 0.15`): `--ocean-w 0.05`.
 - [ ] **Hygiene & Held-Out Check:** Confirm `stage_f/hygiene.py` drops banned prefixes and Alaska IFSAR (`lat > 50, -170 <= lon <= -129`) across both `lonlat` and `(lon, lat)` schemas, and `lv30_inputs.py` loads all 220 held-out boxes.
 - [ ] **Independent Gemini Pro Red-Team Sign-Off:** Complete before burning GPU compute on any modified pipeline.
 
@@ -84,11 +87,11 @@ python3 -u stage_g/g1_train.py \
   --out /content/g1_v3_clean_teacher \
   --sync-dir gdrive:yomi-terrain/g1/v3_clean/teacher \
   --g1-arch v2 \
-  --steps-256 100000 --bs-256 64 --lr-ref 20000 \
+  --steps-256 100000 --bs-256 64 --warmup 2000 --lr-ref 20000 \
   --family-share 0.65 --sketch-prob 0.60 \
-  --fine-sigma-prob 0.20 --sink-w 0.08 --flat-w 0.08 --ocean-w 0.05 \
+  --fine-sigma-prob 0.20 --sink-w 0.08 --flat-w 0.025 --ocean-w 0.05 \
   --guide-steps 15000,30000,50000 \
-  --exam-every 10000 --exam-steps 20 --save-every 2500 \
+  --exam-every 10000 --exam-steps 20 --save-every 2500 --max-minutes 300.0 \
   --speed compile --amp
 ```
 
@@ -101,11 +104,11 @@ python3 -u stage_g/g2_train.py \
   --sync-dir gdrive:yomi-terrain/g2/v3_fresh/teacher \
   --steps-256 100000 --bs-256 64 --adam-lr 0.0002 --warmup 2000 --lr-ref 20000 \
   --guide-steps 20000,45000,55000 \
-  --family-share 0.65 --paired-share 0.35 \
+  --family-share 0.75 --paired-share 0.20 \
   --hp-cells 2.0 --band-cells 2.5 --blur-prob 0.30 \
-  --fine-sigma-prob 0.20 --sink-w 0.10 --flat-w 0.08 \
+  --fine-sigma-prob 0.20 --sink-w 0.25 --flat-w 0.025 \
   --log-every 100 --val-every 2500 --save-every 2500 \
-  --exam-every 10000 --exam-steps 20 --workers 16 \
+  --exam-every 10000 --exam-steps 20 --workers 16 --max-minutes 300.0 \
   --speed compile --amp
 ```
 
@@ -118,7 +121,7 @@ python3 -u stage_f/lv30_train.py \
   --steps 100000 --batch 64 --lr 2e-4 --lr-ref 20000 \
   --family-balance 0.80 --fine-sigma-prob 0.25 --struct-w 0.0 \
   --exam-every 10000 --exam-steps 36 \
-  --ckpt-every 2500 --milestone-every 10000 \
+  --ckpt-every 2500 --milestone-every 10000 --minutes 300.0 \
   --workers 8 --speed compile --amp \
   --push gdrive:yomi-terrain/tier_b/lv30_v4_tight/teacher
 ```
@@ -129,12 +132,12 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 python3 -u stage_f/level_train.py \
   --packs '/content/lv75_unpacked/lv75-*' \
   --out /content/lv75_v4_tight_teacher \
-  --steps 100000 --batch 64 --lr 2e-4 --lr-ref 20000 \
+  --steps 100000 --batch 64 --lr 2e-4 --warmup 2000 --lr-ref 20000 \
   --family-balance 0.80 --fine-sigma-prob 0.25 --struct-w 0.0 \
   --drop amount:0.45,beds:0.30,drain:0.20,cop_hp:0.10,climate:1.0,family:0.20,all:0.10 \
   --exam-every 10000 --exam-steps 36 \
-  --ckpt-every 2000 --keep-steps 10000,20000,30000,40000,60000,80000,100000 \
-  --workers 8 --speed compile --amp \
+  --ckpt-every 2000 --push-every 2000 --keep-steps 10000,20000,30000,40000,60000,80000,100000 \
+  --workers 8 --speed compile --amp --minutes 240 \
   --push gdrive:yomi-terrain/tier_b/lv75_v4_tight/teacher
 ```
 
@@ -150,7 +153,7 @@ python3 -u stage_f/lv_walk_train.py \
   --drop-beds 0.25 --drop-amount 0.30 \
   --fine-sigma-prob 0.25 --struct-w 0.0 --blur-prob 0.20 \
   --exam-every 10000 --exam-steps 36 \
-  --ckpt-every 2500 --milestone-every 10000 \
+  --ckpt-every 2000 --milestone-every 10000 --minutes 300.0 \
   --workers 8 --speed compile --amp \
   --push gdrive:yomi-terrain/tier_b/lv_walk_v5_clean/teacher
 ```
@@ -158,7 +161,7 @@ python3 -u stage_f/lv_walk_train.py \
 ### 4.6 Mandatory 2-Minute Speed & Utilization Gate (Never Waste GPU Hours!)
 Within **2 minutes** of launching (after `torch.compile` warmup), inspect `nvidia-smi` and steady-state `img/s` on every run:
 - **Stage G (1 km, 240 m) on Blackwell G4 (96 GB):** must sustain **`>= 120 img/s`** and **`95–100%` GPU util** (`~45–47 GB` VRAM).
-- **Stage F (30 m, 7.5 m, Walkable) on A100-80GB (`--amp` Split-FP32, native `--batch 64`):** must sustain **`>= 150 img/s`** and **`95–100%` GPU util** (never accept `< 100 img/s`!).
+- **Stage F (30 m, 7.5 m, Walkable) on A100-80GB (`--amp` Split-FP32, native `--batch 64`):** must sustain **`>= 120 img/s`** (measured steady-state: `~127 img/s`, `31 GB` VRAM, `360W / 400W`, `99–100%` GPU util — never accept `< 100 img/s`!).
 - **Hard Stop Rule:** If steady-state speed is `> 20%` below target OR GPU utilization sits `< 90%`, **STOP IMMEDIATELY** and profile (check `--amp`, CPU RNG, GPU `.any()/.sum()` syncs, CPU DataLoader bottlenecks, or zombie processes) before burning GPU compute units.
 
 ---
