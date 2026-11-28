@@ -521,7 +521,8 @@ def main():
             norm = (x_gen.detach() - d_real).abs().mean((1, 2, 3), keepdim=True).clamp(min=0.05)
             grad_dm = ((d_fake - d_real) / norm).clamp(-5.0, 5.0)
             dmd_tgt = (x_gen.detach() - grad_dm).detach()
-        loss_dmd = 0.5 * ((x_gen - dmd_tgt) ** 2).mean()
+        w_syn = torch.where(is_syn, 0.25, 1.0).view(-1, 1, 1, 1)
+        loss_dmd = 0.5 * (w_syn * ((x_gen - dmd_tgt) ** 2)).mean()
 
         loss_gan = torch.zeros((), device=dev)
         real_mask = ~is_syn
@@ -547,14 +548,14 @@ def main():
             loss_dem = OP.r3gan_g_loss(lr_dem, lf_dem)
 
         loss_sharp = torch.zeros((), device=dev)
-        if a.sharp_w > 0:
-            loss_sharp = OP.pixel_sharpness_loss(h_gen_r, h_real_clean, scale_ref=sref, deficit_mult=1.8)
+        if a.sharp_w > 0 and int(real_mask.sum()) >= 2:
+            loss_sharp = OP.pixel_sharpness_loss(h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=sref[real_mask], deficit_mult=1.25)
 
         nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0
         with torch.no_grad():
             x_anc = denoise_split_fp32(run_anc, LN.denoise, x_in_anc, sig_anc, cond_sp, cond_vec, amp=a.amp, n_fp32=nf_anc).float()
         da = x_gen - x_anc
-        loss_anc = (torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c).mean()
+        loss_anc = (w_syn * (torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c)).mean()
 
         loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.sharp_w * loss_sharp + a.anchor_w * loss_anc
         if not torch.isfinite(loss_g):
