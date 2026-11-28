@@ -1,0 +1,203 @@
+# Yomi-Terrain Training, Audit, Distillation & Export Recipe
+
+This is the single canonical engineering playbook for training every model in `yomi-terrain`.
+**Do not improvise, shortcut, or diverge from this recipe on a GPU VM.**
+If an exam + independent Gemini Pro Critic audit proves a change is needed, update this document in the same git commit as the code change.
+
+---
+
+## 1. Non-Negotiable Rules (Never Violate)
+
+1. **Commercial-Clean Data Only (`AGENTS.md`):**
+   - Zero WorldClim climate channels (`with_climate: 0`, `cv[2:6] = 0`).
+   - Zero Japan GSI (`jp*`, `gsi*`), zero ArcticDEM / REMA stereo (`arc*`, `ant*`, `rema`, `arcticdem`), zero Alaska IFSAR (`lat > 50, -170 <= lon <= -129`, checking **both** `lonlat` and `(lon, lat)` metadata keys), zero Terrain Diffusion code or weights.
+   - Every dataset source and license must be recorded in `docs/credits.md`.
+   - Always check the trainer's startup JSON log to confirm `with_climate: 0` and verify non-commercial drops.
+2. **Held-Out Isolation:**
+   - All Stage F loaders must exclude all held-out regions from `stage_f/held_out_ground.json` (reading `"boxes"` and honoring `"half_km"`).
+   - All Stage G loaders must enforce `HELD_BUFFER_KM >= PAD_WIN * dx_km / 2` so zero padded training pixels overlap any held-out block, and select validation slices via `np.linspace` (never a contiguous block).
+3. **Independent Google Gemini Pro Critic Gate — NEVER Claude:**
+   - Every architecture/data/loss change MUST pass a line-by-line **Google Gemini Pro** (`Model="pro"`) pre-flight red-team audit **before** launching a multi-hour GPU run.
+   - Every 10k-step teacher milestone, every distilled student, and every chained showcase MUST be audited by an independent **Google Gemini Pro** (`Model="pro"`) critic on both raw per-window metrics AND 2×/4× exact-pixel NW-315° clay hillshades.
+   - **Never use Claude** for red-teaming, code review, or visual grading.
+   - **Never advance or distill a model on a REJECT verdict.** A training loss decides nothing.
+4. **Full Teacher Parity Before Distillation:**
+   - Standard teacher compute budget is **effective batch 64 × 100,000 steps (= 6.4M tiles = 200k steps @ batch 32 parity)**.
+   - Never undershoot at batch 32 × 60k (`1.92M` tiles = 30% of full parity) for a production teacher.
+   - Keep training (extend past 100k via `--resume` if needed) until **every individual landform family** reaches `>= 99%` real bare-earth LiDAR parity under Gemini Pro Critic inspection.
+5. **No Silent Drift:**
+   - Compare every launch command against Section 4 before running it.
+   - Kill any old trainer (`pkill -9`) and confirm `nvidia-smi` shows ~0 MiB used before launching on a reused VM.
+
+---
+
+## 2. Pre-Flight Checklist (Mandatory Before ANY Launch)
+
+Run all 6 checks before starting a fresh teacher run:
+
+- [ ] **Filter-Reach & Halo Check:** Verify `4 * HP_CELLS + 4 * BAND_CELLS <= PAD_MARGIN` (or `I0`) and `4 * AMOUNT_MAP_SIGMA <= PAD_MARGIN`. No Gaussian kernel may ever touch mirror-padded borders or bleed cliff energy onto flat mesa tops.
+- [ ] **Train/Eval Parity Check:**
+  - Zero oracle inputs passed to the model (`blur_s` is NEVER fed as conditioning; `blur_plane = 0`, `scale_eff` removed).
+  - Exact same `keep_hp` cutoff in train and eval (`0.0 if sketch_s >= 0.45` in World Builder).
+  - Exact same target formulation (`tgt = res`, matching `draw()` bit-for-bit).
+  - Exact same coarse DC centering (`up4_c - up4_c.mean(...)` in both trainer and exam).
+  - Run math self-tests: `python3 stage_f/level_inputs.py --check` (`max_err < 1e-4`), numpy == torch scale checks (`< 1e-2`).
+- [ ] **Precision Parity Check:**
+  - **Stage G (1 km, 240 m):** `--amp` **with** static-shape split-FP32 (`[:n_fine]` for `sigma < 0.25` in strict FP32; `[n_fine:]` for `sigma >= 0.25` in `bfloat16`), matching FP32 `sample_g2`.
+  - **Stage F (30 m, 7.5 m, Walkable):** **Full TF32/FP32 (`NO --amp`)** with `--speed compile`. Never pass `--amp` to Stage F.
+- [ ] **Loss Sanity Check:**
+  - **Stage F:** Pure Tweedie MSE (`--struct-w 0.0`). Never enable unsigned `|lap|`/`|grad|` penalties (they hallucinate flat-ground grain) or L1 losses (they dull peaks).
+  - **Stage G:** Pure EDM2 MSE + strictly low-sigma tapered physical guards (`sigma < 0.15`, linear taper `(1 - sigma / 0.15).clamp(min=0)`, per-sample `bs` normalization, `+ 1e-8` inside `sqrt()`): 4-scale `(1, 2, 4, 8)` `minpool_soft_sink_loss`, strictly `<2°` masked 7×7 flat RMS Laplacian, and (1 km only) `sc_norm.clamp(1, 20)`-scaled ocean quietness (`--ocean-w 0.05`).
+- [ ] **Hygiene & Held-Out Check:** Confirm `stage_f/hygiene.py` drops banned prefixes and Alaska IFSAR (`lat > 50, -170 <= lon <= -129`) across both `lonlat` and `(lon, lat)` schemas, and `lv30_inputs.py` loads all 220 held-out boxes.
+- [ ] **Independent Gemini Pro Red-Team Sign-Off:** Complete before burning GPU compute on any modified pipeline.
+
+---
+
+## 3. Verified Geometry & Scale-Law Constants (Do Not Drift)
+
+| Stage | Module | Margin (`PAD_MARGIN` / `I0`) | `HP_CELLS` (`4σ`) | `BAND_CELLS` (`4σ`) | Reach Check (`<= Margin`) | Special Invariants |
+|---|---|---:|---:|---:|---|---|
+| **World Builder (1 km)** | `stage_g/g1_geometry.py` | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32`; `AMAP=8.0` (`4σ=32 <= 32`) | Wide `4.0/4.0` Voronoi scale floor (`sketch_s > 0`), `keep_hp=0` if `sketch_s>=0.45`, `amap * (1 - oc64)`, `>55N` shelf sea-mask repair |
+| **Mid-Scale (240 m)** | `stage_g/g2_train.py` CLI (`--hp-cells 2.0 --band-cells 2.5`) | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32` | `3×` table mountains sampling boost, 4-scale `(1,2,4,8)` sink guard, `<2°` masked flat RMS |
+| **30 m Terrain** | `stage_f/lv30_inputs.py` | `128` px | `8.0` (`32`) | `7.0` (`28`) | `32 + 28 = 60 <= 128` | `220` held-out boxes (`boxes` + `half_km`), two-sided `s240` coarse degradation (`60%` soft / `40%` chatter), `blur_plane = 0`, 15% scarce karst/pillar pool |
+| **7.5 m Terrain** | `stage_f/level_inputs.py` | `64` px (`MARGIN7`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | Direct `tgt = res`, feathered bare-earth margin (`_feather_bare_margin`), `beds()` `cnt >= 16.0`, two-sided `lv30` coarse degradation, `rim_w = 1.0`, `amount_mean` preserved |
+| **Walkable Detail (2/1/0.5 m)** | `stage_f/lv_walk_inputs.py` | `64` px (`I0`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | `256×256` strata beds via 128-bin GPU 1D LUT (`max_err < 0.001`), two-sided Pass-1 degradation on `42%` of `dx < 1.5`, `BLUR_BUCKETS <= 0.45`, `cop0` DC-centered in both train & exam |
+
+---
+
+## 4. Exact Teacher Launch Recipes (Copy-Paste Canonical)
+
+**Common Teacher Standards Across All 5 Stages:**
+- **Effective Batch Size:** `64` (`--batch 64` / `--bs-256 64`, or `--batch 32 --grad-accum 2` on A100 when needed for VRAM headroom).
+- **Step Budget:** `100,000` steps (`6.4M` tiles = `200k @ batch 32` parity). Extend further via `--resume` if any biome is still climbing.
+- **Optimizer & Schedule:** `lr = 2e-4` (240 m & Stage F) / `2.8e-4` (World Builder 1 km default), `warmup = 2000`, EDM2 inverse-sqrt `--lr-ref 20000` (independent of `--steps`, so any run can safely extend to `100,000+` via `--resume` with zero LR discontinuity), `weight_decay = 0.0`, `unc` grad clip + `isfinite(gn)` guard.
+- **Exam & Checkpointing:** `--exam-every 10000` (full held-out exam — NEVER `--exam-quick`), Stage F `--exam-steps 36`, Stage G `--exam-steps 20`, Drive sync every `2,000–2,500` steps, keep milestone/guide snapshots from the **same clean run**.
+
+### 4.1 World Builder (4 km → 1 km) — Blackwell G4 (96 GB)
+```bash
+python3 -u stage_g/g1_train.py \
+  --pack /content/g1_pack_v2 \
+  --fixture /content/exam960_v2_fixture.npz \
+  --out /content/g1_v3_clean_teacher \
+  --sync-dir gdrive:yomi-terrain/g1/v3_clean/teacher \
+  --g1-arch v2 \
+  --steps-256 100000 --bs-256 64 --lr-ref 20000 \
+  --family-share 0.65 --sketch-prob 0.60 \
+  --fine-sigma-prob 0.20 --sink-w 0.08 --flat-w 0.08 --ocean-w 0.05 \
+  --guide-steps 15000,30000,50000 \
+  --exam-every 10000 --exam-steps 20 --save-every 2500 \
+  --speed compile --amp
+```
+
+### 4.2 Mid-Scale Terrain (1 km → 240 m) — Blackwell G4 (96 GB)
+```bash
+python3 -u stage_g/g2_train.py \
+  --pack /content/g2_shards_v3 \
+  --fixture /content/exam240_v2_fixture.npz \
+  --out /content/g2_v3_teacher_out \
+  --sync-dir gdrive:yomi-terrain/g2/v3_fresh/teacher \
+  --steps-256 100000 --bs-256 64 --adam-lr 0.0002 --warmup 2000 --lr-ref 20000 \
+  --guide-steps 20000,45000,55000 \
+  --family-share 0.65 --paired-share 0.35 \
+  --hp-cells 2.0 --band-cells 2.5 --blur-prob 0.30 \
+  --fine-sigma-prob 0.20 --sink-w 0.10 --flat-w 0.08 \
+  --log-every 100 --val-every 2500 --save-every 2500 \
+  --exam-every 10000 --exam-steps 20 --workers 16 \
+  --speed compile --amp
+```
+
+### 4.3 30 m Terrain (240 m → 30 m) — A100-80GB or Blackwell G4 (TF32/FP32, NO `--amp`)
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+python3 -u stage_f/lv30_train.py \
+  --packs '/content/lv30_unpacked/lv30-*' \
+  --out /content/lv30_v4_tight_teacher \
+  --steps 100000 --batch 64 --lr 2e-4 --lr-ref 20000 \
+  --family-balance 0.80 --fine-sigma-prob 0.25 --struct-w 0.0 \
+  --exam-every 10000 --exam-steps 36 \
+  --workers 8 --speed compile \
+  --push gdrive:yomi-terrain/tier_b/lv30_v4_tight/teacher
+```
+*(If `batch=64` exceeds VRAM on a smaller GPU, use `--batch 32 --grad-accum 2` once supported; on 80 GB A100 / 96 GB G4 verify `nvidia-smi` after compile.)*
+
+### 4.4 7.5 m Terrain (30 m → 7.5 m) — A100-80GB (TF32/FP32, NO `--amp`)
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+python3 -u stage_f/level_train.py \
+  --packs '/content/lv75_unpacked/lv75-*' \
+  --out /content/lv75_v4_tight_teacher \
+  --steps 100000 --batch 64 --lr 2e-4 --lr-ref 20000 \
+  --family-balance 0.80 --fine-sigma-prob 0.25 --struct-w 0.0 \
+  --drop amount:0.45,beds:0.30,drain:0.20,cop_hp:0.10,climate:1.0,family:0.20,all:0.10 \
+  --exam-every 10000 --exam-steps 36 \
+  --ckpt-every 2000 --keep-steps 10000,20000,30000,40000,60000,80000,100000 \
+  --workers 8 --speed compile \
+  --push gdrive:yomi-terrain/tier_b/lv75_v4_tight/teacher
+```
+*(Verified on A100-80GB: ~48.1 GB VRAM at `batch=64`, ~89.3 img/s, 100% GPU utilization.)*
+
+### 4.5 Walkable Detail (2 m / 1 m / 0.5 m) — A100-80GB (TF32/FP32, NO `--amp`)
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+python3 -u stage_f/lv_walk_train.py \
+  --packs '/content/lvwalk_unpacked/lv_walk-*' \
+  --out /content/lvwalk_v5_clean_teacher \
+  --steps 100000 --batch 32 --grad-accum 2 --lr 2e-4 --lr-ref 20000 \
+  --share-2m 0.30 --share-1m 0.30 --share-05m 0.40 \
+  --family-balance 0.80 --scarce-share 0.15 \
+  --drop-beds 0.25 --drop-amount 0.30 \
+  --fine-sigma-prob 0.25 --struct-w 0.0 --blur-prob 0.20 \
+  --exam-every 10000 --exam-steps 36 \
+  --ckpt-every 2500 --milestone-every 10000 \
+  --workers 8 --speed compile \
+  --push gdrive:yomi-terrain/tier_b/lv_walk_v5_clean/teacher
+```
+*(Verified on A100-80GB: `batch 32 × grad-accum 2 = eff batch 64`, ~25.5 GB VRAM, ~88 img/s.)*
+
+---
+
+## 5. Milestone Evaluation & Gemini Pro Critic Gate (Every 10,000 Steps)
+
+At every `10,000`-step milestone:
+1. Download the full held-out exam outputs (`eval.jsonl` / `exam-*.json` + `exam_s*.jpg` / `grounds-*.npz`).
+2. Score **every single landform family and individual held-out window** — never average away weak spots:
+   - **1-pixel edge sharpness** (`lap_1px` / high-frequency detail vs real bare-earth LiDAR)
+   - **Sharpest 2% ridge crests & cliff lips** (`crest_p98` — catches rounded canyon rims and blunted badlands)
+   - **Dead-flat ground quietness** (`<3°` / `<2°` slope noise — catches mesa halo bleed and flat-ground chatter)
+   - **Hydrology & ocean flatness** (>10 m pits on Stage G; `0 m` ocean quietness on Norway/Andes coastlines)
+   - **Chained upstream handoffs** (2-pass Walkable, G1→G2, G2→30 m, 30 m→7.5 m, rough buyer sketches)
+3. Render exact-pixel 2× / 4× grayscale clay hillshades using **true NW 315° illumination** (`ly = -cos(alt)*cos(az)`).
+4. Submit both the full per-window raw numbers AND the exact-pixel close-up images to an independent **Google Gemini Pro (`Model="pro"`)** critic (`PerfectionAuditor`).
+   - **PASS:** Every single terrain family and chained test is indistinguishable (`>= 99%`) from real bare-earth LiDAR with zero artifacts. Advance to Autoguidance sweep & Distillation.
+   - **REJECT:** Keep training if still climbing cleanly, OR apply the exact surgical fix, update this recipe if rules changed, commit, and verify.
+
+---
+
+## 6. Distillation & Export Recipe (ONLY After Teacher Pro Critic PASS)
+
+1. **Autoguidance Sweep First:**
+   - Sweep guidance weight (`1.15–1.50`) using an earlier snapshot from the **same clean teacher run** (`--guide-steps` / `--keep-steps`). Pick the exact weight that maximizes worst-biome realism without adding overshoot or flat noise.
+2. **Two-Phase Distillation with Full-Resolution Sharpness & Chained Upstream Inputs:**
+   - Use Phase A (ECT / consistency warm-start) followed by Phase B (DMD2 + full-resolution `DemGradDiscHead` + `nyquist_sharpness_loss`).
+   - **Always wire real frozen upstream student outputs in Phase B** (`--g1-sync-ckpt` for 240 m, `--g2-onpolicy-ckpt` for 30 m, real chained upstream for 7.5 m and Walkable) and **recompute D8 drainage on the synthesized upstream coarse terrain** — never feed ground-truth coarse drainage alongside synthesized coarse heights.
+   - **1-Step vs 2-Step Rule:** Prefer 1-step only if every single biome stays `>= 99%` under Gemini Pro Critic inspection. If 1-step drops below 99% on ANY biome (canyons, badlands, fjords, karst, table mountains, chained passes), **ship 2-step** instead of compromising quality.
+3. **Distilled Pro Critic Gate:**
+   - Both standalone per-biome exams AND full end-to-end 5-stage chained cascades (`World Builder → Mid-Scale → 30 m → 7.5 m → 2 m → 0.5 m`) must earn a **Google Gemini Pro (`Model="pro"`) PASS** before export.
+4. **Production Export & Final Untouched Test:**
+   - Export all 5 verified models via `stage_g/g1_export.py`, `stage_g/g2_export.py`, and `stage_f/level_export.py` to:
+     - **Core ML (`.mlpackage`)** verified at **100% Apple Neural Engine (`0` off-ANE ops)**
+     - **Dynamic-batch ONNX (`.onnx`)** verified numerically against PyTorch
+   - Run the **ONCE-ONLY untouched `test` splits** for World Builder and Mid-Scale (+ 1,000 km hydrology check).
+   - Render final 5-stage showcase + **blind A/B comparison sheets** (keys saved strictly in separate `*_key.txt` files; never spoil keys in captions).
+
+---
+
+## 7. Cloud Operations, Budget & VM Rotation Rules
+
+- **Concurrency & Reserve:** Maximum **4 concurrent Colab GPUs** (`2× Blackwell G4 96 GB` + `2× A100-80GB`). Hard safety reserve: **never drop below `300.0` compute units**.
+- **Zero Orphans:** Always verify `colab sessions` shows only our named active sessions (zero unnamed `[?]` VMs) and `Active assignments: 0` when all work completes or stops.
+- **No Heavy Local Compute:** Never run training, distillation, or large inference on the user's Mac.
+- **12-Hour Colab VM Cap — Proactive 10-Hour Rotation:**
+  - Colab forcibly recycles VMs near ~12 hours of uptime.
+  - Around **~10 hours VM age**, wait for the latest Drive checkpoint sync (`ckpt_sync` / `sync-dir`), stop the old session cleanly, spin up a fresh session, and `--resume` with zero lost steps.
+- **Always Use `colab exec -s <session> --timeout 30 <<'EOF' ... EOF` (stdin)** — never `-c` or positional command arguments.
