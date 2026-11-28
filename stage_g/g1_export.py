@@ -72,9 +72,56 @@ def _real_earth_g1_parity(mod: E2.BakedG2Step, ml, oname: str, fixture_path: Pat
     return out
 
 
+def _real_earth_dynamic_g1_parity(net: torch.nn.Module, ml, oname: str, fixture_path: Path,
+                                  scale_meta: dict | None = None, v2_channels: bool = False,
+                                  steps_list: tuple[int, ...] = (10, 24)) -> dict:
+    fx = np.load(fixture_path, allow_pickle=False)
+    win_list = json.loads(str(fx["meta_json"]))["windows"]
+    meta = {w["name"]: w for w in win_list}
+    picks = [n for n in ("alps_dolomites_w", "colorado_plateau_w", "mississippi_floodplain_w") if n in meta][:3]
+    if not picks:
+        picks = [w["name"] for w in win_list[:2]]
+    sm = {**G1.DEFAULT_SCALE_META, **(scale_meta or {})}
+    out = {}
+    for st in steps_list:
+        per_step = {}
+        for name in picks:
+            w = meta[name]
+            c7 = fx[f"w_{name}_c7680"]
+            sea_c = fx[f"w_{name}_sea_c"]
+            sk_f, sc_f, csp_f = N1.prepare_canvas_cond_g1(
+                c7, sea_pad=sea_c, scale_meta=sm, sketch_s=0.0, keep_dr=1.0, v2_channels=v2_channels,
+            )
+            i0 = G1.PAD_MARGIN
+            csp = csp_f[:, i0:i0 + 256, i0:i0 + 256]
+            fi = G1.FAMILIES.index(G.norm_family(w["family"]))
+            cv = G.build_cond_vec_np(fi, True, 0.0, False)[None].astype(np.float32)
+            noise = G.world_noise(700 + fi, 0, 0, 256, 256, G1.OUT_CH)
+            with torch.no_grad():
+                ref = N.sample_g2(
+                    net.eval(), torch.from_numpy(csp)[None], torch.from_numpy(cv),
+                    steps=st, noise=torch.from_numpy(noise)[None], guide=1.0, amp=False,
+                ).numpy()[0]
+            got = E2.ane_sample_heun_np(ml, oname, csp, cv, noise, steps=st, td=net.td)
+            rel = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
+            h_ref = G1.decode_target_np(ref, sk_f[i0:i0 + 256, i0:i0 + 256], sc_f[i0:i0 + 256, i0:i0 + 256], sm)
+            h_got = G1.decode_target_np(got, sk_f[i0:i0 + 256, i0:i0 + 256], sc_f[i0:i0 + 256, i0:i0 + 256], sm)
+            diff = np.abs(h_got - h_ref)
+            per_step[name] = {
+                "finite": bool(np.isfinite(got).all()),
+                "y_rel_rms": round(rel, 5),
+                "elev_rms_m": round(float(np.sqrt(np.mean((h_got - h_ref) ** 2))), 3),
+                "p99_elev_diff_m": round(float(np.percentile(diff, 99)), 3),
+                "max_elev_diff_m": round(float(diff.max()), 3),
+                "res_corr": round(float(np.corrcoef(ref.ravel(), got.ravel())[0, 1]), 6),
+            }
+        out[f"heun_{st}step"] = per_step
+    return out
+
+
 def export_g1(ckpt_path: Path | None, out_dir: Path, fixture_path: Path | None = None,
               g1_arch: str = "v2", student_steps: int | None = None, sigma_mid: float | None = None,
-              skip_coreml: bool = False, skip_onnx: bool = False) -> dict:
+              skip_coreml: bool = False, skip_onnx: bool = False, dynamic_t: bool = False) -> dict:
     warnings.filterwarnings("ignore")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -87,6 +134,39 @@ def export_g1(ckpt_path: Path | None, out_dir: Path, fixture_path: Path | None =
         meta = N1.default_g1_arch_meta(dry_run=False, g1_arch=g1_arch)
         net = N1.build_g1_net(meta).to(dev).eval()
         scale_meta = N1.extract_scale_meta(meta)
+
+    v2_ch = (int(meta.get("spatial_in", G1.SPATIAL_IN)) == G1.V2_SPATIAL_IN)
+    if dynamic_t:
+        rep = {
+            "stage": "g1", "g1_arch": "v2" if v2_ch else "v1", "dynamic_t": True,
+            "spatial_in": int(net.cin), "td": int(net.td),
+            "params_m": round(sum(p.numel() for p in net.parameters()) / 1e6, 2), "scale": scale_meta,
+        }
+        if not skip_coreml:
+            import coremltools as ct
+            cm = E2.export_coreml_ane_dynamic(net, hw=G1.WIN, out_dir=out_dir, stem="g1_ane_dyn")
+            assert cm["off_ane"] == 0, f"G1 dynamic ops fell off ANE: {cm['off_ane_details']}"
+            assert cm["finite"] and cm["fp16_rel_rms"] < 0.05, f"G1 dynamic Core ML FP16 parity failed: {cm}"
+            if fixture_path is not None and Path(fixture_path).is_file():
+                ml = ct.models.CompiledMLModel(str(out_dir / "g1_ane_dyn.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE)
+                cm["chained_real_earth_parity"] = _real_earth_dynamic_g1_parity(
+                    net, ml, cm["output"], Path(fixture_path), scale_meta=scale_meta, v2_channels=v2_ch, steps_list=(10, 24),
+                )
+                for sk, sites in cm["chained_real_earth_parity"].items():
+                    for sname, srep in sites.items():
+                        assert srep["finite"] and srep["y_rel_rms"] < 0.05 and srep["res_corr"] > 0.995, (
+                            f"G1 dynamic {sk} ANE FP16 drift on {sname}: {srep}"
+                        )
+            rep["coreml_dyn"] = cm
+        if not skip_onnx:
+            onnx_rep = E2.export_onnx(net, out_dir / "g1_dyn.onnx")
+            assert onnx_rep["b1_256_rel_rms"] < 1e-3 and onnx_rep["b4_256_rel_rms"] < 1e-3 and onnx_rep["b3_128_rel_rms"] < 1e-3, (
+                f"G1 ONNX parity failed: {onnx_rep}"
+            )
+            rep["onnx_dyn"] = onnx_rep
+        (out_dir / "g1_export_report.json").write_text(json.dumps(rep, indent=2) + "\n")
+        print(json.dumps(rep, indent=2), flush=True)
+        return rep
 
     steps_eff = int(student_steps if student_steps is not None else meta.get("student_steps", 1))
     s_mid_eff = float(sigma_mid if sigma_mid is not None else meta.get("sigma_mid", N.SIGMA_MID_2STEP))
@@ -157,11 +237,12 @@ def main():
     ap.add_argument("--fixture", default="")
     ap.add_argument("--skip-coreml", action="store_true")
     ap.add_argument("--skip-onnx", action="store_true")
+    ap.add_argument("--dynamic-t", action="store_true", help="Export dynamic-sigma Core ML ANE denoiser for multi-step baking")
     a = ap.parse_args()
     export_g1(
         Path(a.ckpt) if a.ckpt else None, Path(a.out), Path(a.fixture) if a.fixture else None,
         g1_arch=a.g1_arch, student_steps=a.student_steps, sigma_mid=a.sigma_mid,
-        skip_coreml=a.skip_coreml, skip_onnx=a.skip_onnx,
+        skip_coreml=a.skip_coreml, skip_onnx=a.skip_onnx, dynamic_t=a.dynamic_t,
     )
 
 

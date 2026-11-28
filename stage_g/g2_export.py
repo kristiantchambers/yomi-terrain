@@ -90,6 +90,71 @@ class BakedG2Step(torch.nn.Module):
         return self.c_skip * x0 + self.c_out * out
 
 
+class DynamicG2Step(torch.nn.Module):
+    """Dynamic-sigma raw denoiser F_theta(x, t_sincos, cond_vec) for 100% ANE multi-step EDM baking.
+
+    Zero sin/cos ops inside Core ML so 100% of ops stay on ANE, while EDM preconditioning
+    (c_in * x_t and x_0 = c_skip * x_t + c_out * out) executes in FP32 around the ANE FP16 call
+    to prevent FP16 precision loss at low sigma (0.002 .. 0.05).
+    """
+
+    def __init__(self, net: torch.nn.Module):
+        super().__init__()
+        self.net = net
+
+    def forward(self, x: torch.Tensor, t_sincos: torch.Tensor, cond_vec: torch.Tensor) -> torch.Tensor:
+        te = self.net.temb(t_sincos) + self.net.cemb(cond_vec)
+        return self.net.forward_with_emb(x, te)
+
+
+def sigma_to_sincos_np(sigma: float, td: int) -> np.ndarray:
+    h2 = int(td) // 2
+    label = math.log(float(sigma)) / 4.0
+    f = np.exp(-np.arange(h2, dtype=np.float32) * (9.2 / h2))
+    ang = label * f * 100.0
+    return np.concatenate([np.sin(ang), np.cos(ang)], axis=0)[None, :].astype(np.float32)
+
+
+def ane_denoise_dynamic_np(ml, oname: str, x_t: np.ndarray, csp: np.ndarray, cv: np.ndarray,
+                           sigma: float, td: int, sd: float = 1.0) -> np.ndarray:
+    sig = float(sigma)
+    c_skip = (sd ** 2) / (sig ** 2 + sd ** 2)
+    c_out = sig * sd / math.sqrt(sig ** 2 + sd ** 2)
+    c_in = 1.0 / math.sqrt(sig ** 2 + sd ** 2)
+    xin = np.concatenate([(x_t * c_in).astype(np.float32), csp.astype(np.float32)], axis=0)[None]
+    tsc = sigma_to_sincos_np(sig, td)
+    f_out = np.asarray(
+        ml.predict({"x": xin.astype(np.float16), "t_sincos": tsc.astype(np.float16), "cond_vec": cv.astype(np.float16)})[oname],
+        np.float32,
+    )[0]
+    return (c_skip * x_t + c_out * f_out).astype(np.float32)
+
+
+def ane_sample_heun_np(ml, oname: str, csp: np.ndarray, cv: np.ndarray, noise: np.ndarray,
+                       steps: int, td: int, guide_ml=None, guide_oname: str | None = None,
+                       guide: float = 1.0, sig_lo: float = 0.4, sig_hi: float = 25.0) -> np.ndarray:
+    ts = (N.SMAX ** (1.0 / 7.0) + np.arange(steps, dtype=np.float64) / (steps - 1) * (N.SMIN ** (1.0 / 7.0) - N.SMAX ** (1.0 / 7.0))) ** 7.0
+    ts = np.concatenate([ts, np.zeros(1, dtype=np.float64)])
+    x = (noise * float(ts[0])).astype(np.float32)
+
+    def step_fn(xi: np.ndarray, ti: float) -> np.ndarray:
+        d = ane_denoise_dynamic_np(ml, oname, xi, csp, cv, ti, td)
+        if guide != 1.0 and guide_ml is not None and guide_oname is not None and (sig_lo <= ti <= sig_hi):
+            u = ane_denoise_dynamic_np(guide_ml, guide_oname, xi, csp, cv, ti, td)
+            d = d + (float(guide) - 1.0) * (d - u)
+        return d
+
+    for i in range(steps):
+        t, tn = float(ts[i]), float(ts[i + 1])
+        d = (x - step_fn(x, t)) / t
+        xn = x + (tn - t) * d
+        if tn > 0.0:
+            d2 = (xn - step_fn(xn, tn)) / tn
+            xn = x + (tn - t) * 0.5 * (d + d2)
+        x = xn.astype(np.float32)
+    return x
+
+
 def _real_earth_parity_check(mod: BakedG2Step, ml, oname: str, fixture_path: Path,
                              scale_meta: dict | None = None,
                              step1_mod: BakedG2Step | None = None, step1_ml=None,
@@ -99,7 +164,7 @@ def _real_earth_parity_check(mod: BakedG2Step, ml, oname: str, fixture_path: Pat
     metas = {m["name"]: m for m in json.loads(str(z["meta"].item()))}
     sm = {**G.DEFAULT_SCALE_META, **(scale_meta or {})}
     out = {}
-    picks = [n for n in ("alps_bernese", "co_grand_canyon") if n in metas]
+    picks = [n for n in ("alps_bernese", "co_grand_canyon", "co_painted_des") if n in metas]
     if len(picks) < 2:
         picks = [m["name"] for m in json.loads(str(z["meta"].item()))[:2]]
     for name in picks:
@@ -257,6 +322,190 @@ def export_coreml_ane(net: torch.nn.Module, hw: int, out_dir: Path, stem: str = 
     }
 
 
+def export_coreml_ane_dynamic(net: torch.nn.Module, hw: int, out_dir: Path, stem: str = "g2_dyn_ane",
+                              quant: str = "none") -> dict:
+    """Export DynamicG2Step to Core ML float16 mlprogram, verify 100% ANE placement & multi-sigma (80/1.5/0.02) parity."""
+    import coremltools as ct
+
+    warnings.filterwarnings("ignore")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    net.set_ane_mode(True)
+    try:
+        mod = DynamicG2Step(net.eval()).eval()
+        rng = np.random.default_rng(7)
+        x_np = rng.standard_normal((1, net.cin, hw, hw)).astype(np.float32)
+        cv_np = rng.standard_normal((1, net.cond_dim)).astype(np.float32)
+        tsc0 = sigma_to_sincos_np(N.SMAX, net.td)
+
+        with torch.no_grad():
+            traced = torch.jit.trace(mod, (torch.from_numpy(x_np), torch.from_numpy(tsc0), torch.from_numpy(cv_np)))
+
+        t0 = time.time()
+        ml = ct.convert(
+            traced,
+            inputs=[
+                ct.TensorType(name="x", shape=(1, net.cin, hw, hw), dtype=np.float16),
+                ct.TensorType(name="t_sincos", shape=(1, net.td), dtype=np.float16),
+                ct.TensorType(name="cond_vec", shape=(1, net.cond_dim), dtype=np.float16),
+            ],
+            outputs=[ct.TensorType(name="out", dtype=np.float16)],
+            convert_to="mlprogram",
+            compute_precision=ct.precision.FLOAT16,
+            compute_units=ct.ComputeUnit.CPU_AND_NE,
+            minimum_deployment_target=ct.target.macOS15,
+        )
+        if quant == "w8":
+            import coremltools.optimize as cto
+            ml = cto.coreml.linear_quantize_weights(
+                ml,
+                cto.coreml.OptimizationConfig(
+                    global_config=cto.coreml.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8")
+                ),
+            )
+
+        pkg = out_dir / f"{stem}.mlpackage"
+        if pkg.exists():
+            shutil.rmtree(pkg)
+        ml.save(str(pkg))
+        ml = ct.models.MLModel(str(pkg), compute_units=ct.ComputeUnit.CPU_AND_NE)
+        plan = plan_summary(ml, verbose=True)
+        off = [o for o in plan.get("off_ane", []) if o[1] != "none"]
+
+        spec = ml.get_spec().description
+        oname = spec.output[0].name
+        x_16, cv_16 = x_np.astype(np.float16), cv_np.astype(np.float16)
+
+        sigma_parity = {}
+        for sig in (80.0, 1.5, 0.02):
+            tsc = sigma_to_sincos_np(sig, net.td)
+            with torch.no_grad():
+                ref = mod(torch.from_numpy(x_np), torch.from_numpy(tsc), torch.from_numpy(cv_np)).numpy()
+            got = np.asarray(ml.predict({"x": x_16, "t_sincos": tsc.astype(np.float16), "cond_vec": cv_16})[oname], np.float32)
+            rel = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
+            sigma_parity[str(sig)] = {"finite": bool(np.isfinite(got).all()), "fp16_rel_rms": round(rel, 5)}
+
+        tsc_16 = tsc0.astype(np.float16)
+        for _ in range(5):
+            ml.predict({"x": x_16, "t_sincos": tsc_16, "cond_vec": cv_16})
+        ts = []
+        for _ in range(20):
+            t1 = time.perf_counter()
+            ml.predict({"x": x_16, "t_sincos": tsc_16, "cond_vec": cv_16})
+            ts.append((time.perf_counter() - t1) * 1e3)
+
+        dst = out_dir / f"{stem}.mlmodelc"
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(ml.get_compiled_model_path(), dst)
+        shutil.rmtree(pkg)
+    finally:
+        net.set_ane_mode(False)
+
+    max_rel = max(v["fp16_rel_rms"] for v in sigma_parity.values())
+    all_fin = all(v["finite"] for v in sigma_parity.values())
+    return {
+        "stem": stem,
+        "arch": getattr(net, "arch", "unknown"),
+        "dynamic_t": True,
+        "td": int(net.td),
+        "hw": hw,
+        "quant": quant,
+        "output": oname,
+        "ops": plan["ops"],
+        "ops_ane_pct": round(plan["ops_ane_pct"], 2),
+        "cost_ane_pct": round(plan["cost_ane_pct"], 2),
+        "off_ane": len(off),
+        "off_ane_details": off[:12],
+        "finite": all_fin,
+        "fp16_rel_rms": round(max_rel, 5),
+        "sigma_parity": sigma_parity,
+        "ms_median": round(float(np.median(ts)), 2),
+        "ms_p10": round(float(np.percentile(ts, 10)), 2),
+        "ms_p90": round(float(np.percentile(ts, 90)), 2),
+        "convert_s": round(time.time() - t0, 1),
+    }
+
+
+def _real_earth_dynamic_g2_parity(net: torch.nn.Module, ml, oname: str, fixture_path: Path,
+                                  scale_meta: dict | None = None, steps_list: tuple[int, ...] = (10, 20),
+                                  guide_net: torch.nn.Module | None = None, guide_ml=None,
+                                  guide_oname: str | None = None, guide: float = 1.0) -> dict:
+    """Measure full chained multi-step Heun Core ML FP16 ANE vs PyTorch FP32 parity on real Alps & Grand Canyon."""
+    z = np.load(fixture_path, allow_pickle=True)
+    metas = {m["name"]: m for m in json.loads(str(z["meta"].item()))}
+    sm = {**G.DEFAULT_SCALE_META, **(scale_meta or {})}
+    picks = [n for n in ("alps_bernese", "co_grand_canyon", "co_painted_des") if n in metas]
+    if len(picks) < 2:
+        picks = [m["name"] for m in json.loads(str(z["meta"].item()))[:2]]
+    ref_dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    net_ref = net.eval().to(ref_dev)
+    gnet_ref = guide_net.eval().to(ref_dev) if guide_net is not None else None
+    out = {}
+    try:
+        for st in steps_list:
+            per_step = {}
+            for name in picks:
+                m = metas[name]
+                i = m["idx"]
+                h320 = z[f"h448_{i}"][64:384, 64:384]
+                c960 = G.coarse_mean_960(h320)
+                sea_c = G.reconstruct_sea_plan_np(z[f"h448_{i}"], z[f"sea56_{i}"])[16:96, 16:96]
+                lake_f = z[f"lake448_{i}"][64:384, 64:384].astype(np.float32) / 255.0 if f"lake448_{i}" in z else None
+                sk_f, sc_f, csp_f = N.prepare_canvas_cond(
+                    c960, sea_c, sm, blur_s=0.0, drain_keep=True, lake_240=lake_f, lake_keep=(1.0 if lake_f is not None else 0.0)
+                )
+                if csp_f.shape[0] > net.cin - G.OUT_CH:
+                    csp_f = csp_f[:net.cin - G.OUT_CH]
+                i0 = G.PAD_MARGIN
+                csp = csp_f[:, i0:i0 + 256, i0:i0 + 256]
+                fi = G.FAMILIES.index(G.norm_family(m["family"]))
+                cv = (G.build_cond_vec_np(fi, True, source_is_lidar=1.0, source_told=True) if net.cin >= 10
+                      else G.build_cond_vec_np(fi, True, 0.0, False))[None].astype(np.float32)
+                noise = G.world_noise(100 + i, 96, 96, 256, 256, G.OUT_CH)
+                with torch.no_grad():
+                    ref = N.sample_g2(
+                        net_ref, torch.from_numpy(csp)[None].to(ref_dev), torch.from_numpy(cv).to(ref_dev),
+                        steps=st, noise=torch.from_numpy(noise)[None].to(ref_dev),
+                        guide=guide, guide_net=gnet_ref, apg_eta=1.0, amp=False,
+                    ).cpu().numpy()[0]
+                got = ane_sample_heun_np(
+                    ml, oname, csp, cv, noise, steps=st, td=net.td,
+                    guide_ml=guide_ml, guide_oname=guide_oname, guide=guide,
+                )
+                rel = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
+                h_ref = G.decode_target_np(ref, sk_f[i0:i0 + 256, i0:i0 + 256], sc_f[i0:i0 + 256, i0:i0 + 256], sm)
+                h_got = G.decode_target_np(got, sk_f[i0:i0 + 256, i0:i0 + 256], sc_f[i0:i0 + 256, i0:i0 + 256], sm)
+                diff = np.abs(h_got - h_ref)
+                # Check flat-ground (<2 deg) Laplacian parity to ensure zero FP16 low-sigma chatter
+                from scipy import ndimage
+                gy_r, gx_r = np.gradient(h_ref.astype(np.float64), G.DX)
+                fm = np.degrees(np.arctan(np.hypot(gx_r, gy_r))) < 2.0
+                if fm.sum() > 32:
+                    fl_ref = float(np.median(np.abs(ndimage.laplace(h_ref.astype(np.float64)))[fm]))
+                    fl_got = float(np.median(np.abs(ndimage.laplace(h_got.astype(np.float64)))[fm]))
+                    flat_ratio = round(fl_got / max(fl_ref, 1e-6), 4)
+                else:
+                    flat_ratio = 1.0
+                per_step[name] = {
+                    "finite": bool(np.isfinite(got).all()),
+                    "y_rel_rms": round(rel, 5),
+                    "elev_rms_m": round(float(np.sqrt(np.mean((h_got - h_ref) ** 2))), 3),
+                    "p99_elev_diff_m": round(float(np.percentile(diff, 99)), 3),
+                    "max_elev_diff_m": round(float(diff.max()), 3),
+                    "flat_lap_ane_over_fp32": flat_ratio,
+                    "elev_corr": round(float(np.corrcoef(h_ref.ravel(), h_got.ravel())[0, 1]), 6),
+                    "res_corr": round(float(np.corrcoef(ref.ravel(), got.ravel())[0, 1]), 6),
+                }
+            out[f"heun_{st}step"] = per_step
+    finally:
+        net.to("cpu")
+        if guide_net is not None:
+            guide_net.to("cpu")
+    return out
+
+
 class _OnnxWrapper(torch.nn.Module):
     def __init__(self, net: torch.nn.Module):
         super().__init__()
@@ -378,12 +627,56 @@ def selftest(full: bool = False):
 
 
 def export_checkpoint(ckpt_path: Path, out_dir: Path, stem: str = "g2", hw: int = G.WIN,
-                      quant: str = "none", fixture_path: Path | None = None) -> dict:
+                      quant: str = "none", fixture_path: Path | None = None,
+                      dynamic_t: bool = False, guide_ckpt: Path | None = None, guide: float = 1.0) -> dict:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     net, ck_info = N.load_g2_from_ckpt(ckpt_path, "cpu")
     meta = ck_info["meta"]
     scale_meta = N.extract_scale_meta(meta)
+
+    if dynamic_t:
+        import coremltools as ct
+        ane_dyn = export_coreml_ane_dynamic(net, hw=hw, out_dir=out_dir, stem=f"{stem}_dyn_ane", quant=quant)
+        onnx = export_onnx(net, out_dir / f"{stem}.onnx")
+        assert ane_dyn["off_ane"] == 0, f"Dynamic ops fell off ANE: {ane_dyn['off_ane_details']}"
+        assert ane_dyn["finite"] and ane_dyn["fp16_rel_rms"] < 0.05, f"Dynamic FP16 parity failed: {ane_dyn}"
+        assert onnx["b1_256_rel_rms"] < 1e-4 and onnx["b4_256_rel_rms"] < 1e-4 and onnx["b3_128_rel_rms"] < 1e-4, "ONNX parity failed"
+
+        guide_net, guide_ane, guide_onnx, guide_ml, guide_oname = None, None, None, None, None
+        if guide_ckpt is not None and Path(guide_ckpt).is_file():
+            guide_net, _ = N.load_g2_from_ckpt(guide_ckpt, "cpu")
+            guide_ane = export_coreml_ane_dynamic(guide_net, hw=hw, out_dir=out_dir, stem=f"{stem}_guide_dyn_ane", quant=quant)
+            guide_onnx = export_onnx(guide_net, out_dir / f"{stem}_guide.onnx")
+            assert guide_ane["off_ane"] == 0, f"Guide dynamic ops fell off ANE: {guide_ane['off_ane_details']}"
+            assert guide_ane["finite"] and guide_ane["fp16_rel_rms"] < 0.05, f"Guide dynamic FP16 parity failed: {guide_ane}"
+            guide_ml = ct.models.CompiledMLModel(str(out_dir / f"{stem}_guide_dyn_ane.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE)
+            guide_oname = guide_ane["output"]
+
+        chained_parity = {}
+        if fixture_path is not None and fixture_path.is_file() and hw == 256:
+            ml = ct.models.CompiledMLModel(str(out_dir / f"{stem}_dyn_ane.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE)
+            chained_parity = _real_earth_dynamic_g2_parity(
+                net, ml, ane_dyn["output"], fixture_path, scale_meta=scale_meta,
+                steps_list=(10, 20), guide_net=guide_net, guide_ml=guide_ml, guide_oname=guide_oname, guide=guide,
+            )
+            for sk, sites in chained_parity.items():
+                for sname, srep in sites.items():
+                    assert srep["finite"] and srep["y_rel_rms"] < 0.05 and srep["res_corr"] > 0.995, (
+                        f"Real Earth dynamic {sk} ANE FP16 drift on {sname}: {srep}"
+                    )
+
+        rep = {
+            "ckpt": str(ckpt_path), "guide_ckpt": (str(guide_ckpt) if guide_ckpt else None),
+            "guide": float(guide), "ckpt_info": ck_info,
+            "ane_dyn": ane_dyn, "onnx": onnx,
+            "guide_ane_dyn": guide_ane, "guide_onnx": guide_onnx,
+            "chained_real_earth_parity": chained_parity,
+        }
+        (out_dir / f"{stem}_export_report.json").write_text(json.dumps(rep, indent=1) + "\n")
+        print(json.dumps(rep, indent=1), flush=True)
+        return rep
+
     steps = int(meta.get("student_steps", 1))
     sigma_mid = float(meta.get("sigma_mid", N.SIGMA_MID_2STEP))
 
@@ -441,9 +734,16 @@ if __name__ == "__main__":
     ap.add_argument("--stem", default="g2")
     ap.add_argument("--hw", type=int, default=G.WIN)
     ap.add_argument("--quant", choices=("none", "w8"), default="none")
+    ap.add_argument("--dynamic-t", action="store_true", help="Export dynamic-sigma Core ML ANE denoiser for multi-step baking")
+    ap.add_argument("--guide-ckpt", default="", help="Optional Autoguidance guide checkpoint for dynamic-t baking")
+    ap.add_argument("--guide", type=float, default=1.0, help="Autoguidance weight for chained real-Earth parity verification")
     a = ap.parse_args()
     if a.selftest or a.full_bench:
         selftest(full=a.full_bench)
     elif a.ckpt:
         fix = Path(a.fixture) if a.fixture else None
-        export_checkpoint(Path(a.ckpt), Path(a.out), stem=a.stem, hw=a.hw, quant=a.quant, fixture_path=fix)
+        gck = Path(a.guide_ckpt) if a.guide_ckpt else None
+        export_checkpoint(
+            Path(a.ckpt), Path(a.out), stem=a.stem, hw=a.hw, quant=a.quant, fixture_path=fix,
+            dynamic_t=a.dynamic_t, guide_ckpt=gck, guide=a.guide,
+        )
