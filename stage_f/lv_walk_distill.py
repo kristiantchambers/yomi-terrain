@@ -189,6 +189,9 @@ def main():
     pass1_net = None
     if a.pass1_ckpt == "ect":
         pass1_net = anchor_net
+    elif a.pass1_ckpt == "live":
+        pass1_net = eval_ema.net
+        print(f"Using live updating student EMA for on-policy Pass-1 rollouts (prob={a.pass1_prob})", flush=True)
     elif a.pass1_ckpt and Path(a.pass1_ckpt).is_file():
         pass1_net = make_net().eval()
         pass1_net.load_state_dict(load_weights(a.pass1_ckpt))
@@ -468,9 +471,9 @@ def main():
         anchor_net.load_state_dict(eval_ema.net.state_dict())
         set_requires_grad(anchor_net, False)
         if pass1_net is None and a.pass1_prob > 0.0:
-            # Automatically use frozen ECT snapshot for on-policy Pass-1 rollouts if none given!
-            pass1_net = anchor_net
-            print(f"[Phase B walk] using Phase A ECT anchor for on-policy Pass-1 rollouts (prob={a.pass1_prob})", flush=True)
+            # Automatically use live updating student EMA for on-policy Pass-1 rollouts (avoids stale blurry ECT mismatch!)
+            pass1_net = eval_ema.net
+            print(f"[Phase B walk] using live student EMA for on-policy Pass-1 rollouts (prob={a.pass1_prob})", flush=True)
         torch.save(eval_ema.net.state_dict(), out / "student-ect.pt")
         ect_push = [ck, meta_f, out / "student-ect.pt"]
         if EW.FIX.exists() and not a.dry_run:
@@ -505,7 +508,7 @@ def main():
 
     # ==== PHASE B: Fixed-Normalizer DMD2 (5:1 TTUR, Split-FP32 <0.25) + Detached Multi-Scale PatchGAN + Optional DemGrad ====
     if pass1_net is None and a.pass1_prob > 0.0:
-        pass1_net = anchor_net
+        pass1_net = eval_ema.net
     t_log, nan_streak = time.time(), 0
     seen_dmd, seen_gan, seen_dem, seen_anc, seen_f, seen_d = [], [], [], [], [], []
     while dmd_done < a.dmd_steps:
