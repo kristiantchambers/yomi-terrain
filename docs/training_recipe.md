@@ -144,18 +144,17 @@ python3 -u stage_f/level_train.py \
 ```
 
 ### 4.5 Walkable Detail (2 m / 1 m / 0.5 m) — A100-40GB / A100-80GB (Static-Shape Split-FP32 `--amp`, Native `--batch 64`, Strict FP32 Exams)
-*(On-policy chained 2-pass conditioning in `stage_f/lv_walk_train.py`: when `--pass1-ckpt` is supplied (e.g., frozen 1-step `student-g2000.pt`), `0.5 m` rows use `--pass1-prob 0.35` with fallback synthetic `p_05=0.0` (exact 50/50 clean vs on-policy Pass-1 inside `keep_am=0` at `--drop-amount 0.55`), forwarding `fam_vec[:, 6:26]` into eager bf16 `pass1_net`, computing intrinsic `am_raw` strictly from unblurred `(r0, sc_m_sharp)` with `keep_am=0` forced on all `is_syn_c | do_deg_c` rows, and evaluating 1D strata LUT `beds256` on actual coarse `u4_w + c_mean`; `1 m / 2 m` keep `--blur-prob 0.10`. When `--pass1-ckpt` is empty, `0.5 m` falls back to `p_05=0.18` mild two-sided degradation.)*
+*(Verified lesson from `Step 70,000` Pro Critic audit: **NEVER pass `--pass1-ckpt` stochastic upstream rollouts into supervised pixel-aligned MSE teacher training** — 2–6 m horizontal ridge shifts in `c_syn` vs real 0.5 m LiDAR cause pixel-MSE to explode steep alpine cascades (`casc_glacial` `lap1 1.68 -> 1.90x`) and blur moderate karst cascades (`0.907 -> 0.857`). Keep supervised teachers strictly on pixel-aligned real data (`--pass1-ckpt ""`) with clean unblurred `am_raw` + `keep_am=0` on degraded rows; perform ALL stochastic upstream on-policy chaining (`--lv75-onpolicy-ckpt` + `--pass1-ckpt`) strictly inside unpaired Phase B DMD2 distillation (`stage_f/lv_walk_distill.py`). Locked Walkable teacher checkpoint: **`ema-step60000-0.1.pt`** (`20/20`, `am=0.996`, `flats=0.992`, `over45=1.007`, `over60=1.002`).)*
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 python3 -u stage_f/lv_walk_train.py \
   --packs '/content/lvwalk_unpacked/lv_walk-*' \
   --out /content/lvwalk_v5_clean_teacher \
-  --steps 80000 --batch 64 --grad-accum 1 --lr 2e-4 --lr-ref 20000 \
+  --steps 60000 --batch 64 --grad-accum 1 --lr 2e-4 --lr-ref 20000 \
   --share-2m 0.30 --share-1m 0.30 --share-05m 0.40 \
   --family-balance 0.80 --scarce-share 0.20 \
   --drop-beds 0.25 --drop-amount 0.55 \
   --fine-sigma-prob 0.25 --struct-w 0.0 --blur-prob 0.10 \
-  --pass1-ckpt /content/student-g2000.pt --pass1-prob 0.35 \
   --exam-every 10000 --exam-steps 36 \
   --ckpt-every 2000 --milestone-every 10000 --minutes 300.0 \
   --workers 8 --speed compile --amp \
@@ -258,6 +257,7 @@ At every `10,000`-step milestone:
 | Weak `/sc_norm` ocean guard & overly tight `lap < 4.5` flat mask | `36.6 m` Norway ocean ripples; `2.48×` Andes coast benches excluded from flat guard | EDM-parity ocean guard (`w_edm/exp(uw)<=250`, `<0.50`, `sea>0.55`, `ocean_w=0.025`); mask 1 km flats to `< 2°` & `lap < 15.0` (`<0.08`) |
 | Unmasked trench/cliff `sc_eff` bleed & `S_FLOOR=1.0 m` in G1 | `2.48×` Andes coast pimples, `36.6 m` Norway ocean ripples, `40–44%` soft Amazon/Mississippi floodplains | Coarse-`c7` `sea_c`-separated land/sea `sc_eff` in `g1_geometry.py` + `S_FLOOR=0.35 m` + floodplain-inclusive `fit_scale_g1` (`hs>0.5 & rr>0.45`) |
 | Missing `boxes`/`half_km` in `lv30_inputs.py` & `("lon","lat")` in `lv_walk_train.py` | Held-out & Alaska/non-commercial windows leaked into shards | Fixed loaders + double hygiene check at pack & load + startup log verification |
+| Stochastic `--pass1-ckpt` upstream rollouts inside supervised pixel-MSE `lv_walk_train.py` | 2–6 m ridge phase-shift exploded steep alpine cascade (`casc_glacial lap1 1.68 -> 1.90x`) & blurred karst (`0.907 -> 0.857`) | NEVER chain stochastic upstream models into pixel-aligned MSE teachers; run ALL upstream on-policy chaining strictly in unpaired Phase B DMD2 distillation (with shift-invariant symmetric `deficit_mult=1.0` sharpness loss on `is_syn` rows only) |
 | Uncentered `cop0` in `exam_walk.py` | Train/eval DC-offset mismatch on Walkable exams | Exact `up4_c - up4_c.mean(...)` parity in both train and exam |
 | `c960_blur` typo & GT drainage leak in `g2_distill.py` | Crash + train/eval drainage mismatch in G1→G2 sync | Fixed `"c960_b"` key + recompute D8 `dr_c` on G1-synthesized heights |
 | Undershooting at batch 32 × 60k (`1.92M` tiles) | Only 30% of 200k@32 parity; undertrained teachers | Always effective batch 64 × 100,000 steps (`6.4M` tiles) + 2-minute speed gate |
