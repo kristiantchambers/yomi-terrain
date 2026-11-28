@@ -174,15 +174,15 @@ class PacksWalk:
         return pairs
 
     def make_raw_batch(self, rng, batch, share_2m=0.30, share_1m=0.30, share_05m=0.40, family_balance=0.80, scarce_share=0.15):
-        """Fast CPU batch fetch + D4 dihedral aug + full-256x256 up4 strata beds lookup (matching exam_walk.py)."""
+        """Ultra-fast CPU batch fetch + D4 dihedral aug + 128-entry 1D strata LUT (evaluated at full 256x256 on GPU)."""
         pairs = self.sample_indices(rng, batch, share_2m, share_1m, share_05m, family_balance=family_balance, scarce_share=scarce_share)
+        LUT_N = 128
         rs = np.empty((batch, I.WIN, I.WIN), dtype=np.float32)
         cs = np.empty((batch, I.BOX, I.BOX), dtype=np.float32)
         ar = np.empty((batch, I.BOX, I.BOX), dtype=np.float32)
-        bd = np.empty((batch, I.WIN, I.WIN), dtype=np.float32)
+        bd = np.zeros((batch, LUT_N + 2), dtype=np.float32)  # [z_lo, inv_step, lut[0..127]]
         cv = np.empty((batch, I.COND_DIM), dtype=np.float32)
         dxs = np.empty((batch,), dtype=np.float32)
-        sl = slice(I.I0, I.I0 + I.WIN)
         for b, (pi, k) in enumerate(pairs):
             r0 = np.array(self.res0[pi][k], dtype=np.float32)
             c0 = np.array(self.coarse[pi][k], dtype=np.float32)
@@ -191,14 +191,17 @@ class PacksWalk:
             cm = float(self.cmean_arr[pi][k])
             sq = self.sq_names[pi][k]
             prof = self.profiles[pi].get(sq)
-            # Evaluate strata beds on full 256x256 cubic-upsampled elevation (matches exam_walk.py bit-for-bit!)
+            # Build 128-bin 1D elevation LUT on CPU (<0.02 ms), evaluated on full 256x256 up4(c0)+cm on GPU!
             if prof is not None:
-                c_up = I.up4_np(c0)[sl, sl] + cm
+                z_lo = float(c0.min()) + cm - 25.0
+                z_hi = float(c0.max()) + cm + 25.0
+                span = max(z_hi - z_lo, 1.0)
+                z_grid = np.linspace(z_lo, z_lo + span, LUT_N, dtype=np.float32)
                 smooth_m = float(rng.uniform(3.0, 12.0))
                 z_jit = float(rng.uniform(-0.4 * smooth_m, 0.4 * smooth_m))
-                b0 = I.sample_beds_from_profile(prof, c_up, smooth_m=smooth_m, z_jitter_m=z_jit)
-            else:
-                b0 = np.zeros((I.WIN, I.WIN), dtype=np.float32)
+                bd[b, 0] = z_lo - cm  # relative to zero-mean c0 so GPU evaluates directly on u4_sharp!
+                bd[b, 1] = float(LUT_N - 1) / span
+                bd[b, 2:] = I.sample_beds_from_profile(prof, z_grid, smooth_m=smooth_m, z_jitter_m=z_jit)
 
             rot = int(rng.integers(0, 4))
             flp = bool(rng.integers(0, 2))
@@ -206,16 +209,13 @@ class PacksWalk:
                 r0 = np.rot90(r0, rot)
                 c0 = np.rot90(c0, rot)
                 a0 = np.rot90(a0, rot)
-                b0 = np.rot90(b0, rot)
             if flp:
                 r0 = np.fliplr(r0)
                 c0 = np.fliplr(c0)
                 a0 = np.fliplr(a0)
-                b0 = np.fliplr(b0)
             rs[b] = r0
             cs[b] = c0
             ar[b] = a0
-            bd[b] = b0
             cv[b] = self.cvec_base[pi][k]
             dxs[b] = dx
         return (torch.from_numpy(rs), torch.from_numpy(cs), torch.from_numpy(ar),
@@ -456,7 +456,20 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     cop_hp = (hp_w / (I.HP_MULT * dxb)).clamp(-20.0, 20.0)
     log_sc = (torch.log(sc_rel.clamp(min=1e-5)) / 3.0).clamp(-4.0, 4.0)
 
-    if beds256.shape[-1] != I.WIN or beds256.shape[-2] != I.WIN:
+    if beds256.ndim == 2:
+        # 1D LUT [B, LUT_N+2] evaluated on full 256x256 cubic-upsampled elevation u4_sharp + c_mean on GPU!
+        z_lo_rel = beds256[:, 0].view(B, 1, 1)
+        inv_step = beds256[:, 1].view(B, 1, 1)
+        lut = beds256[:, 2:]
+        lut_n = lut.shape[1]
+        z_rel = u4_sharp + c_mean  # matches c0 (un-centered) since z_lo_rel = z_lo - cm
+        u_lut = ((z_rel - z_lo_rel) * inv_step).clamp(0.0, float(lut_n - 1) - 1e-4)
+        lo_idx = u_lut.long()
+        frac = u_lut - lo_idx.float()
+        v0 = torch.gather(lut, 1, lo_idx.reshape(B, -1)).view(B, I.WIN, I.WIN)
+        v1 = torch.gather(lut, 1, (lo_idx + 1).clamp(max=lut_n - 1).reshape(B, -1)).view(B, I.WIN, I.WIN)
+        beds256 = (v0 * (1.0 - frac) + v1 * frac).clamp(0.0, 1.0)
+    elif beds256.shape[-1] != I.WIN or beds256.shape[-2] != I.WIN:
         beds256 = F.interpolate(beds256[:, None], size=(I.WIN, I.WIN), mode="bilinear", align_corners=False)[:, 0]
 
     cond_sp = torch.nan_to_num(torch.stack([
