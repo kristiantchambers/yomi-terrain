@@ -66,7 +66,7 @@ Run all 6 checks before starting a fresh teacher run:
 | **World Builder (1 km)** | `stage_g/g1_geometry.py` | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32`; `AMAP=8.0` (`4σ=32 <= 32`) | Wide `4.0/4.0` Voronoi scale floor (`sketch_s > 0`), `keep_hp=0` if `sketch_s>=0.45`, `amap * (1 - oc64)`, `>55N` shelf sea-mask repair |
 | **Mid-Scale (240 m)** | `stage_g/g2_train.py` CLI (`--hp-cells 2.0 --band-cells 2.5`) | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32` | `3×` table mountains sampling boost, 4-scale `(1,2,4,8)` sink guard, `<2°` masked flat RMS |
 | **30 m Terrain** | `stage_f/lv30_inputs.py` | `128` px | `8.0` (`32`) | `7.0` (`28`) | `32 + 28 = 60 <= 128` | `220` held-out boxes (`boxes` + `half_km`), two-sided `s240` coarse degradation (`60%` soft / `40%` chatter), `blur_plane = 0`, 15% scarce karst/pillar pool |
-| **7.5 m Terrain** | `stage_f/level_inputs.py` | `64` px (`MARGIN7`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | Direct `tgt = res`, feathered bare-earth margin (`_feather_bare_margin`), `beds()` `cnt >= 16.0`, two-sided `lv30` coarse degradation, `rim_w = 1.0`, `amount_mean` preserved |
+| **7.5 m Terrain** | `stage_f/level_inputs.py` | `64` px (`MARGIN7`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | Direct `tgt = res`, `fit()` `(sv>0.05)&(rv>0.015)`, feathered bare-earth margin, `beds()` `cnt>=16`, `coarse_deg_prob=0.45` (soft `0.20–0.75`, atten `0.60–0.88`), `stride=192` + `tent(256)` draw, normalized `label`, `rim_w=1.0`, `amount_mean` preserved |
 | **Walkable Detail (2/1/0.5 m)** | `stage_f/lv_walk_inputs.py` | `64` px (`I0`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | `256×256` strata beds via 128-bin GPU 1D LUT (`max_err < 0.001`), two-sided Pass-1 degradation on `42%` of `dx < 1.5`, `BLUR_BUCKETS <= 0.45`, `cop0` DC-centered in both train & exam |
 
 ---
@@ -131,14 +131,14 @@ python3 -u stage_f/lv30_train.py \
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 python3 -u stage_f/level_train.py \
   --packs '/content/lv75_unpacked/lv75-*' \
-  --out /content/lv75_v4_tight_teacher \
+  --out /content/lv75_v4_tight_b_teacher \
   --steps 100000 --batch 64 --lr 2e-4 --warmup 2000 --lr-ref 20000 \
   --family-balance 0.80 --fine-sigma-prob 0.25 --struct-w 0.0 \
   --drop amount:0.45,beds:0.30,drain:0.20,cop_hp:0.10,climate:1.0,family:0.20,all:0.10 \
   --exam-every 10000 --exam-steps 36 \
   --ckpt-every 2000 --push-every 2000 --keep-steps 10000,20000,30000,40000,60000,80000,100000 \
   --workers 8 --speed compile --amp --minutes 240 \
-  --push gdrive:yomi-terrain/tier_b/lv75_v4_tight/teacher
+  --push gdrive:yomi-terrain/tier_b/lv75_v4_tight_b/teacher
 ```
 
 ### 4.5 Walkable Detail (2 m / 1 m / 0.5 m) — A100-80GB (Static-Shape Split-FP32 `--amp`, Native `--batch 64`, Strict FP32 Exams)

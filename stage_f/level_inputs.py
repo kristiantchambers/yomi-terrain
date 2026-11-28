@@ -111,7 +111,7 @@ def fit(pairs):
         m = slice(24, -24, 16)
         sv = s[m, m].ravel()
         rv = r[m, m].ravel()
-        ok = (sv > 0.15) & (rv > 0.05)
+        ok = (sv > 0.05) & (rv > 0.015)
         if ok.any():
             xs.append(np.log(sv[ok]))
             ys.append(np.log(rv[ok]))

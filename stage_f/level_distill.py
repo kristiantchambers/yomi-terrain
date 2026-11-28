@@ -85,15 +85,22 @@ def draw_fewstep(net, meta, g30, label, clim, n, nsteps, mid_sigma, dev, seed=11
         bf, bt = zeros, zeros
     sp_full = torch.stack([cop7[0], hp[0] / 20.0, torch.log(scale[0]) / 3.0, drain[0], ones, bf, bt], 0)
 
-    fam_idx = LT.FAMILIES.index(label) if label in LT.FAMILIES else -1
+    fam_norm = str(label).strip().lower().replace(" ", "_").replace("-", "_") if label else ""
+    fam_idx = LT.FAMILIES.index(fam_norm) if fam_norm in LT.FAMILIES else -1
     # Commercial-clean: zero WorldClim (clim=None)
-    cv_one = torch.from_numpy(LT.build_cond_vec_np(amount_val or 0.0, amount_val is not None, None, False, fam_idx, True)).to(dev)
+    cv_one = torch.from_numpy(LT.build_cond_vec_np(amount_val or 0.0, amount_val is not None, None, False, fam_idx, fam_idx >= 0)).to(dev)
 
-    w1 = torch.from_numpy(np.hanning(tile + 2)[1:-1].astype(np.float32)).to(dev)
+    stride = (tile * 3) // 4  # 192 for tile=256 (64-px linear tent ramps, 128x128 unblended core matching C++ runtime!)
+    ramp = max(tile - stride, 1)
+    t1 = np.ones(tile, dtype=np.float32)
+    r_w = (np.arange(ramp, dtype=np.float32) + 0.5) / float(ramp)
+    t1[:ramp] = r_w
+    t1[-ramp:] = r_w[::-1]
+    w1 = torch.from_numpy(t1).to(dev)
     w2 = w1[:, None] * w1[None, :]
     noise = torch.randn((n, n), generator=torch.Generator().manual_seed(seed)).to(dev)
     noise2 = torch.randn((n, n), generator=torch.Generator().manual_seed(seed + 10007)).to(dev) if nsteps >= 2 else None
-    starts = sorted(set(list(range(0, n - tile + 1, tile // 2)) + [n - tile]))
+    starts = sorted(set(list(range(0, n - tile + 1, stride)) + [n - tile]))
     acc = torch.zeros((n, n), device=dev)
     wsum = torch.zeros((n, n), device=dev)
     jobs = [(a, b) for a in starts for b in starts]
@@ -440,7 +447,7 @@ def main():
                 is_syn = do_syn_c.to(dev, non_blocking=True)
 
         # Avoid double-degrading on-policy synthetic rows (coarse_deg_prob=0.0 when allow_onpolicy has synthetic rows)
-        deg_p = 0.0 if bool(is_syn.any()) else 0.30
+        deg_p = 0.0 if bool(is_syn.any()) else 0.45
         y, cond_sp, cond_vec = LT.assemble_gpu_batch(r_in, c30_in, ar_in, bd, cv, meta, H, drop, 0.12, gen, coarse_deg_prob=deg_p)
         return y, cond_sp, cond_vec, is_syn, h_real_clean
 

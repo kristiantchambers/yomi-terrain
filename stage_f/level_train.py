@@ -265,7 +265,7 @@ def fit_scale(packs, rng, n=1500):
 
 
 def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount_noise, gen,
-                       return_sc=False, coarse_deg_prob=0.30):
+                       return_sc=False, coarse_deg_prob=0.45):
     """Fully vectorized GPU assembly with two-sided lv30 coarse degradation (soft + chattery) against clean h75."""
     dev = res.device
     B = res.shape[0]
@@ -287,7 +287,7 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
                 do_bl_c = do_soft_c & (u_k_c < 0.55)
                 do_at_c = do_soft_c & (u_k_c >= 0.55)
                 if bool(do_bl_c.any()):
-                    buckets = (0.15, 0.25, 0.35, 0.45)
+                    buckets = (0.20, 0.35, 0.55, 0.75)
                     b_idx_c = torch.randint(0, len(buckets), (B,), generator=gen)
                     for bi, sig in enumerate(buckets):
                         sel_c = do_bl_c & (b_idx_c == bi)
@@ -298,7 +298,7 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
                     n_at = int(do_at_c.sum())
                     sel_at = torch.nonzero(do_at_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
                     c_low = LI.gauss_t(c30[sel_at], 1.2)
-                    g = (0.75 + 0.18 * torch.rand((n_at, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                    g = (0.60 + 0.28 * torch.rand((n_at, 1, 1), generator=gen)).to(dev, non_blocking=True)
                     c_in[sel_at] = c_low + g * (c30[sel_at] - c_low)
             if bool(do_chat_c.any()):
                 n_ch = int(do_chat_c.sum())
@@ -385,14 +385,20 @@ def draw(net, meta, g30, label, clim, n, steps, dev, seed=11, i0=64, tile=256,
         bf, bt = zeros, zeros
     sp_full = torch.stack([cop7[0], hp[0] / 20.0, torch.log(scale[0]) / 3.0, drain[0], ones, bf, bt], 0)
 
-    fam_idx = FAMILIES.index(label) if label in FAMILIES else -1
-    cl_row = [float(v) for v in clim.split(",")] if clim else None
-    cv_one = torch.from_numpy(build_cond_vec_np(amount_val or 0.0, amount_val is not None, cl_row, True, fam_idx, True)).to(dev)
+    fam_norm = str(label).strip().lower().replace(" ", "_").replace("-", "_") if label else ""
+    fam_idx = FAMILIES.index(fam_norm) if fam_norm in FAMILIES else -1
+    cv_one = torch.from_numpy(build_cond_vec_np(amount_val or 0.0, amount_val is not None, None, False, fam_idx, fam_idx >= 0)).to(dev)
 
-    w1 = torch.from_numpy(np.hanning(tile + 2)[1:-1].astype(np.float32)).to(dev)
+    stride = (tile * 3) // 4  # 192 for tile=256 (64-px linear tent ramps, 128x128 unblended core matching C++ runtime!)
+    ramp = max(tile - stride, 1)
+    t1 = np.ones(tile, dtype=np.float32)
+    r_w = (np.arange(ramp, dtype=np.float32) + 0.5) / float(ramp)
+    t1[:ramp] = r_w
+    t1[-ramp:] = r_w[::-1]
+    w1 = torch.from_numpy(t1).to(dev)
     w2 = w1[:, None] * w1[None, :]
     noise = torch.randn((n, n), generator=torch.Generator().manual_seed(seed)).to(dev)
-    starts = sorted(set(list(range(0, n - tile + 1, tile // 2)) + [n - tile]))
+    starts = sorted(set(list(range(0, n - tile + 1, stride)) + [n - tile]))
     acc = torch.zeros((n, n), device=dev)
     wsum = torch.zeros((n, n), device=dev)
     jobs = [(a, b) for a in starts for b in starts]
