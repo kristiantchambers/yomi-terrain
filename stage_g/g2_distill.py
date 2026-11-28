@@ -193,7 +193,7 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, s
 
 @torch.no_grad()
 def _synthesize_g1_c960_gpu(g1_net, g1_meta: dict, g1_scale: dict, c960_pad: torch.Tensor,
-                            gen: torch.Generator, amp: bool = True) -> torch.Tensor:
+                            gen: torch.Generator, sea_c960: torch.Tensor | None = None, amp: bool = True) -> torch.Tensor:
     """Coarsen c960_pad [B, 80, 80] @ 960 m -> 10x10 @ 7.68 km -> iteratively reflect-pad to 40x40
     -> run frozen 1-step G1 student (256x256 @ 960 m) -> center crop [88:168, 88:168] = exact [B, 80, 80] @ 960 m."""
     import torch.nn.functional as F
@@ -201,17 +201,22 @@ def _synthesize_g1_c960_gpu(g1_net, g1_meta: dict, g1_scale: dict, c960_pad: tor
 
     dev = c960_pad.device
     B = c960_pad.shape[0]
-    c7_10 = F.avg_pool2d(c960_pad[:, None].float(), 8, 8)  # [B, 1, 10, 10]
-    x_p = c7_10
-    rem = 15  # 10 + 2*15 = 40
-    while rem > 0:
-        st = min(rem, int(x_p.shape[-1]) - 1, int(x_p.shape[-2]) - 1)
-        x_p = F.pad(x_p, (st, st, st, st), mode="reflect")
-        rem -= st
-    c7_40 = x_p[:, 0]  # [B, 40, 40] @ 7.68 km
+    def _pad_10_to_40(t10):
+        x_p = t10
+        rem = 15
+        while rem > 0:
+            st = min(rem, int(x_p.shape[-1]) - 1, int(x_p.shape[-2]) - 1)
+            x_p = F.pad(x_p, (st, st, st, st), mode="reflect")
+            rem -= st
+        return x_p[:, 0]
+    c7_40 = _pad_10_to_40(F.avg_pool2d(c960_pad[:, None].float(), 8, 8))  # [B, 40, 40] @ 7.68 km
     sk_pad = G1.up_plan_t(c7_40)  # [B, 320, 320] @ 960 m
     sc_pad, hp_pad = G1.compute_scale_t(sk_pad, g1_scale, sketch_s=0.0)
-    oc_pad = (sk_pad <= 0.0).float()
+    if sea_c960 is not None:
+        s7_40 = _pad_10_to_40(F.avg_pool2d(sea_c960[:, None].float(), 8, 8))
+        oc_pad = G.gauss_t(F.interpolate(s7_40[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False), 2.0)[:, 0].clamp(0.0, 1.0)
+    else:
+        oc_pad = torch.zeros_like(sk_pad)
     zeros = torch.zeros_like(sk_pad)
     v2_ch = (int(g1_meta.get("spatial_in", G1.SPATIAL_IN)) == G1.V2_SPATIAL_IN)
     re_pad, rr_pad = None, None
@@ -538,15 +543,26 @@ def distill(args):
         if g1_sync_net is not None and args.g1_sync_prob > 0.0:
             do_syn = torch.rand(bs_cur, generator=gen_b) < float(args.g1_sync_prob)
             if do_syn.any():
-                c_orig = torch.from_numpy(raw["c960_blur"]).to(dev)
-                c_syn = _synthesize_g1_c960_gpu(g1_sync_net, g1_sync_meta, g1_sync_scale, c_orig[do_syn.to(dev)], gen_b, amp=args.amp)
+                c_orig = torch.from_numpy(raw["c960_b"]).to(dev)
+                sea_orig = torch.from_numpy(raw["sea_c"]).to(dev) if "sea_c" in raw else None
+                sel_d = do_syn.to(dev)
+                c_syn = _synthesize_g1_c960_gpu(
+                    g1_sync_net, g1_sync_meta, g1_sync_scale, c_orig[sel_d], gen_b,
+                    sea_c960=(sea_orig[sel_d] if sea_orig is not None else None), amp=args.amp,
+                )
                 c_new = c_orig.clone()
-                c_new[do_syn.to(dev)] = c_syn
+                c_new[sel_d] = c_syn
+                c_new_np = c_new.cpu().numpy()
                 raw = dict(raw)
-                raw["c960_blur"] = c_new.cpu().numpy()
+                raw["c960_b"] = c_new_np
+                # Recompute D8 drainage directly on G1-synthesized c960 so dr_c matches synthesized heights!
+                dr_new = np.array(raw["dr_c"], copy=True)
+                for bi in np.flatnonzero(do_syn.numpy()):
+                    dr_new[bi] = G.log_area960(c_new_np[bi])
+                raw["dr_c"] = dr_new
                 raw["blur_s"] = np.where(do_syn.numpy(), 0.0, raw["blur_s"]).astype(np.float32)
-                is_syn = do_syn.to(dev)
-        b = P.assemble_g2_batch(raw, dev, scale_meta=scale_meta, drop=drop_distill, amount_noise=0.10, gen=gen_b, crop_sz=G.WIN)
+                is_syn = sel_d
+        b = P.assemble_g2_batch(raw, dev, scale_meta=scale_meta, drop=drop_distill, gen=gen_b, crop_sz=G.WIN)
         return b, is_syn
 
     def _d_step() -> dict[str, float]:

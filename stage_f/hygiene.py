@@ -13,7 +13,10 @@ import os
 import re
 from pathlib import Path
 
-BANNED_RE = re.compile(r"(?:jp7|-jp-|_jp_|gsi5|gsi|arc7|arcr|antr|ak_ifsar|ifsar)", re.IGNORECASE)
+BANNED_RE = re.compile(
+    r"(?:^|[-_/])(?:jp[a-z0-9]*|gsi[a-z0-9]*|arc[a-z0-9]*|ant[a-z0-9]*|rema|arcticdem|ak_ifsar|ifsar)",
+    re.IGNORECASE,
+)
 
 
 def is_clean_name(name: str, lat: float | None = None, lon: float | None = None) -> bool:
@@ -48,6 +51,10 @@ def resolve_fixture(filename: str, here: Path) -> Path:
 
 def selftest():
     assert not is_clean_name("lv30-d1027-051351-jp7-000.tar")
+    assert not is_clean_name("tile-jpt7-001")
+    assert not is_clean_name("tile-jpk7-001")
+    assert not is_clean_name("tile-jpr7-001")
+    assert not is_clean_name("tile-ant7-001")
     assert not is_clean_name("a7-foo-arcr2-11")
     assert not is_clean_name("walk-1027-065547-arc7b.tar")
     assert not is_clean_name("tile-gsi5-001")

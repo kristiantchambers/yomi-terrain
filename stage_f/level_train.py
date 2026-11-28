@@ -529,7 +529,7 @@ def main():
     ap.add_argument("--lr-ref", type=int, default=20000)
     ap.add_argument("--land-share", type=float, default=0.6)
     ap.add_argument("--family-balance", type=float, default=0.80, help="Fraction of batch drawn equally across all terrain families")
-    ap.add_argument("--fine-sigma-prob", type=float, default=0.15, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
     ap.add_argument("--struct-w", type=float, default=0.0, help="Optional strictly signed-only low-sigma (<=0.03) Laplacian+gradient match weight (0.0 = pure Tweedie MSE)")
     ap.add_argument("--drop", default="amount:0.45,beds:0.30,drain:0.20,cop_hp:0.10,climate:1.0,family:0.20,all:0.10")
     ap.add_argument("--amount-noise", type=float, default=0.12)
@@ -587,7 +587,7 @@ def main():
         if a.init_meta and Path(a.init_meta).is_file():
             im = json.loads(Path(a.init_meta).read_text())
             if bool(im.get("bare_earth_c30", False)) == use_be:
-                sc_dict = {k: im[k] for k in ("a0", "beta", "patches", "r2", "left_log_sd", "log_sd_before", "y_scale") if k in im}
+                sc_dict = {k: im[k] for k in ("a0", "beta", "patches", "r2", "left_log_sd", "log_sd_before", "y_scale", "amount_mean") if k in im}
             else:
                 print(f"Refitting lv75 scale law freshly for bare_earth_c30={use_be} (init_meta had bare_earth_c30={im.get('bare_earth_c30', False)})", flush=True)
         if sc_dict is None:

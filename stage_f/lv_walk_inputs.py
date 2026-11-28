@@ -56,7 +56,7 @@ I0 = MARGIN * C                  # 64 (exact center crop [64:320, 64:320])
 REF_DX = 1.875                   # reference cell spacing (Pass 1 runtime 7.5 m / 4)
 
 HP_CELLS = 6.0                   # 4σ = 24 fine cells
-BAND_CELLS = 10.0                # 4σ = 40 fine cells -> 24 + 40 = 64 == I0 (ZERO mirror contamination!)
+BAND_CELLS = 5.0                 # 4σ = 20 fine cells -> 24 + 20 = 44 < 64 == I0 (ZERO mirror bleed & cuts mesa cliff-to-flat halo in half!)
 S_FLOOR_SLOPE = 0.005            # dimensionless slope floor (0.5% slope -> 0.0094 m at 1.875 m, 0.0023 m at 0.46875 m)
 SKEL_MULT = 30.0                 # ch[1] = (up4 - mean) / (SKEL_MULT * dx)
 HP_MULT = 3.0                    # ch[2] = hp / (HP_MULT * dx)

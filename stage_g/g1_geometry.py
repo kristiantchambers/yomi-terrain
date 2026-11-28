@@ -48,14 +48,14 @@ PAD_WIN = 320                       # 307.20 km (40 x 40 coarse 7.68 km cells)
 PAD_MARGIN = (PAD_WIN - WIN) // 2   # 32 px @ 960 m = 4 coarse cells @ 7.68 km
 HELD_BUFFER_KM = 160.0              # >= half of 307.2 km PAD_WIN so zero training pixels touch HELD_BLOCKS
 
-# Mirror-safe scale law: 4*HP_CELLS (16) + 4*BAND_CELLS (16) = 32 <= PAD_MARGIN!
-HP_CELLS = 4.0                      # 3.84 km sigma high-pass on upsampled 7.68 km plan
-BAND_CELLS = 4.0                    # 3.84 km sigma local RMS envelope
+# Mirror-safe tight scale law: 4*HP_CELLS (8) + 4*BAND_CELLS (10) = 18 <= 32 PAD_MARGIN (cuts 30km halo 2.5x!)
+HP_CELLS = 2.0                      # 1.92 km sigma high-pass on upsampled 7.68 km plan
+BAND_CELLS = 2.5                    # 2.40 km sigma local RMS envelope
 S_FLOOR = 1.0                       # minimum macro roughness floor (m)
 H0 = 300.0                          # asinh elevation scale height (m)
 HP_DIV = 150.0                      # linear divisor (m) for plan_hp
 SKETCH_BUCKETS = (0.25, 0.45, 0.65, 0.85, 1.00)
-AMOUNT_MAP_SIGMA = 16.0             # ~15.4 km sigma (~30 km smooth spatial amount dial)
+AMOUNT_MAP_SIGMA = 8.0              # ~7.7 km sigma, 4σ=32 == PAD_MARGIN (ZERO mirror overflow!)
 
 DEFAULT_SCALE_META: dict[str, float] = {
     "a0": 1.350,
@@ -260,8 +260,14 @@ def compute_scale_np(sk: np.ndarray, scale_meta: dict | None = None,
     sk64 = np.asarray(sk, dtype=np.float64)
     hp = sk64 - ndimage.gaussian_filter(sk64, HP_CELLS, mode="mirror")
     h_rms = np.sqrt(np.maximum(ndimage.gaussian_filter(hp * hp, BAND_CELLS, mode="mirror"), S_FLOOR ** 2))
+    # For rough buyer sketches (Voronoi/stepped), prevent flat polygon interiors from collapsing to S_FLOOR (4*4+4*4=32 <= PAD_MARGIN!)
+    sv = float(sketch_s)
+    if sv > 0.0:
+        hp_w = sk64 - ndimage.gaussian_filter(sk64, 4.0, mode="mirror")
+        rms_w = np.sqrt(np.maximum(ndimage.gaussian_filter(hp_w * hp_w, 4.0, mode="mirror"), S_FLOOR ** 2))
+        h_rms = np.maximum(h_rms, 0.75 * sv * rms_w)
     sc_raw = float(sm["a0"]) * (h_rms ** float(sm["beta"]))
-    sc_eff = sc_raw * scale_eff_mult(float(sketch_s), float(sm["sketch_c1"]), float(sm["sketch_c2"]))
+    sc_eff = sc_raw * scale_eff_mult(sv, float(sm["sketch_c1"]), float(sm["sketch_c2"]))
     return sc_eff, hp
 
 
@@ -271,11 +277,17 @@ def compute_scale_t(sk: torch.Tensor, scale_meta: dict | None = None,
     skf = sk.float()
     hp = skf - G.gauss_t(skf, HP_CELLS)
     h_rms = torch.sqrt(G.gauss_t(hp * hp, BAND_CELLS).clamp(min=S_FLOOR ** 2))
-    sc_raw = float(sm["a0"]) * (h_rms ** float(sm["beta"]))
     if torch.is_tensor(sketch_s):
         sv = sketch_s.float().view(-1, 1, 1) if sketch_s.ndim == 1 else sketch_s.float()
+        has_sk = bool((sv > 0.0).any())
     else:
         sv = float(sketch_s)
+        has_sk = (sv > 0.0)
+    if has_sk:
+        hp_w = skf - G.gauss_t(skf, 4.0)
+        rms_w = torch.sqrt(G.gauss_t(hp_w * hp_w, 4.0).clamp(min=S_FLOOR ** 2))
+        h_rms = torch.maximum(h_rms, 0.75 * sv * rms_w)
+    sc_raw = float(sm["a0"]) * (h_rms ** float(sm["beta"]))
     sc_eff = sc_raw * scale_eff_mult(sv, float(sm["sketch_c1"]), float(sm["sketch_c2"]))
     return sc_eff, hp
 
@@ -335,7 +347,7 @@ def build_cond_sp_np(
     drain = dr64 * float(keep_dr)
     drain_told = np.full_like(sk64, float(keep_dr))
     sketch_plane = np.full_like(sk64, float(sketch_s))
-    amap = np.clip(am64, -2.5, 2.5) * float(keep_amap)
+    amap = np.clip(am64, -2.5, 2.5) * (1.0 - oc64) * float(keep_amap)
     chans = [u_plan, plan_hp, log_scale, drain, drain_told, sketch_plane, amap, oc64]
     if v2_channels:
         lk = np.clip(np.asarray(lake_mask, dtype=np.float64), 0.0, 1.0) if lake_mask is not None else np.zeros_like(sk64)

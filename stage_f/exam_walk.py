@@ -212,7 +212,8 @@ def _build_eval_tensors(coarse, area, beds, dx, fam, clim, meta, dev, amount=0.0
     sc_m = sc_rel * float(dx)
     sl = slice(I.I0, I.I0 + I.WIN)
     up4_c = up4[:, sl, sl]
-    cop0 = (up4_c / (I.SKEL_MULT * float(dx))).clamp(-15.0, 15.0)
+    # Exact match to lv_walk_train.py: subtract interior 256x256 mean before dividing by SKEL_MULT*dx (zero DC offset!)
+    cop0 = ((up4_c - up4_c.mean((-2, -1), keepdim=True)) / (I.SKEL_MULT * float(dx))).clamp(-15.0, 15.0)
     cop_hp = (hp_pad[:, sl, sl] / (I.HP_MULT * float(dx))).clamp(-20.0, 20.0)
     log_sc = (torch.log(sc_rel.clamp(min=1e-5)) / 3.0).clamp(-4.0, 4.0)
 

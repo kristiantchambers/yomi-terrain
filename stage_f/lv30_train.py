@@ -259,8 +259,8 @@ def fit_scale_30(packs, dev, n_samples=1024, seed=7):
 
 
 @torch.no_grad()
-def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount_noise, gen, blur_prob=0.30, return_sc=False):
-    """Vectorized GPU batch builder matching live runtime bit-for-bit (B6, H1, H4, S2, S5)."""
+def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount_noise, gen, blur_prob=0.35, return_sc=False):
+    """Vectorized GPU batch builder with two-sided G2->30m degradation (soft+chattery) and ZERO blur_s oracle leak."""
     B = r0.shape[0]
     dev = r0.device
     s_mean = s240.mean((-2, -1), keepdim=True)
@@ -268,25 +268,42 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
     sk_sharp = I.up240_t(s240_c)[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
     g30 = sk_sharp + r0
 
-    # 70% sharp (blur_s=0.0) / 30% blurred using discrete buckets for fast GPU batching (S5)
-    blur_s = torch.zeros(B, device=dev, dtype=torch.float32)
+    # Two-sided realistic G2->30m coarse degradation (60% soft/HP-attenuated, 40% chattery overshoot), ZERO blur_s oracle leak!
     s240_b = s240_c.clone()
     if blur_prob > 0.0:
         u_b = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-        do_b = u_b < blur_prob
-        if do_b.any():
-            b_idx = torch.randint(0, len(BLUR_BUCKETS), (B,), generator=gen).to(dev, non_blocking=True)
-            for bi, sig in enumerate(BLUR_BUCKETS):
-                sel = do_b & (b_idx == bi)
-                if sel.any():
-                    s240_b[sel] = I.gauss_t(s240_c[sel], sig)
-                    blur_s[sel] = sig
+        do_deg = u_b < float(blur_prob)
+        if do_deg.any():
+            u_m = torch.rand(B, generator=gen).to(dev, non_blocking=True)
+            do_soft = do_deg & (u_m < 0.60)
+            do_chat = do_deg & (u_m >= 0.60)
+            if do_soft.any():
+                u_k = torch.rand(B, generator=gen).to(dev, non_blocking=True)
+                do_bl = do_soft & (u_k < 0.55)
+                do_at = do_soft & (u_k >= 0.55)
+                if do_bl.any():
+                    buckets = (0.15, 0.25, 0.35, 0.45)
+                    b_idx = torch.randint(0, len(buckets), (B,), generator=gen).to(dev, non_blocking=True)
+                    for bi, sig in enumerate(buckets):
+                        sel = do_bl & (b_idx == bi)
+                        if sel.any():
+                            s240_b[sel] = I.gauss_t(s240_c[sel], sig)
+                if do_at.any():
+                    s_low = I.gauss_t(s240_c[do_at], 1.2)
+                    g = 0.72 + 0.20 * torch.rand((int(do_at.sum()), 1, 1), generator=gen).to(dev, non_blocking=True)
+                    s240_b[do_at] = s_low + g * (s240_c[do_at] - s_low)
+            if do_chat.any():
+                n_ch = int(do_chat.sum())
+                s_sub = s240_c[do_chat]
+                hp_s = s_sub - I.gauss_t(s_sub, 0.8)
+                rms_s = torch.sqrt((hp_s ** 2).mean((-2, -1), keepdim=True).clamp(min=0.04))
+                alpha = 0.06 + 0.14 * torch.rand((n_ch, 1, 1), generator=gen).to(dev, non_blocking=True)
+                eps = 0.02 + 0.06 * torch.rand((n_ch, 1, 1), generator=gen).to(dev, non_blocking=True)
+                s240_b[do_chat] = s_sub + alpha * hp_s + eps * rms_s * torch.randn(s_sub.shape, generator=gen).to(dev, non_blocking=True)
 
     sk512 = I.up240_t(s240_b)
     hp512 = sk512 - I.gauss_t(sk512, I.HP_CELLS)
-    sc_raw = meta["a0"] * torch.sqrt(I.gauss_t(hp512 ** 2, I.BAND_CELLS).clamp(min=I.S_FLOOR ** 2)) ** meta["beta"]
-    bv = blur_s.view(B, 1, 1)
-    sc512 = I.scale_eff(sc_raw, bv, meta["blur_c1"], meta["blur_c2"])
+    sc512 = meta["a0"] * torch.sqrt(I.gauss_t(hp512 ** 2, I.BAND_CELLS).clamp(min=I.S_FLOOR ** 2)) ** meta["beta"]
 
     sl = slice(I.I0, I.I0 + I.WIN)
     sk_w = sk512[:, sl, sl]
@@ -322,7 +339,7 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
     skel0 = (sk_w - sk_w.mean((-2, -1), keepdim=True)) / float(meta["skel_div"])
     skel_hp = (hp_w / float(meta["hp_div"])).clamp(-30.0, 30.0)
     lsc = (torch.log(sc_w) / 3.0).clamp(-4.0, 4.0)
-    blur_plane = blur_s.view(B, 1, 1).expand(B, I.WIN, I.WIN)
+    blur_plane = torch.zeros((B, I.WIN, I.WIN), device=dev, dtype=torch.float32)  # zeroed (eliminates blur_s oracle leak!)
 
     cond_sp = torch.nan_to_num(torch.stack([
         skel0,
@@ -376,9 +393,9 @@ def main():
     ap.add_argument("--paired-share", type=float, default=0.15)
     ap.add_argument("--family-balance", type=float, default=0.80, help="Equal terrain-family balancing inside bare-earth LiDAR slots")
     ap.add_argument("--scarce-share", type=float, default=0.15, help="Fraction of LiDAR slots drawn from scarce karst/pillar/cliff pool")
-    ap.add_argument("--fine-sigma-prob", type=float, default=0.35, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
-    ap.add_argument("--struct-w", type=float, default=0.25, help="Low-sigma (<=0.15) tapered signed+unsigned 1-px Laplacian+gradient structural match weight")
-    ap.add_argument("--blur-prob", type=float, default=0.30)
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
+    ap.add_argument("--struct-w", type=float, default=0.0, help="Optional strictly signed-only low-sigma (<=0.03) Laplacian+gradient match (0.0 = pure Tweedie MSE)")
+    ap.add_argument("--blur-prob", type=float, default=0.35)
     ap.add_argument("--exam-every", type=int, default=20000)
     ap.add_argument("--exam-steps", type=int, default=36)
     ap.add_argument("--exam-quick", action="store_true")
@@ -436,7 +453,7 @@ def main():
                        attn=True, attn_levels=attn_levels).to(dev)
     unc = Uncertainty().to(dev)
     emas = {p: PowerEma(net, p) for p in EMAS}
-    opt = torch.optim.AdamW(list(net.parameters()) + list(unc.parameters()), lr=a.lr, betas=(0.9, 0.99), weight_decay=0.0)
+    opt = torch.optim.AdamW(list(net.parameters()) + list(unc.parameters()), lr=a.lr, betas=(0.9, 0.99), weight_decay=0.0, fused=(dev.type == "cuda"))
 
     ck = out / "ckpt.pt"
     step = 0
@@ -532,7 +549,14 @@ def main():
             g["lr"] = lr
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        gn = float(torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(unc.parameters()), 1.0))
+        if not math.isfinite(gn):
+            opt.zero_grad(set_to_none=True)
+            nan_streak += 1
+            print(f"NAN_GRAD step {step + 1} streak={nan_streak}", flush=True)
+            if nan_streak >= 5:
+                raise SystemExit("aborting: 5 consecutive non-finite grad norms")
+            continue
         opt.step()
         step += 1
         for em in emas.values():

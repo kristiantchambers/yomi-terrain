@@ -16,7 +16,7 @@ import numpy as np
 from scipy import ndimage as nd
 
 DX = 7.5
-BAND = 10.0             # cells: local scale envelope (75 m sigma, 4σ=40 cells; HP+BAND reach 24+40=64 == MARGIN7, ZERO mirror overflow!)
+BAND = 5.0              # cells: tight local scale envelope (37.5 m sigma, 4σ=20 cells=150 m; eliminates mesa cliff-to-flat halo bleed; HP+BAND reach 24+20=44 < 64 MARGIN7!)
 HP = 6.0                # cells: coarse high-pass for s (45 m sigma, 4σ=24 cells; matches lv_walk_inputs 4x upsampling parity)
 S_FLOOR = 0.0375        # m: least s (= 0.005 * 7.5 m, matching lv_walk_inputs S_FLOOR_SLOPE=0.005)
 STEEP = np.tan(np.radians(50.0))     # a cliff, as the exam counts it
@@ -87,7 +87,8 @@ def beds(truth, cop7, z_jitter_m=0.0):
     n = int(max(int(k.max()), int((float(cop7.max()) - z0) / BED_DZ)) + 2)
     cnt = np.bincount(k.ravel(), minlength=n).astype(np.float64)
     prof = np.bincount(k.ravel(), weights=steep.ravel(), minlength=n) / np.maximum(cnt, 1.0)
-    prof = nd.gaussian_filter1d(np.where(cnt > 0, prof, 0.0), 1.0, mode="nearest")
+    # Require >=16 pixels per elevation bin (matching lv_walk_inputs.square_beds_profile — eliminates single-pixel spikes!)
+    prof = nd.gaussian_filter1d(np.where(cnt >= 16.0, prof, 0.0), 1.0, mode="nearest")
     u = np.clip((cop7 + z_jitter_m - z0) / BED_DZ - 0.5, 0, n - 1)
     lo = np.floor(u).astype(int)
     f = u - lo

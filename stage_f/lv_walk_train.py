@@ -43,7 +43,7 @@ from train_util import PowerEma, batch_stream, cuda_speed, device, sqrt_lr  # no
 
 EMAS = (0.05, 0.10)
 P_MEAN, P_STD = math.log(1.5), 1.4
-BLUR_BUCKETS = (0.20, 0.35, 0.55, 0.75)
+BLUR_BUCKETS = (0.15, 0.25, 0.35, 0.45)
 
 
 class PacksWalk:
@@ -86,7 +86,10 @@ class PacksWalk:
                 sq_name = m.get("sq", "")
                 sqs.append(sq_name)
                 ll = m.get("lonlat")
-                lo, la = (ll[0], ll[1]) if (isinstance(ll, (list, tuple)) and len(ll) >= 2) else (None, None)
+                if isinstance(ll, (list, tuple)) and len(ll) >= 2:
+                    lo, la = ll[0], ll[1]
+                else:
+                    lo, la = m.get("lon"), m.get("lat")
                 if not HYG.is_clean_name(sq_name, lat=la, lon=lo):
                     dropped_wins += 1
                     continue
@@ -529,8 +532,8 @@ def main():
     ap.add_argument("--scarce-share", type=float, default=0.15, help="Fraction of each scale pool drawn from scarce steep/cliff families")
     ap.add_argument("--drop-beds", type=float, default=0.25, help="Strata beds dropout probability (overrides meta on resume)")
     ap.add_argument("--drop-amount", type=float, default=0.30, help="Amount dial dropout probability (overrides meta on resume)")
-    ap.add_argument("--fine-sigma-prob", type=float, default=0.35, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
-    ap.add_argument("--struct-w", type=float, default=0.25, help="Low-sigma (<=0.15) tapered signed+unsigned 1-px Laplacian+gradient structural match weight")
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
+    ap.add_argument("--struct-w", type=float, default=0.0, help="Optional strictly signed-only low-sigma (<=0.03) Laplacian+gradient match (0.0 = pure Tweedie MSE)")
     ap.add_argument("--blur-prob", type=float, default=0.20)
     ap.add_argument("--exam-every", type=int, default=20000)
     ap.add_argument("--exam-steps", type=int, default=36)
@@ -716,7 +719,14 @@ def main():
         lr = sqrt_lr(a.lr, step + 1, a.warmup, a.lr_ref)
         for g in opt.param_groups:
             g["lr"] = lr
-        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        gn = float(torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(unc.parameters()), 1.0))
+        if not math.isfinite(gn):
+            opt.zero_grad(set_to_none=True)
+            nan_streak += 1
+            print(f"NAN_GRAD step {step + 1} streak={nan_streak}", flush=True)
+            if nan_streak >= 5:
+                raise SystemExit("aborting: 5 consecutive non-finite grad norms")
+            continue
         opt.step()
         step += 1
         for em in emas.values():

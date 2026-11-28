@@ -36,7 +36,7 @@ DX240 = 240.0
 CELL240_M2 = DX240 * DX240       # 57600.0 m^2
 
 HP_CELLS = 8.0                   # 240 m sigma, 4σ = 32 cells
-BAND_CELLS = 20.0                # 600 m sigma, 4σ = 80 cells -> 32+80 = 112 < 128 margin!
+BAND_CELLS = 7.0                 # 210 m sigma, 4σ = 28 cells -> 32+28 = 60 < 128 margin! (cuts canyon-to-plateau halo 3x!)
 S_FLOOR = 0.20
 SKEL_DIV = 500.0
 HP_DIV = 50.0
@@ -87,11 +87,13 @@ def _load_held_points():
         if hp.exists():
             try:
                 d = json.loads(hp.read_text())
-                for it in d if isinstance(d, list) else d.get("squares", d.get("tiles", [])):
+                items = d if isinstance(d, list) else d.get("boxes", d.get("squares", d.get("tiles", [])))
+                for it in items:
                     lat = it.get("lat")
                     lon = it.get("lon")
                     if lat is not None and lon is not None:
-                        pts.append((float(lat), float(lon)))
+                        r_km = float(it.get("half_km", it.get("margin_km", 15.0)))
+                        pts.append((float(lat), float(lon), r_km))
             except Exception:
                 pass
     _HELD_POINTS = pts
@@ -102,16 +104,18 @@ def excluded_region(lat, lon, margin_km=15.0):
     """B7 Fix: True if (lat, lon) falls within margin_km of ANY held-out 1-deg HOLD box, exam square, or held massif."""
     if not (np.isfinite(lat) and np.isfinite(lon)):
         return False
+    cos_lat = max(math.cos(math.radians(float(lat))), 0.15)
     dlat = margin_km / 111.0
-    dlon = margin_km / max(111.0 * math.cos(math.radians(float(lat))), 20.0)
+    dlon = margin_km / (111.0 * cos_lat)
     for hlat, hlon in HOLD_DEG:
         if (hlat - dlat) <= lat <= (hlat + 1.0 + dlat) and (hlon - dlon) <= lon <= (hlon + 1.0 + dlon):
             return True
     for elat, elon, hdeg in HOLD_EXTRA:
         if abs(lat - elat) <= (hdeg + dlat) and abs(lon - elon) <= (hdeg + dlon):
             return True
-    for plat, plon in _load_held_points():
-        if abs(lat - plat) <= dlat and abs(lon - plon) <= dlon:
+    for plat, plon, r_km in _load_held_points():
+        r = max(float(r_km), float(margin_km))
+        if abs(lat - plat) <= (r / 111.0) and abs(lon - plon) <= (r / (111.0 * cos_lat)):
             return True
     return False
 

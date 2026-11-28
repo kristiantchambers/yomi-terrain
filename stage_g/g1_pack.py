@@ -777,8 +777,18 @@ def fit_scale_g1(ds: G1ShardDataset, train_idx: np.ndarray, dev: torch.device,
         si, li = ds._locate(int(gi))
         hq, hsc, c7, sea, _, _, _ = ds._shards[si]
         h_all[b] = hq[li].astype(np.float32) * float(hsc[li, 1]) + float(hsc[li, 0])
-        c_all[b] = np.array(c7[li], dtype=np.float32)
-        sea_all[b] = np.array(sea[li], dtype=np.float32)
+        c0 = np.array(c7[li], dtype=np.float32)
+        sc0 = np.array(sea[li], dtype=np.float32)
+        lat_i = float(ds.metas[int(gi)].get("lat", 0.0))
+        if float(c0.min()) < -1.0 and (float(sc0.max()) > 0.25 or float(c0.min()) < -450.0 or (lat_i > 55.0 and float(c0.min()) < -50.0)):
+            below = c0 < -0.5
+            seed_oc = (sc0 > 0.25) | (c0 < -450.0) | ((lat_i > 55.0) & (c0 < -50.0))
+            if seed_oc.any() and below.any():
+                offshore = ndimage.binary_propagation(seed_oc, mask=below)
+                if offshore.any():
+                    sc0 = np.where(offshore, 1.0, sc0).astype(np.float32)
+        c_all[b] = c0
+        sea_all[b] = sc0
 
     sl = slice(G1.PAD_MARGIN, G1.PAD_MARGIN + G1.WIN)
     bs = 64
@@ -821,8 +831,7 @@ def fit_scale_g1(ds: G1ShardDataset, train_idx: np.ndarray, dev: torch.device,
             oc_t = F.interpolate(torch.from_numpy(sea_all[k0:k0 + bs])[:, None].to(dev),
                                  scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
             sk = G1.up_plan_t(c_t)
-            hp = sk - G.gauss_t(sk, G1.HP_CELLS)
-            sc_raw = a0 * torch.sqrt(G.gauss_t(hp * hp, G1.BAND_CELLS).clamp(min=G1.S_FLOOR ** 2)) ** beta
+            sc_raw, _ = G1.compute_scale_t(sk, {"a0": a0, "beta": beta, "sketch_c1": 0.0, "sketch_c2": 0.0}, sketch_s=sv)
             sc_w = sc_raw[:, sl, sl]
             tgt = (h_t - sk)[:, sl, sl]
             land = (oc_t[:, sl, sl] < 0.25)

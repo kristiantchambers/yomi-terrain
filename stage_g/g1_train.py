@@ -60,7 +60,9 @@ class _G1RawPrefetchDS(torch.utils.data.IterableDataset):
             sf = float(m.get("sea_frac", 0.0))
             sp = float(m.get("spread_mean_m", 999.0))
             la = float(m.get("lat", 0.0))
-            if sf < 0.25 and sp < 18.0 and la <= 60.0:
+            z_min = float(m.get("elev_min_m", m.get("min_m", 0.0)))
+            z_max = float(m.get("elev_max_m", m.get("max_m", 10.0)))
+            if sf < 0.05 and sp < 18.0 and la <= 60.0 and z_min > -50.0 and z_max > 5.0:
                 low_rel.append(int(gi))
             if (0.05 <= sf <= 0.85) or (fj_i >= 0 and int(ds.fam_idx[int(gi)]) == fj_i):
                 coast_fj.append(int(gi))
@@ -235,8 +237,10 @@ def train(args):
     v2_ch = (args.g1_arch == "v2")
     ds = P1.G1ShardDataset(Path(args.pack), v2_channels=v2_ch)
     n_val = min(64, max(8, ds.n // 50)) if not args.dry_run else min(8, ds.n // 4)
-    val_idx = np.arange(0, n_val)
-    train_idx = np.arange(n_val, ds.n)
+    val_idx = np.unique(np.linspace(0, ds.n - 1, n_val, dtype=np.int64))
+    val_mask = np.zeros(ds.n, dtype=bool)
+    val_mask[val_idx] = True
+    train_idx = np.flatnonzero(~val_mask)
 
     workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(4, min(16, (os.cpu_count() or 8) - 2)))
     ds.ensure_sharp_area_cache(workers=(max(1, min(os.cpu_count() or 4, 48)) if not args.dry_run else 1))
@@ -343,67 +347,78 @@ def train(args):
         y, csp, cv, mask = batch["y"], batch["cond_sp"], batch["cond_vec"], batch["mask"]
         bs = y.shape[0]
 
-        sigma = torch.exp(torch.randn(bs, generator=gen) * args.p_std + args.p_mean_256).clamp(N.SMIN, N.SMAX).to(dev)
-        if args.fine_sigma_prob > 0.0:
-            n_fine = int(round(bs * float(args.fine_sigma_prob)))
+        n_fine = int(round(bs * float(args.fine_sigma_prob))) if args.fine_sigma_prob > 0.0 else 0
+        if args.amp and dev.type == "cuda" and 0 < n_fine < bs:
+            # Exact train/inference precision parity with sample_g2: FP32 for sigma<0.25 (static n_fine), bf16 for sigma>=0.25
+            sigma_hi = torch.exp(torch.randn(bs - n_fine, generator=gen) * args.p_std + args.p_mean_256).clamp(0.25, N.SMAX)
+            u_f = torch.rand(n_fine, generator=gen)
+            sigma_lo = torch.exp(math.log(N.SMIN) + u_f * (math.log(0.25) - math.log(N.SMIN)))
+            sigma = torch.cat([sigma_lo, sigma_hi], dim=0).to(dev)
+            z = torch.randn(y.shape, generator=gen).to(dev)
+            noisy = y + sigma.view(bs, 1, 1, 1) * z
+            with torch.autocast(dev.type, enabled=False):
+                pred_lo, feats_lo = N.denoise_g2(run_net, noisy[:n_fine], sigma[:n_fine], csp[:n_fine], cv[:n_fine], return_feats=True)
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=True):
+                pred_hi, feats_hi = N.denoise_g2(run_net, noisy[n_fine:], sigma[n_fine:], csp[n_fine:], cv[n_fine:], return_feats=True)
+            pred_f = torch.cat([pred_lo.float(), pred_hi.float()], dim=0)
+            feats = [torch.cat([a.float(), b.float()], dim=0) for a, b in zip(feats_lo, feats_hi)]
+        else:
+            sigma = torch.exp(torch.randn(bs, generator=gen) * args.p_std + args.p_mean_256).clamp(N.SMIN, N.SMAX).to(dev)
             if n_fine > 0:
                 u_f = torch.rand(n_fine, generator=gen)
-                sig_f = torch.exp(math.log(0.025) + u_f * (math.log(0.25) - math.log(0.025))).to(dev)
-                sigma[:n_fine] = sig_f
-        z = torch.randn(y.shape, generator=gen).to(dev)
-        noisy = y + sigma.view(bs, 1, 1, 1) * z
-
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-            pred, feats = N.denoise_g2(run_net, noisy, sigma, csp, cv, return_feats=True)
-        pred_f = pred.float()
+                sigma[:n_fine] = torch.exp(math.log(N.SMIN) + u_f * (math.log(0.25) - math.log(N.SMIN))).to(dev)
+            z = torch.randn(y.shape, generator=gen).to(dev)
+            noisy = y + sigma.view(bs, 1, 1, 1) * z
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
+                pred, feats = N.denoise_g2(run_net, noisy, sigma, csp, cv, return_feats=True)
+            pred_f = pred.float()
         w_edm = ((sigma ** 2 + 1.0) / (sigma ** 2)).view(bs, 1, 1, 1)
         m_sum = mask.sum(dim=(2, 3)).clamp(min=1.0)
         mse = ((pred_f - y).pow(2) * w_edm * mask).sum(dim=(2, 3)) / m_sum
         uw = unc(sigma)
         loss = (mse / torch.exp(uw) + uw).mean()
 
-        # Low-sigma physical guards (Pro Critic V2 verified):
-        # 1) Multi-scale 1x/2x/4x/8x minpool soft-sink suppression on non-karst land (sigma < 0.80)
-        # 2) Masked 7x7 local RMS Laplacian log-match on <1.8 deg smooth land (sigma < 0.80)
-        # 3) Scale-independent ocean surface quietness (Laplacian + b0 HP, /5.0, sigma < 2.50) to kill Norway 31m waves!
+        # Strictly tapered low-sigma (<0.15) physical guards normalized per-sample over bs (NEVER overpowers EDM!):
         if args.sink_w > 0.0 or args.flat_w > 0.0 or args.ocean_w > 0.0:
-            low250 = (sigma < 2.50)
-            if bool(low250.any()):
+            w_sig = (1.0 - sigma / 0.15).clamp(min=0.0)
+            if float(w_sig.sum()) > 0.0:
                 h_pred = G1.decode_target_t(pred_f, batch["sk"], batch["sc"], scale_meta)
                 h_true = batch["h"]
                 sc_norm = batch["sc"].clamp(min=G1.S_FLOOR)
-                low80 = (sigma < 0.80)
-                if args.sink_w > 0.0 and bool(low80.any()):
-                    idx_s = torch.nonzero(low80, as_tuple=False).squeeze(1)
+                if args.sink_w > 0.0:
+                    idx_s = torch.nonzero(w_sig > 0.0, as_tuple=False).squeeze(1)
                     loss_sink = O.minpool_soft_sink_loss(
                         h_pred[idx_s], h_true[idx_s], sc_norm[idx_s], batch["sea"][idx_s], batch["is_karst"][idx_s],
-                    )
+                    ) * (w_sig[idx_s].sum() / float(bs))
                     loss = loss + float(args.sink_w) * loss_sink
-                if args.flat_w > 0.0 and bool(low80.any()):
-                    low80_f = low80.float().view(bs, 1, 1)
+                if args.flat_w > 0.0:
                     gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
                     gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
                     sl_t = 0.5 * torch.hypot(gx_t, gy_t)
                     lap_p = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1]).abs()
                     lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
-                    land_in = (batch["sea"][:, 1:-1, 1:-1] < 0.25).float() * low80_f
+                    land_in = (batch["sea"][:, 1:-1, 1:-1] < 0.25).float()
                     flat_m = (sl_t < (G1.DX * math.tan(math.radians(1.8)))).float() * (lap_t < 2.5).float() * land_in
-                    if float(flat_m.sum()) >= 16.0:
+                    f_cnt = flat_m.sum(dim=(1, 2))
+                    has_f = (f_cnt >= 16.0).float() * w_sig
+                    if float(has_f.sum()) > 0.0:
                         f_den = torch.nn.functional.avg_pool2d(flat_m[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=1e-4)
-                        lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den).clamp(min=0.0).sqrt()
-                        lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den).clamp(min=0.0).sqrt()
-                        loss_flat = ((torch.log(lp7 + 0.25) - torch.log(lt7 + 0.25)).abs() * flat_m).sum() / flat_m.sum().clamp(min=16.0)
-                        loss = loss + float(args.flat_w) * loss_flat
+                        lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
+                        lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
+                        per_f = ((torch.log(lp7 + 0.25) - torch.log(lt7 + 0.25)).abs() * flat_m).sum(dim=(1, 2)) / f_cnt.clamp(min=16.0)
+                        loss = loss + float(args.flat_w) * (per_f * has_f).sum() / float(bs)
                 if args.ocean_w > 0.0:
-                    low250_f = low250.float().view(bs, 1, 1)
-                    oc_m = (batch["sea"][:, 1:-1, 1:-1] > 0.75).float() * low250_f
-                    if float(oc_m.sum()) >= 16.0:
+                    oc_m = (batch["sea"][:, 1:-1, 1:-1] > 0.75).float()
+                    o_cnt = oc_m.sum(dim=(1, 2))
+                    has_o = (o_cnt >= 16.0).float() * w_sig
+                    if float(has_o.sum()) > 0.0:
                         lap_p_o = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1])
                         lap_t_o = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1])
                         hp_p_o = (h_pred - G.gauss_t(h_pred, 1.0))[:, 1:-1, 1:-1]
                         hp_t_o = (h_true - G.gauss_t(h_true, 1.0))[:, 1:-1, 1:-1]
-                        loss_oc = ((((lap_p_o - lap_t_o).abs() + (hp_p_o - hp_t_o).abs()) / 5.0) * oc_m).sum() / oc_m.sum().clamp(min=16.0)
-                        loss = loss + float(args.ocean_w) * loss_oc
+                        sc_oc = sc_norm[:, 1:-1, 1:-1].clamp(1.0, 20.0)
+                        per_o = ((((lap_p_o - lap_t_o).abs() + (hp_p_o - hp_t_o).abs()) / sc_oc) * oc_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0)
+                        loss = loss + float(args.ocean_w) * (per_o * has_o).sum() / float(bs)
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite G1 loss at step {step_total}: {loss}")
 

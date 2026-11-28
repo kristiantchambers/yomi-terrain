@@ -137,10 +137,12 @@ def prepare_canvas_cond_g1(
         re_960 = G1.upsample_bilinear_np(re_c).astype(np.float32)
         rr_960 = G1.upsample_bilinear_np(rr_c).astype(np.float32)
 
+    # Match g1_pack.py bit-for-bit: always drop plan_hp when sketch_s >= 0.45 so rough buyer Voronoi/contour edges never copy through!
+    keep_hp_eff = 0.0 if float(sketch_s) >= 0.45 else float(keep_hp)
     csp_pad = G1.build_cond_sp_np(
         sk_pad, hp_pad, sc_pad, dr_pad, oc_pad,
         sketch_s=sketch_s, amount_map=amount_map_pad,
-        keep_hp=keep_hp, keep_dr=keep_dr, keep_amap=keep_amap,
+        keep_hp=keep_hp_eff, keep_dr=keep_dr, keep_amap=keep_amap,
         lake_mask=lk_960, keep_lake=keep_lake if lk_960 is not None else 0.0,
         reg_elev=re_960, reg_relf=rr_960, v2_channels=v2_channels,
     )
