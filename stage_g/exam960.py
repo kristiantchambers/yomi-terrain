@@ -195,7 +195,12 @@ def _window_metrics(drawn: np.ndarray, truth: np.ndarray, c7680: np.ndarray, sea
     else:
         b0_ratio = float(np.std(b0_d_arr) / max(float(np.std(b0_t_arr)), 1e-4))
     sea_m = sea[sl, sl] >= 0.75
-    ocean_b0_m = float(np.std(b0_d_arr[sea_m])) if sea_m.sum() >= 100 else 0.0
+    if sea_m.sum() >= 100:
+        ocean_b0_m = float(np.std(b0_d_arr[sea_m]))
+        ocean_b0_truth_m = float(np.std(b0_t_arr[sea_m]))
+        ocean_b0_ratio = float(ocean_b0_m / max(ocean_b0_truth_m, 1e-4))
+    else:
+        ocean_b0_m, ocean_b0_truth_m, ocean_b0_ratio = 0.0, 0.0, 1.0
 
     # Radial FFT finest-band amplitude ratio (2.0-2.9 px, scale-equivalent to G2 psd_048_070)
     a_d = d[sl, sl] - float(d[sl, sl].mean())
@@ -265,6 +270,8 @@ def _window_metrics(drawn: np.ndarray, truth: np.ndarray, c7680: np.ndarray, sea
         "ownflat_lap_ratio": round(ownflat_lap, 4),
         "flat_frac_ratio": round(flat_frac_r, 4),
         "ocean_b0_m": round(ocean_b0_m, 3),
+        "ocean_b0_truth_m": round(ocean_b0_truth_m, 3),
+        "ocean_b0_ratio": round(ocean_b0_ratio, 4),
         "ssink_d": round(ss_d, 4),
         "ssink_t": round(ss_t, 4),
     }
