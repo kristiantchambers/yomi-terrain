@@ -235,11 +235,33 @@ def _build_eval_tensors(coarse, area, beds, dx, fam, clim, meta, dev, amount=0.0
     return cond_sp, cond_vec, sc_m[0].cpu().numpy(), up4_abs
 
 
-def evaluate_model(net, meta, dev, steps=1, guide=1.0, guide_net=None, amp=True, seed=101,
-                   quick=False, run_probes=True, return_grounds=False):
-    """Evaluate a PyTorch LevelUNet (1-step student or multi-step teacher) on exam_walk_windows.npz."""
+def _sample_walk(net, csp, cv, meta, steps, seed, guide=1.0, guide_net=None, amp=False, mid_sigma=None):
+    """Sample Walkable Detail with exact 1-step / 2-step distilled consistency OR multi-step Karras Heun."""
     import torch
     import level_net as LN
+    dev = csp.device
+    ms = float(meta.get("mid_sigma", 1.8) if mid_sigma is None else mid_sigma)
+    if steps == 1:
+        z = torch.randn((1, 1, I.WIN, I.WIN), generator=torch.Generator().manual_seed(seed)).to(dev)
+        smax = torch.full((1,), LN.SMAX, device=dev)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
+            return LN.denoise(net, z * LN.SMAX, smax, csp, cv).float()
+    if steps == 2 and meta.get("distilled"):
+        z = torch.randn((1, 1, I.WIN, I.WIN), generator=torch.Generator().manual_seed(seed)).to(dev)
+        z2 = torch.randn((1, 1, I.WIN, I.WIN), generator=torch.Generator().manual_seed(seed + 100003)).to(dev)
+        smax = torch.full((1,), LN.SMAX, device=dev)
+        smid = torch.full((1,), ms, device=dev)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
+            x0 = LN.denoise(net, z * LN.SMAX, smax, csp, cv).float()
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu") and ms >= 0.25):
+            return LN.denoise(net, x0 + z2 * ms, smid, csp, cv).float()
+    return LN.sample(net, csp, cv, steps=steps, seed=seed, guide=guide, guide_net=guide_net, amp=amp)
+
+
+def evaluate_model(net, meta, dev, steps=1, guide=1.0, guide_net=None, amp=True, seed=101,
+                   quick=False, run_probes=True, return_grounds=False, mid_sigma=None):
+    """Evaluate a PyTorch LevelUNet (1-step/2-step distilled student or multi-step teacher) on exam_walk_windows.npz."""
+    import torch
 
     wins, cascades = load_fixture()
     if quick:
@@ -264,7 +286,7 @@ def evaluate_model(net, meta, dev, steps=1, guide=1.0, guide_net=None, amp=True,
                 w["coarse"], w["area"], w["beds"], w["dx"], w["family"], w.get("climate"), meta, dev,
                 amount=0.0, amount_told=False, beds_told=True, drain_told=True,
             )
-            pred_y = LN.sample(net, csp, cv, steps=steps, seed=seed + idx, guide=guide, guide_net=guide_net, amp=amp)
+            pred_y = _sample_walk(net, csp, cv, meta, steps=steps, seed=seed + idx, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=mid_sigma)
             res = pred_y[0, 0].float().cpu().numpy() * sc_m * y_scale
             drawn = (up4_abs + res).astype(np.float32)
             grounds[w["key"]] = drawn
@@ -286,7 +308,7 @@ def evaluate_model(net, meta, dev, steps=1, guide=1.0, guide_net=None, amp=True,
                 c["c8"], c["area8"], c["beds2"], 2.0, c["family"], c.get("climate"), meta, dev,
                 beds_told=True, drain_told=True,
             )
-            py1 = LN.sample(net, csp1, cv1, steps=steps, seed=seed + 500 + idx, guide=guide, guide_net=guide_net, amp=amp)
+            py1 = _sample_walk(net, csp1, cv1, meta, steps=steps, seed=seed + 500 + idx, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=mid_sigma)
             pred2 = (up1 + py1[0, 0].float().cpu().numpy() * sc1 * y_scale).astype(np.float32)
             # Feed Pass 1's center 96x96 [80:176, 80:176] directly into Pass 2 (dx = 0.5 m)!
             c2_in = pred2[80:176, 80:176]
@@ -295,7 +317,7 @@ def evaluate_model(net, meta, dev, steps=1, guide=1.0, guide_net=None, amp=True,
                 c2_in, area2_in, c["beds05"], 0.5, c["family"], c.get("climate"), meta, dev,
                 beds_told=True, drain_told=True,
             )
-            py2 = LN.sample(net, csp2, cv2, steps=steps, seed=seed + 600 + idx, guide=guide, guide_net=guide_net, amp=amp)
+            py2 = _sample_walk(net, csp2, cv2, meta, steps=steps, seed=seed + 600 + idx, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=mid_sigma)
             pred05 = (up2 + py2[0, 0].float().cpu().numpy() * sc2 * y_scale).astype(np.float32)
             ckey = f"casc_{c['key']}"
             grounds[ckey] = pred05
@@ -316,7 +338,7 @@ def evaluate_model(net, meta, dev, steps=1, guide=1.0, guide_net=None, amp=True,
                         w["coarse"], w["area"], w["beds"], w["dx"], w["family"], w.get("climate"), meta, dev,
                         amount=am, amount_told=True, beds_told=True, drain_told=True,
                     )
-                    py = LN.sample(net, csp, cv, steps=steps, seed=seed + 800 + pi, guide=guide, guide_net=guide_net, amp=amp)
+                    py = _sample_walk(net, csp, cv, meta, steps=steps, seed=seed + 800 + pi, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=mid_sigma)
                     r_pred = py[0, 0].float().cpu().numpy() * sc_m * y_scale
                     rmss.append(float(np.sqrt((r_pred ** 2).mean())) / float(w["dx"]))
                 dial_vals[str(am)] = round(float(np.mean(rmss)), 4)
@@ -329,8 +351,8 @@ def evaluate_model(net, meta, dev, steps=1, guide=1.0, guide_net=None, amp=True,
                                                     steep_w["family"], steep_w.get("climate"), meta, dev, beds_told=False)
             csp1, cv1, sc1, _ = _build_eval_tensors(steep_w["coarse"], steep_w["area"], steep_w["beds"], steep_w["dx"],
                                                     steep_w["family"], steep_w.get("climate"), meta, dev, beds_told=True)
-            py0 = LN.sample(net, csp0, cv0, steps=steps, seed=seed + 900, guide=guide, guide_net=guide_net, amp=amp)
-            py1 = LN.sample(net, csp1, cv1, steps=steps, seed=seed + 900, guide=guide, guide_net=guide_net, amp=amp)
+            py0 = _sample_walk(net, csp0, cv0, meta, steps=steps, seed=seed + 900, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=mid_sigma)
+            py1 = _sample_walk(net, csp1, cv1, meta, steps=steps, seed=seed + 900, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=mid_sigma)
             r0 = py0[0, 0].float().cpu().numpy() * sc0 * y_scale
             r1 = py1[0, 0].float().cpu().numpy() * sc1 * y_scale
             probes["beds_diff_rms_m"] = round(float(np.sqrt(((r1 - r0) ** 2).mean())), 4)
@@ -341,8 +363,8 @@ def evaluate_model(net, meta, dev, steps=1, guide=1.0, guide_net=None, amp=True,
                                                     w05_ref["family"], w05_ref.get("climate"), meta, dev)
             cv_b = cv_a.clone()
             cv_b[:, 26] = float(I.dx_to_log(2.0))
-            py_a = LN.sample(net, csp_a, cv_a, steps=steps, seed=seed + 950, guide=guide, guide_net=guide_net, amp=amp)
-            py_b = LN.sample(net, csp_a, cv_b, steps=steps, seed=seed + 950, guide=guide, guide_net=guide_net, amp=amp)
+            py_a = _sample_walk(net, csp_a, cv_a, meta, steps=steps, seed=seed + 950, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=mid_sigma)
+            py_b = _sample_walk(net, csp_a, cv_b, meta, steps=steps, seed=seed + 950, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=mid_sigma)
             probes["scale_cond_diff_y_rms"] = round(float((py_a - py_b).float().pow(2).mean().sqrt()), 4)
 
     if was_train:

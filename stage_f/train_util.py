@@ -345,8 +345,118 @@ def pull_resume_distill(remote, out_dir):
     sp, sd = _prog(ck), _prog(drv)
     if r.returncode == 0 and sd > sp:
         os.replace(drv, ck)
-        subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/meta.json", str(out_p / "meta.json")],
-                       env=env, capture_output=True, text=True)
-        print(f"Pulled newer distill ckpt.pt from {remote} (progress {sd} > local {sp})", flush=True)
+        for aux in ("meta.json", "best.pt", "student-ect.pt"):
+            subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/{aux}", str(out_p / aux)],
+                           env=env, capture_output=True, text=True)
+        print(f"Pulled newer distill ckpt.pt + aux from {remote} (progress {sd} > local {sp})", flush=True)
     elif drv.exists():
         drv.unlink()
+
+
+def denoise_split_fp32(run_fn, denoise_fn, x, sigma, cond_sp, cond_vec, amp=False, fp32_thresh=0.25,
+                       n_fp32=None, return_feats=False):
+    """Run EDM denoiser with strict FP32 for sigma < fp32_thresh and bf16 for sigma >= fp32_thresh.
+    When `n_fp32` is provided (0 < n_fp32 < B), slices [:n_fp32] (FP32) and [n_fp32:] (bf16) with
+    ZERO GPU->CPU syncs and static shapes for torch.compile.
+    """
+    dev = x.device
+    use_amp = bool(amp and dev.type in ("cuda", "cpu"))
+    if not use_amp:
+        return denoise_fn(run_fn, x, sigma, cond_sp, cond_vec, return_feats=return_feats)
+
+    B = int(x.shape[0])
+    if n_fp32 is not None:
+        nf = max(0, min(int(n_fp32), B))
+        if nf == 0:
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=True):
+                return denoise_fn(run_fn, x, sigma, cond_sp, cond_vec, return_feats=return_feats)
+        if nf == B:
+            with torch.autocast(dev.type, enabled=False):
+                return denoise_fn(run_fn, x, sigma, cond_sp, cond_vec, return_feats=return_feats)
+        with torch.autocast(dev.type, enabled=False):
+            out_lo = denoise_fn(run_fn, x[:nf], sigma[:nf], cond_sp[:nf], cond_vec[:nf], return_feats=return_feats)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=True):
+            out_hi = denoise_fn(run_fn, x[nf:], sigma[nf:], cond_sp[nf:], cond_vec[nf:], return_feats=return_feats)
+        if return_feats:
+            y = torch.cat([out_lo[0].float(), out_hi[0].float()], dim=0)
+            feats = [torch.cat([a.float(), b.float()], dim=0) for a, b in zip(out_lo[1], out_hi[1])]
+            return y, feats
+        return torch.cat([out_lo.float(), out_hi.float()], dim=0)
+
+    low = sigma < float(fp32_thresh)
+    if not bool(low.any()):
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=True):
+            return denoise_fn(run_fn, x, sigma, cond_sp, cond_vec, return_feats=return_feats)
+    if bool(low.all()):
+        with torch.autocast(dev.type, enabled=False):
+            return denoise_fn(run_fn, x, sigma, cond_sp, cond_vec, return_feats=return_feats)
+    idx_lo = torch.nonzero(low, as_tuple=False).squeeze(1)
+    idx_hi = torch.nonzero(~low, as_tuple=False).squeeze(1)
+    with torch.autocast(dev.type, enabled=False):
+        out_lo = denoise_fn(run_fn, x[idx_lo], sigma[idx_lo], cond_sp[idx_lo], cond_vec[idx_lo], return_feats=return_feats)
+    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=True):
+        out_hi = denoise_fn(run_fn, x[idx_hi], sigma[idx_hi], cond_sp[idx_hi], cond_vec[idx_hi], return_feats=return_feats)
+    if return_feats:
+        y = torch.empty((B,) + tuple(out_lo[0].shape[1:]), device=dev, dtype=torch.float32)
+        y[idx_lo] = out_lo[0].float()
+        y[idx_hi] = out_hi[0].float()
+        feats = []
+        for a, b in zip(out_lo[1], out_hi[1]):
+            f = torch.empty((B,) + tuple(a.shape[1:]), device=dev, dtype=torch.float32)
+            f[idx_lo] = a.float()
+            f[idx_hi] = b.float()
+            feats.append(f)
+        return y, feats
+    y = torch.empty((B,) + tuple(out_lo.shape[1:]), device=dev, dtype=torch.float32)
+    y[idx_lo] = out_lo.float()
+    y[idx_hi] = out_hi.float()
+    return y
+
+
+def sample_distill_sigma(B, s_lo, s_hi, dev, gen, n_fp32=None, split_cut=0.25):
+    """Static-shape log-uniform sigma draw with [:n_fp32] strictly in [s_lo, split_cut) and [n_fp32:] in [split_cut, s_hi]."""
+    if n_fp32 is None:
+        n_fp32 = max(1, B // 4) if s_lo < split_cut < s_hi else 0
+    nf = max(0, min(int(n_fp32), B))
+    if nf >= B or s_hi < split_cut:
+        u = torch.rand(B, generator=gen).to(dev, non_blocking=True)
+        hi_cap = min(s_hi, split_cut) if (nf >= B and s_lo < split_cut) else s_hi
+        return torch.exp(math.log(s_lo) + u * (math.log(hi_cap) - math.log(s_lo))), B
+    if nf <= 0 or not (s_lo < split_cut < s_hi):
+        u = torch.rand(B, generator=gen).to(dev, non_blocking=True)
+        return torch.exp(math.log(s_lo) + u * (math.log(s_hi) - math.log(s_lo))), 0
+    u_lo = torch.rand(nf, generator=gen).to(dev, non_blocking=True)
+    u_hi = torch.rand(B - nf, generator=gen).to(dev, non_blocking=True)
+    sig_lo = torch.exp(math.log(s_lo) + u_lo * (math.log(split_cut) - math.log(s_lo)))
+    sig_hi = torch.exp(math.log(split_cut) + u_hi * (math.log(s_hi) - math.log(split_cut)))
+    return torch.cat([sig_lo, sig_hi], dim=0), nf
+
+
+def sample_student_train(run_s, denoise_fn, y_shape, csp, cv, gen, dev, amp, smax,
+                         student_steps=1, mid_sigma=1.8, detach_first=True):
+    """1-step or 2-step consistency student forward pass returning (x_gen, x_in_anc, sig_anc)."""
+    B = int(y_shape[0])
+    z1 = torch.randn(y_shape, generator=gen).to(dev, non_blocking=True)
+    s_max = torch.full((B,), float(smax), device=dev)
+    x_init = z1 * float(smax)
+    use_amp = bool(amp and dev.type in ("cuda", "cpu"))
+    if student_steps <= 1:
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp):
+            x_gen = denoise_fn(run_s, x_init, s_max, csp, cv).float()
+        return x_gen, x_init, s_max
+
+    z2 = torch.randn(y_shape, generator=gen).to(dev, non_blocking=True)
+    s_mid = torch.full((B,), float(mid_sigma), device=dev)
+    if detach_first:
+        with torch.no_grad():
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp):
+                x0_1 = denoise_fn(run_s, x_init, s_max, csp, cv).float()
+        x_mid = x0_1.detach() + float(mid_sigma) * z2
+    else:
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp):
+            x0_1 = denoise_fn(run_s, x_init, s_max, csp, cv).float()
+        x_mid = x0_1 + float(mid_sigma) * z2
+    use_amp2 = bool(use_amp and float(mid_sigma) >= 0.25)
+    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp2):
+        x_gen = denoise_fn(run_s, x_mid, s_mid, csp, cv).float()
+    return x_gen, x_mid, s_mid

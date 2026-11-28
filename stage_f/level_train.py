@@ -192,11 +192,12 @@ class Packs:
         rng.shuffle(idx)
         return idx
 
-    def make_raw_batch(self, rng, n, beds_jitter, family_balance=0.65):
+    def make_raw_batch(self, rng, n, beds_jitter, family_balance=0.65, return_cmean=False):
         """CPU worker prep: read mmap, optional bare-earth c30 re-derivation, beds, dihedral aug, zero WorldClim."""
         idx = self.sample_indices(rng, n, family_balance=family_balance)
         res_b = np.empty((n, 256, 256), np.float32)
         c30_b = np.empty((n, 96, 96), np.float32)
+        cmean_b = np.empty((n,), np.float32)
         area_b = np.empty((n, 96, 96), np.float32)
         beds_b = np.empty((n, 256, 256), np.float32)
         cvec_base = np.zeros((n, LN.COND_DIM), np.float32)
@@ -210,17 +211,20 @@ class Packs:
                 r, c = _rederive_bare_earth_c30(r, c, blur_s=0.0)
             zj = float(rng.normal(0.0, beds_jitter)) if beds_jitter > 0 else 0.0
             bd = np.nan_to_num(LI.beds_from_window(r, c, z_jitter_m=zj), nan=0.0, posinf=1.0, neginf=0.0)
+            cm = float(c.mean())
             q = int(rng.integers(0, 8))
             res_b[k] = _dihedral(r, q)
-            c30_b[k] = _dihedral((c - float(c.mean())).astype(np.float32), q)
+            c30_b[k] = _dihedral((c - cm).astype(np.float32), q)
+            cmean_b[k] = cm
             area_b[k] = _dihedral(ar, q)
             beds_b[k] = _dihedral(bd, q)
             fi = int(self.fam[i])
             if 0 <= fi < len(FAMILIES):
                 cvec_base[k, 6 + fi] = 1.0
                 cvec_base[k, 6 + len(FAMILIES)] = 1.0
-        return (torch.from_numpy(res_b), torch.from_numpy(c30_b), torch.from_numpy(area_b),
-                torch.from_numpy(beds_b), torch.from_numpy(cvec_base))
+        out = (torch.from_numpy(res_b), torch.from_numpy(c30_b), torch.from_numpy(area_b),
+               torch.from_numpy(beds_b), torch.from_numpy(cvec_base))
+        return (*out, torch.from_numpy(cmean_b)) if return_cmean else out
 
 
 class Uncertainty(nn.Module):
@@ -265,7 +269,7 @@ def fit_scale(packs, rng, n=1500):
 
 
 def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount_noise, gen,
-                       return_sc=False, coarse_deg_prob=0.45):
+                       return_sc=False, coarse_deg_prob=0.45, skip_deg_mask=None):
     """Fully vectorized GPU assembly with two-sided lv30 coarse degradation (soft + chattery) against clean h75."""
     dev = res.device
     B = res.shape[0]
@@ -275,6 +279,9 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
     if coarse_deg_prob > 0.0:
         # Compute 1D boolean selection masks on CPU (ZERO GPU->CPU .any()/.sum() pipeline stalls!)
         do_deg_c = torch.rand(B, generator=gen) < float(coarse_deg_prob)
+        if skip_deg_mask is not None:
+            sm_c = skip_deg_mask.detach().cpu().bool() if skip_deg_mask.device.type != "cpu" else skip_deg_mask.bool()
+            do_deg_c = do_deg_c & (~sm_c)
         if bool(do_deg_c.any()):
             # Reconstruct exact clean h75 before degrading c30 so target stays true bare-earth LiDAR!
             h75_clean = LI.up30_t(c30, n=384, first=0)[:, sl, sl] + res

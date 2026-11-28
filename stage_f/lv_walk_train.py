@@ -350,7 +350,14 @@ def synthesize_pass1_coarse_gpu(pass1_net, c96_c, meta, dev, gen, amp=True):
     z_p1 = torch.randn((B, 1, I.WIN, I.WIN), generator=gen).to(dev, non_blocking=True)
     s_max = torch.full((B,), LN.SMAX, device=dev)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
-        y_p1 = LN.denoise(pass1_net, z_p1 * LN.SMAX, s_max, csp_p1, cv_p1).float()[:, 0]
+        y_p1 = LN.denoise(pass1_net, z_p1 * LN.SMAX, s_max, csp_p1, cv_p1).float()
+    if int(meta.get("student_steps", 1)) >= 2:
+        smid = float(meta.get("mid_sigma", 1.8))
+        z_p2 = torch.randn((B, 1, I.WIN, I.WIN), generator=gen).to(dev, non_blocking=True)
+        s_mid = torch.full((B,), smid, device=dev)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda" and smid >= 0.25):
+            y_p1 = LN.denoise(pass1_net, y_p1 + z_p2 * smid, s_mid, csp_p1, cv_p1).float()
+    y_p1 = y_p1[:, 0]
     h2m = u4_w + y_p1 * sc_m * float(meta["y_scale"])          # [B, 256, 256] @ 2m
     c96_syn = h2m[:, 80:176, 80:176]                           # [B, 96, 96] @ 2m exact center!
     c96_syn = c96_syn + (c96_c.mean((-2, -1), keepdim=True) - c96_syn.mean((-2, -1), keepdim=True))
@@ -372,15 +379,21 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     u4_sharp = I.up4_t(c_c)[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
     fine = u4_sharp + r0
 
-    # Optional on-policy synthetic Pass-1 rollout conditioning on 0.5 m samples (CPU masks -> ZERO GPU sync stalls!)
+    # Optional on-policy synthetic Pass-1 rollout conditioning on 0.5 m samples (recomputes D8 ar96; zero GT drain leak!)
     c_b = c_c.clone()
+    ar_in = ar96
     dx_cpu = dx_cpu if dx_cpu is not None else (dx_t.detach().cpu() if dx_t.device.type != "cpu" else dx_t)
     is_syn_c = torch.zeros(B, dtype=torch.bool)
     if pass1_net is not None and pass1_prob > 0.0:
         do_p1_c = (dx_cpu < 0.75) & (torch.rand(B, generator=gen) < pass1_prob)
         if bool(do_p1_c.any()):
-            do_p1 = do_p1_c.to(dev, non_blocking=True)
-            c_b[do_p1] = synthesize_pass1_coarse_gpu(pass1_net, c_c[do_p1], meta, dev, gen, amp=amp)
+            idx_p1_g = torch.nonzero(do_p1_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
+            c_syn = synthesize_pass1_coarse_gpu(pass1_net, c_c[idx_p1_g], meta, dev, gen, amp=amp)
+            c_b[idx_p1_g] = c_syn
+            c_np = c_syn.detach().cpu().numpy()
+            ar_syn = np.stack([I.drain_log10_cells(c_np[j]).astype(np.float32) for j in range(len(c_np))], axis=0)
+            ar_in = ar96.clone()
+            ar_in[idx_p1_g] = torch.from_numpy(ar_syn).to(dev, non_blocking=True)
             is_syn_c = do_p1_c
 
     # Realistic two-sided Pass-1 coarse degradation (0.28 on dx<0.75 for 2-pass cascade, blur_prob on 1m/2m):
@@ -435,7 +448,7 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     y = torch.nan_to_num(tgt / (sc_m * float(meta["y_scale"])), nan=0.0, posinf=0.0, neginf=0.0).clamp(-12.0, 12.0)
 
     # Drainage: bilinear upsample interior [16:80, 16:80] of 96x96 coarse log10(acc_cells) + mild ±0.15 jitter
-    a_core = ar96[:, None, I.MARGIN:I.MARGIN + I.WIN // I.C, I.MARGIN:I.MARGIN + I.WIN // I.C]
+    a_core = ar_in[:, None, I.MARGIN:I.MARGIN + I.WIN // I.C, I.MARGIN:I.MARGIN + I.WIN // I.C]
     dr_jit = (torch.rand((B, 1, 1), generator=gen).to(dev, non_blocking=True) * 0.30 - 0.15)
     dr = ((F.interpolate(a_core, size=(I.WIN, I.WIN), mode="bilinear", align_corners=False)[:, 0] + dr_jit) / I.DRAIN_DIV).clamp(0.0, 1.5)
 

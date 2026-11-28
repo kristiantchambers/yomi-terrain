@@ -262,7 +262,8 @@ def fit_scale_30(packs, dev, n_samples=1024, seed=7):
 
 
 @torch.no_grad()
-def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount_noise, gen, blur_prob=0.35, return_sc=False):
+def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount_noise, gen,
+                          blur_prob=0.35, return_sc=False, skip_deg_mask=None):
     """Vectorized GPU batch builder with two-sided G2->30m degradation (soft+chattery) and ZERO blur_s oracle leak."""
     B = r0.shape[0]
     dev = r0.device
@@ -275,6 +276,9 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
     s240_b = s240_c.clone()
     if blur_prob > 0.0:
         do_deg_c = torch.rand(B, generator=gen) < float(blur_prob)
+        if skip_deg_mask is not None:
+            sm_c = skip_deg_mask.detach().cpu().bool() if skip_deg_mask.device.type != "cpu" else skip_deg_mask.bool()
+            do_deg_c = do_deg_c & (~sm_c)
         if bool(do_deg_c.any()):
             u_m_c = torch.rand(B, generator=gen)
             do_soft_c = do_deg_c & (u_m_c < 0.60)

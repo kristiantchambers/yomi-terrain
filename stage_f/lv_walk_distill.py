@@ -31,19 +31,20 @@ import level_train as LT  # noqa: E402
 import lv_walk_inputs as IW  # noqa: E402
 import lv_walk_train as TW  # noqa: E402
 import onpolicy as OP  # noqa: E402
-from train_util import PowerEma, batch_stream, cuda_speed, device, pull_resume_distill  # noqa: E402
+from train_util import (  # noqa: E402
+    PowerEma, batch_stream, cuda_speed, denoise_split_fp32, device,
+    pull_resume_distill, sample_distill_sigma, sample_student_train,
+)
 
 
 @torch.no_grad()
-def teacher_guided(run_t, run_g, x_t, sigma, cond_sp, cond_vec, guide, amp=False, sig_lo=0.4, sig_hi=25.0):
-    dev = x_t.device
-    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
-        d = LN.denoise(run_t, x_t, sigma, cond_sp, cond_vec).float()
-        if run_g is not None and guide != 1.0:
-            in_band = ((sigma >= sig_lo) & (sigma <= sig_hi)).float().view(-1, 1, 1, 1)
-            if in_band.any():
-                u = LN.denoise(run_g, x_t, sigma, cond_sp, cond_vec).float()
-                d = d + in_band * (guide - 1.0) * (d - u)
+def teacher_guided(run_t, run_g, x_t, sigma, cond_sp, cond_vec, guide, amp=False, sig_lo=0.4, sig_hi=25.0, n_fp32=None):
+    d = denoise_split_fp32(run_t, LN.denoise, x_t, sigma, cond_sp, cond_vec, amp=amp, n_fp32=n_fp32).float()
+    if run_g is not None and guide != 1.0:
+        in_band = ((sigma >= sig_lo) & (sigma <= sig_hi)).float().view(-1, 1, 1, 1)
+        if bool(in_band.any()):
+            u = denoise_split_fp32(run_g, LN.denoise, x_t, sigma, cond_sp, cond_vec, amp=amp, n_fp32=n_fp32).float()
+            d = d + in_band * (guide - 1.0) * (d - u)
     return d
 
 
@@ -110,6 +111,10 @@ def main():
     ap.add_argument("--sharp-w", type=float, default=0.15, help="Asymmetric 1-pixel edge/crest sharpness weight (unpaired-safe)")
     ap.add_argument("--anchor-w", type=float, default=0.05)
     ap.add_argument("--huber-c", type=float, default=0.03)
+    ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
+    ap.add_argument("--mid-sigma", type=float, default=1.8)
+    ap.add_argument("--blur-prob", type=float, default=0.15)
+    ap.add_argument("--scarce-share", type=float, default=0.20)
     ap.add_argument("--pass1-ckpt", default="", help="Optional frozen 1-step Pass-1 ckpt (or 'ect' to use Phase A anchor)")
     ap.add_argument("--pass1-prob", type=float, default=0.35, help="Fraction of 0.5 m samples conditioned on Pass-1 rollout")
     ap.add_argument("--also-eval-2step", action="store_true", help="Also run & save 2-step exam alongside 1-step")
@@ -198,6 +203,8 @@ def main():
 
     meta = dict(tmeta, distilled=True, distill_method="ect+dmd2_ttur5_msgan_demgrad_pass1",
                 teacher_ema=a.teacher_ema, guide_ema=a.guide_ema, guide=a.guide,
+                student_steps=int(a.student_steps), mid_sigma=float(a.mid_sigma),
+                blur_prob=float(a.blur_prob), scarce_share=float(a.scarce_share),
                 gan_w=a.gan_w, demgrad_w=a.demgrad_w, anchor_w=a.anchor_w, ttur=a.ttur,
                 pass1_prob=float(a.pass1_prob), zero_worldclim=True)
     meta_f = out / "meta.json"
@@ -264,7 +271,7 @@ def main():
     else:
         packs = TW.PacksWalk(a.packs)
         stream = batch_stream(
-            lambda rng: packs.make_raw_batch(rng, a.batch, sh["2m"], sh["1m"], sh["05m"]),
+            lambda rng: packs.make_raw_batch(rng, a.batch, sh["2m"], sh["1m"], sh["05m"], family_balance=0.80, scarce_share=a.scarce_share),
             seed=a.seed + 31 * (ect_done + dmd_done), workers=a.workers,
         )
 
@@ -295,39 +302,45 @@ def main():
         use_p1 = pass1_net if (allow_pass1 and pass1_net is not None and a.pass1_prob > 0.0) else None
         y, cond_sp, cond_vec, is_syn = TW.assemble_gpu_batch_walk(
             r0, c96, ar, bd, cv, dx,
-            meta, drop, 0.08, gen, blur_prob=meta.get("blur_prob", 0.20),
+            meta, drop, 0.08, gen, blur_prob=float(a.blur_prob),
             pass1_net=use_p1, pass1_prob=(a.pass1_prob if use_p1 is not None else 0.0),
             amp=a.amp, return_syn_mask=True,
         )
         return y, cond_sp, cond_vec, dx, is_syn, h_real_clean
 
-    def run_d_step(y, cond_sp, cond_vec, dx_t, is_syn, h_real_clean):
+    if a.student_steps >= 2 and float(a.mid_sigma) < 0.35:
+        raise ValueError(f"--mid-sigma must be >= 0.35 for Split-FP32 parity (got {a.mid_sigma})")
+
+    def run_d_step(y, cond_sp, cond_vec, dx_t, is_syn, h_real_clean, use_step2=None):
         B = y.shape[0]
         set_requires_grad(fake_net, True)
         set_requires_grad(disc_head, True)
         set_requires_grad(dem_disc, True)
+        n_st_d = (2 if use_step2 else 1) if use_step2 is not None else a.student_steps
         with torch.no_grad():
-            z_gen = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
-            s_max = torch.full((B,), LN.SMAX, device=dev)
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
-                x_gen_det = LN.denoise(run_s, z_gen * LN.SMAX, s_max, cond_sp, cond_vec).float()
-            u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.03) + u_dm * (math.log(25.0) - math.log(0.03)))
+            x_gen_det, _, _ = sample_student_train(
+                run_s, LN.denoise, y.shape, cond_sp, cond_vec, gen, dev, a.amp, LN.SMAX,
+                student_steps=n_st_d, mid_sigma=a.mid_sigma, detach_first=True,
+            )
+            s_dm, nf_dm = sample_distill_sigma(B, 0.03, 25.0, dev, gen, split_cut=0.25)
             x_dm = x_gen_det + s_dm.view(-1, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
 
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
-            f_pred = LN.denoise(run_fake, x_dm, s_dm, cond_sp, cond_vec)
+        f_pred = denoise_split_fp32(run_fake, LN.denoise, x_dm, s_dm, cond_sp, cond_vec, amp=a.amp, n_fp32=nf_dm)
         w_f = ((s_dm ** 2 + 1.0) / (s_dm ** 2)).view(-1, 1, 1, 1)
         f_loss = (w_f * ((f_pred.float() - x_gen_det) ** 2)).mean()
-        opt_fake.zero_grad(set_to_none=True)
-        f_loss.backward()
-        torch.nn.utils.clip_grad_norm_(fake_net.parameters(), 1.0)
-        opt_fake.step()
+        if torch.isfinite(f_loss):
+            opt_fake.zero_grad(set_to_none=True)
+            f_loss.backward()
+            gn_f = float(torch.nn.utils.clip_grad_norm_(fake_net.parameters(), 1.0))
+            if math.isfinite(gn_f):
+                opt_fake.step()
+            else:
+                opt_fake.zero_grad(set_to_none=True)
 
         d_loss_val, dem_loss_val = 0.0, 0.0
         d_tot = None
         real_mask = ~is_syn
-        if real_mask.sum() >= 2 and a.gan_w > 0:
+        if int(real_mask.sum()) >= 2 and a.gan_w > 0:
             y_r = y[real_mask]
             xg_r = x_gen_det[real_mask]
             csp_r = cond_sp[real_mask]
@@ -335,11 +348,10 @@ def main():
             Br = y_r.shape[0]
             with torch.no_grad():
                 u_g = torch.rand(Br, generator=gen).to(dev, non_blocking=True)
-                s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
+                s_g = torch.exp(math.log(0.03) + u_g * (math.log(1.5) - math.log(0.03)))
                 zg = torch.randn(y_r.shape, generator=gen).to(dev, non_blocking=True)
-                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
-                    _, feats_r = LN.denoise(fake_net, y_r + s_g.view(-1, 1, 1, 1) * zg, s_g, csp_r, cv_r, return_feats=True)
-                    _, feats_f = LN.denoise(fake_net, xg_r + s_g.view(-1, 1, 1, 1) * zg, s_g, csp_r, cv_r, return_feats=True)
+                _, feats_r = denoise_split_fp32(fake_net, LN.denoise, y_r + s_g.view(-1, 1, 1, 1) * zg, s_g, csp_r, cv_r, amp=a.amp, return_feats=True)
+                _, feats_f = denoise_split_fp32(fake_net, LN.denoise, xg_r + s_g.view(-1, 1, 1, 1) * zg, s_g, csp_r, cv_r, amp=a.amp, return_feats=True)
                 feats_r = [f.detach().float() for f in feats_r]
                 feats_f = [f.detach().float() for f in feats_f]
             lr_list = disc_head(feats_r)
@@ -358,12 +370,15 @@ def main():
             d_tot = (d_tot + 0.75 * l_dem) if d_tot is not None else (0.75 * l_dem)
             dem_loss_val = float(l_dem.detach())
 
-        if d_tot is not None:
+        if d_tot is not None and torch.isfinite(d_tot):
             opt_disc.zero_grad(set_to_none=True)
             d_tot.backward()
-            torch.nn.utils.clip_grad_norm_(list(disc_head.parameters()) + list(dem_disc.parameters()), 1.0)
-            opt_disc.step()
-        return float(f_loss.detach()), d_loss_val, dem_loss_val
+            gn_d = float(torch.nn.utils.clip_grad_norm_(list(disc_head.parameters()) + list(dem_disc.parameters()), 1.0))
+            if math.isfinite(gn_d):
+                opt_disc.step()
+            else:
+                opt_disc.zero_grad(set_to_none=True)
+        return float(f_loss.detach()) if torch.isfinite(f_loss) else 0.0, d_loss_val, dem_loss_val
 
     def check_time():
         if a.minutes and (time.time() - t_start) / 60.0 >= a.minutes:
@@ -374,30 +389,32 @@ def main():
             return True
         return False
 
-    # ==== PHASE A: ECT Warm-Start ====
-    t_log, seen_cm = time.time(), []
+    # ==== PHASE A: ECT Warm-Start (Static-Shape Split-FP32 below sigma<0.35 -> r_sig>=0.2625 in bf16) ====
+    t_log, seen_cm, nan_streak = time.time(), [], 0
     while ect_done < a.ect_steps:
         y, cond_sp, cond_vec, _, _, _ = fetch_batch(allow_pass1=False)
         B = y.shape[0]
         with torch.no_grad():
-            u_t = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            sigma = torch.exp(math.log(0.05) + u_t * (math.log(LN.SMAX) - math.log(0.05)))
-            sigma[:max(1, B // 2)] = LN.SMAX
+            n_lo = max(1, B // 8)
+            sigma, nf_ect = sample_distill_sigma(B, 0.05, LN.SMAX, dev, gen, n_fp32=n_lo, split_cut=0.35)
+            n_max = max(1, (B - nf_ect) // 2)
+            sigma[nf_ect:nf_ect + n_max] = LN.SMAX
+            if a.student_steps >= 2 and (B - nf_ect - n_max) >= 1:
+                n_mid = max(1, (B - nf_ect) // 4)
+                sigma[nf_ect + n_max:min(B, nf_ect + n_max + n_mid)] = float(a.mid_sigma)
             prog = min(1.0, ect_done / max(1, a.ect_steps))
             q_step = 0.25 * (0.20 ** prog)
             r_sig = (sigma * (1.0 - q_step)).clamp(min=LN.SMIN)
             x_t = y + sigma.view(-1, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
-            d1 = teacher_guided(run_t, run_g, x_t, sigma, cond_sp, cond_vec, a.guide, amp=a.amp)
+            d1 = teacher_guided(run_t, run_g, x_t, sigma, cond_sp, cond_vec, a.guide, amp=a.amp, n_fp32=nf_ect)
             v1 = (x_t - d1) / sigma.view(-1, 1, 1, 1)
             x_eu = x_t + (r_sig - sigma).view(-1, 1, 1, 1) * v1
-            d2 = teacher_guided(run_t, run_g, x_eu, r_sig, cond_sp, cond_vec, a.guide, amp=a.amp)
+            d2 = teacher_guided(run_t, run_g, x_eu, r_sig, cond_sp, cond_vec, a.guide, amp=a.amp, n_fp32=nf_ect)
             v2 = (x_eu - d2) / r_sig.view(-1, 1, 1, 1)
             x_r = x_t + 0.5 * (r_sig - sigma).view(-1, 1, 1, 1) * (v1 + v2)
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
-                tgt_pred = LN.denoise(run_tgt, x_r, r_sig, cond_sp, cond_vec).float()
+            tgt_pred = denoise_split_fp32(run_tgt, LN.denoise, x_r, r_sig, cond_sp, cond_vec, amp=a.amp, n_fp32=nf_ect).float()
 
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
-            stu_pred = LN.denoise(run_s, x_t, sigma, cond_sp, cond_vec)
+        stu_pred = denoise_split_fp32(run_s, LN.denoise, x_t, sigma, cond_sp, cond_vec, amp=a.amp, n_fp32=nf_ect)
         diff = stu_pred.float() - tgt_pred
         huber = torch.sqrt(diff ** 2 + a.huber_c ** 2) - a.huber_c
         cm_per = huber.mean((1, 2, 3)) / (sigma - r_sig).clamp(min=1e-3) * sigma.clamp(max=10.0)
@@ -405,10 +422,20 @@ def main():
         loss_cm = (cm_per / torch.exp(u_w) + u_w).mean()
 
         if not torch.isfinite(loss_cm):
+            nan_streak += 1
+            if nan_streak >= 20:
+                raise RuntimeError(f"lv_walk_distill Phase A aborted after {nan_streak} consecutive non-finite steps")
             continue
         opt_g.zero_grad(set_to_none=True)
         loss_cm.backward()
-        torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+        gn = float(torch.nn.utils.clip_grad_norm_(list(student.parameters()) + list(unc.parameters()), 1.0))
+        if not math.isfinite(gn):
+            opt_g.zero_grad(set_to_none=True)
+            nan_streak += 1
+            if nan_streak >= 20:
+                raise RuntimeError(f"lv_walk_distill Phase A aborted after {nan_streak} consecutive non-finite grad norms")
+            continue
+        nan_streak = 0
         opt_g.step()
         ect_done += 1
         with torch.no_grad():
@@ -427,46 +454,51 @@ def main():
         anchor_net.load_state_dict(eval_ema.net.state_dict())
         set_requires_grad(anchor_net, False)
         if pass1_net is None and a.pass1_prob > 0.0:
-            # Automatically use frozen ECT 1-step snapshot for on-policy Pass-1 rollouts if none given!
+            # Automatically use frozen ECT snapshot for on-policy Pass-1 rollouts if none given!
             pass1_net = anchor_net
             print(f"[Phase B walk] using Phase A ECT anchor for on-policy Pass-1 rollouts (prob={a.pass1_prob})", flush=True)
         torch.save(eval_ema.net.state_dict(), out / "student-ect.pt")
+        ect_push = [ck, meta_f, out / "student-ect.pt"]
         if EW.FIX.exists() and not a.dry_run:
-            rec, grounds_ect = EW.evaluate_model(eval_ema.net, meta, dev, steps=1, quick=a.exam_quick, amp=False, return_grounds=True)
-            sc = exam_walk_score(rec)
-            rec["score"] = sc
-            (out / "exam-ect-1step.json").write_text(json.dumps(rec, indent=1) + "\n")
-            np.savez_compressed(out / "grounds-ect-1step.npz", **grounds_ect)
-            if sc < best_score:
-                best_score = sc
-                torch.save(eval_ema.net.state_dict(), out / "best.pt")
-            s = rec["summary"]
-            print(f"EXAM_WALK [ECT 1-step] score={sc} | 2m={s['dx_2m'].get('amount_med')}/{s['dx_2m'].get('kid')} | "
-                  f"05m={s['dx_05m'].get('amount_med')}/{s['dx_05m'].get('kid')} | "
-                  f"casc={s['cascade_2pass'].get('amount_med')}/{s['cascade_2pass'].get('kid')}", flush=True)
+            eval_list = [a.student_steps] + ([2] if (a.also_eval_2step and a.student_steps == 1) else [])
+            for ns_ev in eval_list:
+                rec, grounds_ect = EW.evaluate_model(eval_ema.net, meta, dev, steps=ns_ev, quick=a.exam_quick, amp=False, return_grounds=True, mid_sigma=a.mid_sigma)
+                sc = exam_walk_score(rec)
+                rec["score"] = sc
+                ef = out / f"exam-ect-{ns_ev}step.json"
+                gf = out / f"grounds-ect-{ns_ev}step.npz"
+                ef.write_text(json.dumps(rec, indent=1) + "\n")
+                np.savez_compressed(gf, **grounds_ect)
+                ect_push += [ef, gf]
+                if ns_ev == a.student_steps and sc < best_score:
+                    best_score = sc
+                    torch.save(eval_ema.net.state_dict(), out / "best.pt")
+                    ect_push.append(out / "best.pt")
+                s = rec["summary"]
+                print(f"EXAM_WALK [ECT {ns_ev}-step] score={sc} | 2m={s['dx_2m'].get('amount_med')}/{s['dx_2m'].get('kid')} | "
+                      f"05m={s['dx_05m'].get('amount_med')}/{s['dx_05m'].get('kid')} | "
+                      f"casc={s['cascade_2pass'].get('amount_med')}/{s['cascade_2pass'].get('kid')}", flush=True)
         print(f"[Phase B walk] warming fake_net + MultiScaleDiscHead + DemGrad for {a.d_warmup} steps...", flush=True)
         for w_i in range(a.d_warmup):
             y, csp, cv, dx, is_syn, hr = fetch_batch(allow_pass1=True)
-            fl, dl, dml = run_d_step(y, csp, cv, dx, is_syn, hr)
+            use_s2_w = (a.student_steps >= 2) and (w_i % 4 != 3)
+            fl, dl, dml = run_d_step(y, csp, cv, dx, is_syn, hr, use_step2=use_s2_w)
             if (w_i + 1) % max(1, a.d_warmup // 4) == 0:
                 print(f"  d_warmup {w_i+1}/{a.d_warmup} | fake_edm={fl:.4f} disc={dl:.4f} dem={dml:.4f}", flush=True)
         d_warmed = True
         save()
-        ect_push = [ck, meta_f, out / "student-ect.pt"]
-        for p_opt in (out / "best.pt", out / "exam-ect-1step.json", out / "grounds-ect-1step.npz"):
-            if p_opt.exists():
-                ect_push.append(p_opt)
         LT.push_files(a.push, ect_push, sync=False)
 
-    # ==== PHASE B: Fixed-Normalizer DMD2 (5:1 TTUR) + Detached Multi-Scale PatchGAN + Unpaired DemGrad ====
+    # ==== PHASE B: Fixed-Normalizer DMD2 (5:1 TTUR, Split-FP32 <0.25) + Detached Multi-Scale PatchGAN + Unpaired DemGrad ====
     if pass1_net is None and a.pass1_prob > 0.0:
         pass1_net = anchor_net
-    t_log = time.time()
+    t_log, nan_streak = time.time(), 0
     seen_dmd, seen_gan, seen_dem, seen_anc, seen_f, seen_d = [], [], [], [], [], []
     while dmd_done < a.dmd_steps:
+        use_step2 = (a.student_steps >= 2) and (dmd_done % 4 != 3)
         for _ in range(a.ttur):
             y_d, csp_d, cv_d, dx_d, syn_d, hr_d = fetch_batch(allow_pass1=True)
-            fl, dl, _ = run_d_step(y_d, csp_d, cv_d, dx_d, syn_d, hr_d)
+            fl, dl, _ = run_d_step(y_d, csp_d, cv_d, dx_d, syn_d, hr_d, use_step2=use_step2)
             seen_f.append(fl)
             seen_d.append(dl)
 
@@ -475,20 +507,17 @@ def main():
         set_requires_grad(fake_net, False)
         set_requires_grad(disc_head, False)
         set_requires_grad(dem_disc, False)
-        z_gen = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
-        s_max = torch.full((B,), LN.SMAX, device=dev)
-
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
-            x_gen = LN.denoise(run_s, z_gen * LN.SMAX, s_max, cond_sp, cond_vec).float()
+        x_gen, x_in_anc, sig_anc = sample_student_train(
+            run_s, LN.denoise, y.shape, cond_sp, cond_vec, gen, dev, a.amp, LN.SMAX,
+            student_steps=(2 if use_step2 else 1), mid_sigma=a.mid_sigma, detach_first=True,
+        )
 
         with torch.no_grad():
-            u_dm = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-            s_dm = torch.exp(math.log(0.03) + u_dm * (math.log(25.0) - math.log(0.03)))
+            s_dm, nf_dm = sample_distill_sigma(B, 0.03, 25.0, dev, gen, split_cut=0.25)
             z_dm = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
             x_dm = x_gen.detach() + s_dm.view(-1, 1, 1, 1) * z_dm
-            d_real = teacher_guided(run_t, run_g, x_dm, s_dm, cond_sp, cond_vec, a.guide, amp=a.amp)
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
-                d_fake = LN.denoise(run_fake, x_dm, s_dm, cond_sp, cond_vec).float()
+            d_real = teacher_guided(run_t, run_g, x_dm, s_dm, cond_sp, cond_vec, a.guide, amp=a.amp, n_fp32=nf_dm)
+            d_fake = denoise_split_fp32(run_fake, LN.denoise, x_dm, s_dm, cond_sp, cond_vec, amp=a.amp, n_fp32=nf_dm).float()
             norm = (x_gen.detach() - d_real).abs().mean((1, 2, 3), keepdim=True).clamp(min=0.05)
             grad_dm = ((d_fake - d_real) / norm).clamp(-5.0, 5.0)
             dmd_tgt = (x_gen.detach() - grad_dm).detach()
@@ -496,7 +525,7 @@ def main():
 
         loss_gan = torch.zeros((), device=dev)
         real_mask = ~is_syn
-        if real_mask.sum() >= 2 and a.gan_w > 0:
+        if int(real_mask.sum()) >= 2 and a.gan_w > 0:
             xg_r = x_gen[real_mask]
             csp_r = cond_sp[real_mask]
             cv_r = cond_vec[real_mask]
@@ -504,8 +533,7 @@ def main():
             u_g = torch.rand(Br, generator=gen).to(dev, non_blocking=True)
             s_g = torch.exp(math.log(0.03) + u_g * (math.log(1.5) - math.log(0.03)))
             zg = torch.randn(xg_r.shape, generator=gen).to(dev, non_blocking=True)
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
-                _, feats_g = LN.denoise(fake_net, xg_r + s_g.view(-1, 1, 1, 1) * zg, s_g, csp_r, cv_r, return_feats=True)
+            _, feats_g = denoise_split_fp32(fake_net, LN.denoise, xg_r + s_g.view(-1, 1, 1, 1) * zg, s_g, csp_r, cv_r, amp=a.amp, return_feats=True)
             lg_list = disc_head([f.float() for f in feats_g])
             loss_gan = sum(-lg.mean() for lg in lg_list) / len(lg_list)
 
@@ -522,18 +550,28 @@ def main():
         if a.sharp_w > 0:
             loss_sharp = OP.pixel_sharpness_loss(h_gen_r, h_real_clean, scale_ref=sref, deficit_mult=1.8)
 
+        nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0
         with torch.no_grad():
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
-                x_anc = LN.denoise(run_anc, z_gen * LN.SMAX, s_max, cond_sp, cond_vec).float()
+            x_anc = denoise_split_fp32(run_anc, LN.denoise, x_in_anc, sig_anc, cond_sp, cond_vec, amp=a.amp, n_fp32=nf_anc).float()
         da = x_gen - x_anc
         loss_anc = (torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c).mean()
 
         loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.sharp_w * loss_sharp + a.anchor_w * loss_anc
         if not torch.isfinite(loss_g):
+            nan_streak += 1
+            if nan_streak >= 20:
+                raise RuntimeError(f"lv_walk_distill Phase B aborted after {nan_streak} consecutive non-finite steps")
             continue
         opt_g.zero_grad(set_to_none=True)
         loss_g.backward()
-        torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+        gn = float(torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0))
+        if not math.isfinite(gn):
+            opt_g.zero_grad(set_to_none=True)
+            nan_streak += 1
+            if nan_streak >= 20:
+                raise RuntimeError(f"lv_walk_distill Phase B aborted after {nan_streak} consecutive non-finite grad norms")
+            continue
+        nan_streak = 0
         opt_g.step()
         dmd_done += 1
         eval_ema.update(student, ect_done + dmd_done)
@@ -551,38 +589,41 @@ def main():
             seen_dmd, seen_gan, seen_dem, seen_anc, seen_f, seen_d = [], [], [], [], [], []
 
         if a.exam_every and (dmd_done % a.exam_every == 0 or dmd_done == a.dmd_steps):
-            save()
             sp = out / f"student-g{dmd_done}.pt"
             torch.save(eval_ema.net.state_dict(), sp)
             torch.save(eval_ema.net.state_dict(), out / "ema.pt")
             pushed = [ck, meta_f, sp, out / "ema.pt"]
             if EW.FIX.exists():
-                t_e = time.time()
-                rec, grounds_g = EW.evaluate_model(eval_ema.net, meta, dev, steps=1, quick=a.exam_quick, amp=False, return_grounds=True)
-                sc = exam_walk_score(rec)
-                rec["g_step"] = dmd_done
-                rec["score"] = sc
-                rec["seconds"] = round(time.time() - t_e, 1)
-                ef = out / f"exam-g{dmd_done}-1step.json"
-                ef.write_text(json.dumps(rec, indent=1) + "\n")
-                gf = out / f"grounds-g{dmd_done}-1step.npz"
-                np.savez_compressed(gf, **grounds_g)
-                pushed += [ef, gf]
-                if sc < best_score:
-                    best_score = sc
-                    torch.save(eval_ema.net.state_dict(), out / "best.pt")
-                    pushed.append(out / "best.pt")
-                s = rec["summary"]
-                print(f"EXAM_WALK [1-step G={dmd_done}] score={sc} best={best_score} ({rec['seconds']}s) | "
-                      f"2m(am={s['dx_2m'].get('amount_med')},fl={s['dx_2m'].get('flats_med')},kid={s['dx_2m'].get('kid')}) | "
-                      f"05m(am={s['dx_05m'].get('amount_med')},fl={s['dx_05m'].get('flats_med')},o45={s['dx_05m'].get('over45_med')},kid={s['dx_05m'].get('kid')}) | "
-                      f"casc(am={s['cascade_2pass'].get('amount_med')},kid={s['cascade_2pass'].get('kid')}) | "
-                      f"probes={json.dumps(s['probes'])}", flush=True)
+                eval_list = [a.student_steps] + ([2] if (a.also_eval_2step and a.student_steps == 1) else [])
+                for ns_ev in eval_list:
+                    t_e = time.time()
+                    rec, grounds_g = EW.evaluate_model(eval_ema.net, meta, dev, steps=ns_ev, quick=a.exam_quick, amp=False, return_grounds=True, mid_sigma=a.mid_sigma)
+                    sc = exam_walk_score(rec)
+                    rec["g_step"] = dmd_done
+                    rec["score"] = sc
+                    rec["seconds"] = round(time.time() - t_e, 1)
+                    ef = out / f"exam-g{dmd_done}-{ns_ev}step.json"
+                    ef.write_text(json.dumps(rec, indent=1) + "\n")
+                    gf = out / f"grounds-g{dmd_done}-{ns_ev}step.npz"
+                    np.savez_compressed(gf, **grounds_g)
+                    pushed += [ef, gf]
+                    if ns_ev == a.student_steps and sc < best_score:
+                        best_score = sc
+                        torch.save(eval_ema.net.state_dict(), out / "best.pt")
+                        pushed.append(out / "best.pt")
+                    s = rec["summary"]
+                    print(f"EXAM_WALK [{ns_ev}-step G={dmd_done}] score={sc} best={best_score} ({rec['seconds']}s) | "
+                          f"2m(am={s['dx_2m'].get('amount_med')},fl={s['dx_2m'].get('flats_med')},kid={s['dx_2m'].get('kid')}) | "
+                          f"05m(am={s['dx_05m'].get('amount_med')},fl={s['dx_05m'].get('flats_med')},o45={s['dx_05m'].get('over45_med')},kid={s['dx_05m'].get('kid')}) | "
+                          f"casc(am={s['cascade_2pass'].get('amount_med')},kid={s['cascade_2pass'].get('kid')}) | "
+                          f"probes={json.dumps(s['probes'])}", flush=True)
+            save()
             LT.push_files(a.push, pushed, sync=(dmd_done == a.dmd_steps))
 
         if check_time():
             return
 
+    save()
     if not (out / "best.pt").exists():
         torch.save(eval_ema.net.state_dict(), out / "best.pt")
     print(f"lv_walk_distill DONE | ect={ect_done} dmd={dmd_done} best={best_score}", flush=True)

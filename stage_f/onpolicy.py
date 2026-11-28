@@ -226,6 +226,11 @@ def synthesize_g2_s240_gpu(g2_net, g2_meta: dict, g2_scale: dict, s240: torch.Te
     s_max = torch.full((B,), N2.SMAX, device=dev)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
         y = N2.denoise_g2(g2_net, z * N2.SMAX, s_max, csp, cv).float()
+    if int(g2_meta.get("student_steps", 1)) >= 2:
+        smid = float(g2_meta.get("sigma_mid", g2_meta.get("mid_sigma", N2.SIGMA_MID_2STEP)))
+        z2 = torch.randn((B, 1, G.WIN, G.WIN), generator=gen).to(dev, non_blocking=True)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda" and smid >= 0.25):
+            y = N2.denoise_g2(g2_net, y + z2 * smid, torch.full((B,), smid, device=dev), csp, cv).float()
     h240 = G.decode_target_t(y, sk_w, sc_w, g2_scale)                      # [B, 256, 256] @ 240 m
     s240_syn = h240[:, 96:160, 96:160]                                     # exact [B, 64, 64] center!
     # Anchor tile mean to real s240 so global elevation offset stays exact
@@ -234,7 +239,7 @@ def synthesize_g2_s240_gpu(g2_net, g2_meta: dict, g2_scale: dict, s240: torch.Te
 
 
 def load_frozen_lv30(ckpt_path: str | Path, meta_path: str | Path | None, dev: torch.device):
-    """Load frozen Stage F lv30 v3 1-step student for lv75 on-policy Phase B synthesis."""
+    """Load frozen Stage F lv30 v3 1-step/2-step student for lv75 on-policy Phase B synthesis."""
     if str(HERE) not in sys.path:
         sys.path.insert(0, str(HERE))
     import level_net as LN
@@ -266,8 +271,10 @@ def load_frozen_lv30(ckpt_path: str | Path, meta_path: str | Path | None, dev: t
 
 @torch.no_grad()
 def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
-                            gen: torch.Generator, amp: bool = True) -> torch.Tensor:
-    """Coarsen c30 [B, 96, 96] @ 30 m -> 12x12 @ 240 m -> reflect-pad 64x64 -> lv30 1-step 256x256 -> center crop [96, 96]."""
+                            gen: torch.Generator, amp: bool = True,
+                            c_mean: torch.Tensor | None = None) -> torch.Tensor:
+    """Coarsen c30 [B, 96, 96] @ 30 m -> 12x12 @ 240 m -> reflect-pad 64x64 -> lv30 student 256x256 -> center crop [96, 96].
+    Pass true elevation `c_mean` (m above sea level) whenever `c30` is pre-centered so water_coast_mask_t never floods inland tiles."""
     if str(HERE) not in sys.path:
         sys.path.insert(0, str(HERE))
     import level_net as LN
@@ -276,6 +283,7 @@ def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
     dev = c30.device
     B = c30.shape[0]
     c30_m = c30.mean((-2, -1), keepdim=True)
+    elev_m = (c_mean.to(dev, dtype=torch.float32).view(B, 1, 1) if c_mean is not None else c30_m)
     c240_12 = F.avg_pool2d((c30 - c30_m)[:, None].float(), 8, 8)[:, 0]             # [B, 12, 12] @ 240 m
     s240_64 = _reflect_pad_any(c240_12[:, None], 26)[:, 0]                         # [B, 64, 64] @ 240 m
     sk512 = I30.up240_t(s240_64)
@@ -289,7 +297,7 @@ def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
     skel_hp = (hp_w / float(lv30_meta["hp_div"])).clamp(-30.0, 30.0)
     lsc = (torch.log(sc_w) / 3.0).clamp(-4.0, 4.0)
     zeros = torch.zeros_like(skel0)
-    wc = I30.water_coast_mask_t(s240_64 + c30_m)
+    wc = I30.water_coast_mask_t(s240_64 + elev_m)
     csp = torch.nan_to_num(torch.stack([skel0, skel_hp, lsc, zeros, zeros, zeros, wc], dim=1), nan=0.0)
     cv = torch.zeros((B, int(lv30_meta["cond_dim"])), device=dev, dtype=torch.float32)
     # Request sharp bare-earth LiDAR style (is_lidar=1, is_lidar_told=1)
@@ -300,9 +308,10 @@ def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
     s_max = torch.full((B,), LN.SMAX, device=dev)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
         y = LN.denoise(lv30_net, z * LN.SMAX, s_max, csp, cv).float()
-        if int(lv30_meta.get("student_steps", 1)) >= 2:
-            smid = float(lv30_meta.get("mid_sigma", 1.8))
-            z2 = torch.randn((B, 1, I30.WIN, I30.WIN), generator=gen).to(dev, non_blocking=True)
+    if int(lv30_meta.get("student_steps", 1)) >= 2:
+        smid = float(lv30_meta.get("mid_sigma", 1.8))
+        z2 = torch.randn((B, 1, I30.WIN, I30.WIN), generator=gen).to(dev, non_blocking=True)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda" and smid >= 0.25):
             y = LN.denoise(lv30_net, y + z2 * smid, torch.full((B,), smid, device=dev), csp, cv).float()
     y = y[:, 0]
     g30 = sk_w + y * sc_w * float(lv30_meta["y_scale"])                             # [B, 256, 256] @ 30 m

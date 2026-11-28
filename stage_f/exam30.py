@@ -236,12 +236,14 @@ def draw_window(net, meta, s240, area240, fam, clim, steps, dev, seed=11,
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
             y = LN.denoise(net, z * LN.SMAX, smax, cond_sp, cv).float()[:, 0]
     elif steps == 2 and meta.get("distilled"):
+        ms = float(mid_sigma)
         smax = torch.full((1,), LN.SMAX, device=dev)
-        smid = torch.full((1,), float(mid_sigma), device=dev)
+        smid = torch.full((1,), ms, device=dev)
         z2 = torch.randn((1, 1, I.WIN, I.WIN), generator=torch.Generator().manual_seed(seed + 100003)).to(dev)
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
             x0 = LN.denoise(net, z * LN.SMAX, smax, cond_sp, cv).float()
-            y = LN.denoise(net, x0 + z2 * float(mid_sigma), smid, cond_sp, cv).float()[:, 0]
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu") and ms >= 0.25):
+            y = LN.denoise(net, x0 + z2 * ms, smid, cond_sp, cv).float()[:, 0]
     else:
         y = LN.sample(net, cond_sp, cv, steps, seed, noise=z, guide=guide, guide_net=guide_net, amp=amp)[:, 0]
 
@@ -249,7 +251,7 @@ def draw_window(net, meta, s240, area240, fam, clim, steps, dev, seed=11,
     return ground
 
 
-def run_seam_probe(net, meta, seam_s240, seam_fam, seam_clim, steps, dev, seed=11, guide=1.0, guide_net=None, amp=False):
+def run_seam_probe(net, meta, seam_s240, seam_fam, seam_clim, steps, dev, seed=11, guide=1.0, guide_net=None, amp=False, mid_sigma=1.8):
     """H5 Fix: Exact live runtime seam test: 2x2 windows on stride=192 (448x448 @ 30 m) blended with tent(256),
     each window running its OWN tile_mean and independent 64x64 D8 drainage, sharing one global noise field."""
     # seam_s240 is 88x88 @ 240 m (covers 448/8 + 2*16 = 56 + 32 = 88 coarse cells!)
@@ -267,7 +269,7 @@ def run_seam_probe(net, meta, seam_s240, seam_fam, seam_clim, steps, dev, seed=1
             sub_area = np.log10(I.area240_m2(sub_s240)).astype(np.float16)
             sub_z = g_noise[wi * S:wi * S + I.WIN, wj * S:wj * S + I.WIN]
             g = draw_window(net, meta, sub_s240, sub_area, seam_fam, seam_clim, steps, dev,
-                            seed=seed, is_lidar=1.0, guide=guide, guide_net=guide_net, amp=amp, noise_override=sub_z)
+                            seed=seed, is_lidar=1.0, mid_sigma=mid_sigma, guide=guide, guide_net=guide_net, amp=amp, noise_override=sub_z)
             acc[wi * S:wi * S + I.WIN, wj * S:wj * S + I.WIN] += g * t2
             wsum[wi * S:wi * S + I.WIN, wj * S:wj * S + I.WIN] += t2
     blended = acc / np.maximum(wsum, 1e-12)
@@ -281,8 +283,9 @@ def run_seam_probe(net, meta, seam_s240, seam_fam, seam_clim, steps, dev, seed=1
             "seam_ratio": round(seam_step / max(int_step, 1e-6), 3)}
 
 
-def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, amp=False):
+def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, amp=False, mid_sigma=None):
     """Run full exam30 evaluation + source_probe + dial_probe + soft_skel_probe + seam_probe."""
+    ms = float(meta.get("mid_sigma", 1.8) if mid_sigma is None else mid_sigma)
     z = np.load(FIX, allow_pickle=True)
     items = json.loads(str(z["meta"].item()))
     sel_lid = [it for it in items if it["is_lidar"] == 1]
@@ -297,7 +300,7 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
         k = it["idx"]
         s240, ar, truth = z[f"s240_{k}"], z[f"area_{k}"], z[f"g30_{k}"].astype(np.float64)
         g = draw_window(net, meta, s240, ar, it["family"], it["climate"], steps, dev, is_lidar=1.0,
-                        guide=guide, guide_net=guide_net, amp=amp)
+                        mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp)
         drawn_map[it["name"]] = g.astype(np.float32)
         ws = window_scores(g, truth)
         all_patches.extend(ws.pop("_patches"))
@@ -344,8 +347,8 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
     for it in sel_cop:
         k = it["idx"]
         s240, ar, truth = z[f"s240_{k}"], z[f"area_{k}"], z[f"g30_{k}"].astype(np.float64)
-        g0 = draw_window(net, meta, s240, ar, it["family"], it["climate"], steps, dev, is_lidar=0.0, guide=guide, guide_net=guide_net, amp=amp)
-        g1 = draw_window(net, meta, s240, ar, it["family"], it["climate"], steps, dev, is_lidar=1.0, guide=guide, guide_net=guide_net, amp=amp)
+        g0 = draw_window(net, meta, s240, ar, it["family"], it["climate"], steps, dev, is_lidar=0.0, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp)
+        g1 = draw_window(net, meta, s240, ar, it["family"], it["climate"], steps, dev, is_lidar=1.0, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp)
         drawn_map[it["name"] + "_lid0"] = g0.astype(np.float32)
         drawn_map[it["name"] + "_lid1"] = g1.astype(np.float32)
         src_probe[it["tag"]] = {
@@ -367,7 +370,7 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
             for it in probe_items:
                 k = it["idx"]
                 g = draw_window(net, meta, z[f"s240_{k}"], z[f"area_{k}"], it["family"], it["climate"], steps, dev,
-                                is_lidar=1.0, amount_val=av, guide=guide, guide_net=guide_net, amp=amp)
+                                is_lidar=1.0, amount_val=av, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp)
                 truth = z[f"g30_{k}"].astype(np.float64)
                 ams_d.append(float(hp240(g)[16:-16, 16:-16].std() / max(hp240(truth)[16:-16, 16:-16].std(), 0.05)))
                 o35_d.append(float((slope_deg(g)[16:-16, 16:-16] > 35).mean() * 100))
@@ -379,7 +382,7 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
         for it in sel_lid[:4]:
             k = it["idx"]
             g = draw_window(net, meta, z[f"s240_{k}"], z[f"area_{k}"], it["family"], it["climate"], steps, dev,
-                            blur_s=0.45, is_lidar=1.0, guide=guide, guide_net=guide_net, amp=amp)
+                            blur_s=0.45, is_lidar=1.0, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp)
             truth = z[f"g30_{k}"].astype(np.float64)
             soft_ams.append(float(hp240(g)[16:-16, 16:-16].std() / max(hp240(truth)[16:-16, 16:-16].std(), 0.05)))
         rec["soft_skel_045_amount"] = round(float(np.median(soft_ams)), 3)
@@ -387,7 +390,7 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
         # Exact live runtime seam probe (stride=192 + tent(256) + independent 64x64 D8)
         if "seam_s240" in z.files:
             rec["seam_probe"] = run_seam_probe(net, meta, z["seam_s240"], "canyon", [11.8, 8.1, 311.0],
-                                               steps, dev, guide=guide, guide_net=guide_net, amp=amp)
+                                               steps, dev, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=ms)
 
     return rec, drawn_map
 
