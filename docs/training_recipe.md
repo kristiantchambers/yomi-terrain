@@ -112,14 +112,15 @@ python3 -u stage_g/g2_train.py \
   --speed compile --amp
 ```
 
-### 4.3 30 m Terrain (240 m → 30 m) — A100-80GB (Static-Shape Split-FP32 `--amp`, Strict FP32 Exams)
+### 4.3 30 m Terrain (240 m → 30 m) — A100-40GB / A100-80GB (Static-Shape Split-FP32 `--amp`, Strict FP32 Exams)
+*(Two-sided G2→30 m coarse degradation in `stage_f/lv30_train.py`: `70%` soft/HP-attenuated with non-noop discrete blur buckets `(0.32, 0.40, 0.48, 0.56)` and attenuation `g ∈ [0.65, 0.90]` + `30%` mild chattery `alpha ∈ [0.04, 0.14]`, `eps ∈ [0.015, 0.050]`.)*
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 python3 -u stage_f/lv30_train.py \
   --packs '/content/lv30_unpacked/lv30-*' \
   --out /content/lv30_v4_tight_teacher \
   --steps 100000 --batch 64 --lr 2e-4 --lr-ref 20000 \
-  --family-balance 0.80 --fine-sigma-prob 0.25 --struct-w 0.0 \
+  --family-balance 0.80 --fine-sigma-prob 0.35 --struct-w 0.0 \
   --exam-every 10000 --exam-steps 36 \
   --ckpt-every 2500 --milestone-every 10000 --minutes 300.0 \
   --workers 8 --speed compile --amp \

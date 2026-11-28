@@ -272,7 +272,7 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
     sk_sharp = I.up240_t(s240_c)[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
     g30 = sk_sharp + r0
 
-    # Two-sided realistic G2->30m coarse degradation (60% soft/HP-attenuated, 40% chattery overshoot), ZERO blur_s oracle leak!
+    # Two-sided realistic G2->30m coarse degradation (70% soft/HP-attenuated, 30% mild chattery overshoot), ZERO blur_s oracle leak!
     s240_b = s240_c.clone()
     if blur_prob > 0.0:
         do_deg_c = torch.rand(B, generator=gen) < float(blur_prob)
@@ -281,14 +281,14 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
             do_deg_c = do_deg_c & (~sm_c)
         if bool(do_deg_c.any()):
             u_m_c = torch.rand(B, generator=gen)
-            do_soft_c = do_deg_c & (u_m_c < 0.60)
-            do_chat_c = do_deg_c & (u_m_c >= 0.60)
+            do_soft_c = do_deg_c & (u_m_c < 0.70)
+            do_chat_c = do_deg_c & (u_m_c >= 0.70)
             if bool(do_soft_c.any()):
                 u_k_c = torch.rand(B, generator=gen)
                 do_bl_c = do_soft_c & (u_k_c < 0.55)
                 do_at_c = do_soft_c & (u_k_c >= 0.55)
                 if bool(do_bl_c.any()):
-                    buckets = (0.15, 0.25, 0.35, 0.45)
+                    buckets = (0.32, 0.40, 0.48, 0.56)
                     b_idx_c = torch.randint(0, len(buckets), (B,), generator=gen)
                     for bi, sig in enumerate(buckets):
                         sel_c = do_bl_c & (b_idx_c == bi)
@@ -299,7 +299,7 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
                     n_at = int(do_at_c.sum())
                     sel_at = torch.nonzero(do_at_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
                     s_low = I.gauss_t(s240_c[sel_at], 1.2)
-                    g = (0.72 + 0.20 * torch.rand((n_at, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                    g = (0.65 + 0.25 * torch.rand((n_at, 1, 1), generator=gen)).to(dev, non_blocking=True)
                     s240_b[sel_at] = s_low + g * (s240_c[sel_at] - s_low)
             if bool(do_chat_c.any()):
                 n_ch = int(do_chat_c.sum())
@@ -307,8 +307,8 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
                 s_sub = s240_c[sel_ch]
                 hp_s = s_sub - I.gauss_t(s_sub, 0.8)
                 rms_s = torch.sqrt((hp_s ** 2).mean((-2, -1), keepdim=True).clamp(min=0.04))
-                alpha = (0.06 + 0.14 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
-                eps = (0.02 + 0.06 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                alpha = (0.04 + 0.10 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                eps = (0.015 + 0.035 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
                 s240_b[sel_ch] = s_sub + alpha * hp_s + eps * rms_s * torch.randn_like(s_sub)
 
     sk512 = I.up240_t(s240_b)
