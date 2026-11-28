@@ -52,8 +52,8 @@ Run all 6 checks before starting a fresh teacher run:
   - **Stage F:** Pure Tweedie MSE (`--struct-w 0.0`). Never enable unsigned `|lap|`/`|grad|` penalties (they hallucinate flat-ground grain) or L1 losses (they dull peaks).
   - **Stage G:** Pure EDM2 MSE + strictly tapered physical guards (normalized per-sample over `bs`, `+ 1e-8` inside `sqrt()`):
     - Macro 3-scale `(2, 4, 8)` `minpool_soft_sink_loss` with exact **per-sample taper weighting (`sample_w / bs`)** (drops `k=1` so Nyquist peaks/karst/buttes/floodplains aren't damped; `sc_eff` clamped `[1, 12]`, 3×3 tolerance at `k=2`, exact `1×1` at `k in (4, 8)`, tapered below `sigma < 0.50`): `--sink-w 0.08` (both 1 km and 240 m).
-    - Strictly `<2°` & `lap_t < 4.5` masked 7×7 flat RMS Laplacian: `--flat-w 0.015` (1 km: tapered `< 0.04`, `+ 0.25` log floor so sub-meter floodplains never attenuate) / `--flat-w 0.025` (240 m: tapered `< 0.08`, `+ 0.05` floor).
-    - World Builder 1 km ocean quietness (`sea > 0.65`, `sc_norm.clamp(1, 10)`, tapered `< 0.25`): `--ocean-w 0.08`, `--sketch-prob 0.45`.
+    - Strictly `<2°` masked 7×7 flat RMS Laplacian: `--flat-w 0.015` (1 km: `lap_t < 15.0` so smooth coastal benches enter while sharp ridges stay excluded, tapered `< 0.08`, `+ 0.25` log floor) / `--flat-w 0.025` (240 m: `lap_t < 4.5`, tapered `< 0.08`, `+ 0.05` floor).
+    - World Builder 1 km EDM-parity ocean quietness (`sea > 0.55`, `sc_norm.clamp(1, 10)`, tapered `< 0.50`, weighted per-sample by `(w_edm / exp(uw.detach())).clamp(max=250.0) * w_oc`): `--ocean-w 0.025`, `--sketch-prob 0.45`.
 - [ ] **Hygiene & Held-Out Check:** Confirm `stage_f/hygiene.py` drops banned prefixes and Alaska IFSAR (`lat > 50, -170 <= lon <= -129`) across both `lonlat` and `(lon, lat)` schemas, and `lv30_inputs.py` loads all 220 held-out boxes.
 - [ ] **Independent Gemini Pro Red-Team Sign-Off:** Complete before burning GPU compute on any modified pipeline.
 
@@ -63,7 +63,7 @@ Run all 6 checks before starting a fresh teacher run:
 
 | Stage | Module | Margin (`PAD_MARGIN` / `I0`) | `HP_CELLS` (`4σ`) | `BAND_CELLS` (`4σ`) | Reach Check (`<= Margin`) | Special Invariants |
 |---|---|---:|---:|---:|---|---|
-| **World Builder (1 km)** | `stage_g/g1_geometry.py` | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32`; `AMAP=8.0` (`4σ=32 <= 32`) | Wide `4.0/4.0` Voronoi scale floor (`sketch_s > 0`), `keep_hp=0` if `sketch_s>=0.45`, `amap * (1 - oc64)`, `>55N` shelf sea-mask repair |
+| **World Builder (1 km)** | `stage_g/g1_geometry.py` | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32`; `AMAP=8.0` (`4σ=32 <= 32`) | `S_FLOOR=0.35 m` + floodplain-inclusive `fit_scale_g1` (`hs>0.5 & rr>0.45`), coarse-`c7` `sea_c`-separated `sc_eff` (26× less trench/cliff bleed), wide `4.0/4.0` Voronoi scale floor (`sketch_s > 0`), `keep_hp=0` if `sketch_s>=0.45`, `amap * (1 - oc64)`, `>55N` shelf sea-mask repair |
 | **Mid-Scale (240 m)** | `stage_g/g2_train.py` CLI (`--hp-cells 2.0 --band-cells 2.5`) | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32` | `3×` boost on `table_mountains`/`karst`/`karst_plateau`/`granite_domes`/`volcanic_highlands`, macro `(2,4,8)` sink guard (`sink_w=0.08`, `clamp[1,12]`), `<2°` masked flat RMS (`0.025`) |
 | **30 m Terrain** | `stage_f/lv30_inputs.py` | `128` px | `8.0` (`32`) | `7.0` (`28`) | `32 + 28 = 60 <= 128` | `220` held-out boxes (`boxes` + `half_km`), two-sided `s240` coarse degradation (`60%` soft / `40%` chatter), `blur_plane = 0`, 15% scarce karst/pillar pool |
 | **7.5 m Terrain** | `stage_f/level_inputs.py` | `64` px (`MARGIN7`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | Direct `tgt = res`, `fit()` `(sv>0.05)&(rv>0.015)`, feathered bare-earth margin, `beds()` `cnt>=16`, `coarse_deg_prob=0.45` (soft `0.20–0.75`, atten `0.60–0.88`), `stride=192` + `tent(256)` draw, normalized `label`, `rim_w=1.0`, `amount_mean` preserved |
@@ -84,12 +84,12 @@ Run all 6 checks before starting a fresh teacher run:
 python3 -u stage_g/g1_train.py \
   --pack /content/g1_pack_v2 \
   --fixture /content/exam960_v2_fixture.npz \
-  --out /content/g1_v3_clean_teacher \
-  --sync-dir gdrive:yomi-terrain/g1/v3_clean/teacher \
+  --out /content/g1_v4_clean_teacher \
+  --sync-dir gdrive:yomi-terrain/g1/v4_clean/teacher \
   --g1-arch v2 \
   --steps-256 100000 --bs-256 64 --warmup 2000 --lr-ref 20000 \
   --family-share 0.65 --sketch-prob 0.45 \
-  --fine-sigma-prob 0.20 --sink-w 0.08 --flat-w 0.015 --ocean-w 0.08 \
+  --fine-sigma-prob 0.20 --sink-w 0.08 --flat-w 0.015 --ocean-w 0.025 \
   --guide-steps 15000,30000,50000 \
   --exam-every 10000 --exam-steps 20 --save-every 2500 --max-minutes 300.0 \
   --speed compile --amp
@@ -248,8 +248,9 @@ At every `10,000`-step milestone:
 | Unsigned `|lap|` / `|grad|` (`struct_w > 0`) on Stage F teachers | Hallucinated grain on dead-flat ground | Pure Tweedie MSE (`--struct-w 0.0`) on Stage F teachers; sharpness matching only in Phase B distillation |
 | Pure FP32 (`NO --amp`) + CPU RNG + GPU `.any()/.sum()` syncs | A100 crawled at `88–90 img/s` (2× slower, 2× cost) | Static-shape Split-FP32 (`--amp`), GPU RNG, CPU `nonzero()` indices, strict FP32 exams (`amp=False`) |
 | Heavy `up4_np + np.interp` inside CPU DataLoader workers | GPU dropped to `2%` util (`42.8 img/s`), 8 workers pegged CPU | 128-bin 1D strata LUT evaluated on GPU (`max_err < 0.001`) + `torch.set_num_threads(1)` |
-| Untapered `ocean_w=0.40` across `sigma < 2.5` | Loss exploded 8× (`0.27 → 2.40`), drowned EDM denoiser | Taper strictly below `sigma < 0.15`, normalize over `bs`, `ocean_w = 0.05` |
-| Weak `/sc_norm` ocean guard & unmasked flat pool | `31 m` Norway ocean waves; `table_mountains` dropped `75% → 71%` | Scale ocean loss by `sc_norm.clamp(1, 20)`; strictly mask flat loss to `< 2°` & `lap < 1.5` |
+| Untapered `ocean_w=0.40` across `sigma < 2.5` | Loss exploded 8× (`0.27 → 2.40`), drowned EDM denoiser | Taper below `sigma < 0.50`, normalize over `bs`, EDM-parity `w_edm/exp(uw)<=250`, `ocean_w = 0.025` |
+| Weak `/sc_norm` ocean guard & overly tight `lap < 4.5` flat mask | `36.6 m` Norway ocean ripples; `2.48×` Andes coast benches excluded from flat guard | EDM-parity ocean guard (`w_edm/exp(uw)<=250`, `<0.50`, `sea>0.55`, `ocean_w=0.025`); mask 1 km flats to `< 2°` & `lap < 15.0` (`<0.08`) |
+| Unmasked trench/cliff `sc_eff` bleed & `S_FLOOR=1.0 m` in G1 | `2.48×` Andes coast pimples, `36.6 m` Norway ocean ripples, `40–44%` soft Amazon/Mississippi floodplains | Coarse-`c7` `sea_c`-separated land/sea `sc_eff` in `g1_geometry.py` + `S_FLOOR=0.35 m` + floodplain-inclusive `fit_scale_g1` (`hs>0.5 & rr>0.45`) |
 | Missing `boxes`/`half_km` in `lv30_inputs.py` & `("lon","lat")` in `lv_walk_train.py` | Held-out & Alaska/non-commercial windows leaked into shards | Fixed loaders + double hygiene check at pack & load + startup log verification |
 | Uncentered `cop0` in `exam_walk.py` | Train/eval DC-offset mismatch on Walkable exams | Exact `up4_c - up4_c.mean(...)` parity in both train and exam |
 | `c960_blur` typo & GT drainage leak in `g2_distill.py` | Crash + train/eval drainage mismatch in G1→G2 sync | Fixed `"c960_b"` key + recompute D8 `dr_c` on G1-synthesized heights |

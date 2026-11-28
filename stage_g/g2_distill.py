@@ -211,12 +211,13 @@ def _synthesize_g1_c960_gpu(g1_net, g1_meta: dict, g1_scale: dict, c960_pad: tor
         return x_p[:, 0]
     c7_40 = _pad_10_to_40(F.avg_pool2d(c960_pad[:, None].float(), 8, 8))  # [B, 40, 40] @ 7.68 km
     sk_pad = G1.up_plan_t(c7_40)  # [B, 320, 320] @ 960 m
-    sc_pad, hp_pad = G1.compute_scale_t(sk_pad, g1_scale, sketch_s=0.0)
     if sea_c960 is not None:
         s7_40 = _pad_10_to_40(F.avg_pool2d(sea_c960[:, None].float(), 8, 8))
         oc_pad = G.gauss_t(F.interpolate(s7_40[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False), 2.0)[:, 0].clamp(0.0, 1.0)
     else:
+        s7_40 = torch.zeros_like(c7_40)
         oc_pad = torch.zeros_like(sk_pad)
+    sc_pad, hp_pad = G1.compute_scale_t(sk_pad, g1_scale, sketch_s=0.0, c7680=c7_40, sea_c=s7_40, ocean_mask=oc_pad)
     zeros = torch.zeros_like(sk_pad)
     v2_ch = (int(g1_meta.get("spatial_in", G1.SPATIAL_IN)) == G1.V2_SPATIAL_IN)
     re_pad, rr_pad = None, None

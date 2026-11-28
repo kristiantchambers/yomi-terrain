@@ -51,7 +51,7 @@ HELD_BUFFER_KM = 160.0              # >= half of 307.2 km PAD_WIN so zero traini
 # Mirror-safe tight scale law: 4*HP_CELLS (8) + 4*BAND_CELLS (10) = 18 <= 32 PAD_MARGIN (cuts 30km halo 2.5x!)
 HP_CELLS = 2.0                      # 1.92 km sigma high-pass on upsampled 7.68 km plan
 BAND_CELLS = 2.5                    # 2.40 km sigma local RMS envelope
-S_FLOOR = 1.0                       # minimum macro roughness floor (m)
+S_FLOOR = 0.35                      # minimum macro roughness floor (m) preserving bare-earth floodplain SNR
 H0 = 300.0                          # asinh elevation scale height (m)
 HP_DIV = 150.0                      # linear divisor (m) for plan_hp
 SKETCH_BUCKETS = (0.25, 0.45, 0.65, 0.85, 1.00)
@@ -256,40 +256,75 @@ def scale_eff_mult(sketch_s, sketch_c1: float = 0.0, sketch_c2: float = 0.0):
     return 1.0 + sketch_c1 * sketch_s + sketch_c2 * (sketch_s ** 2)
 
 
-def compute_scale_np(sk: np.ndarray, scale_meta: dict | None = None,
-                     sketch_s: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+def compute_scale_np(
+    sk: np.ndarray, scale_meta: dict | None = None, sketch_s: float = 0.0,
+    c7680: np.ndarray | None = None, sea_c: np.ndarray | None = None, ocean_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     sm = {**DEFAULT_SCALE_META, **(scale_meta or {})}
     sk64 = np.asarray(sk, dtype=np.float64)
     hp = sk64 - ndimage.gaussian_filter(sk64, HP_CELLS, mode="mirror")
-    h_rms = np.sqrt(np.maximum(ndimage.gaussian_filter(hp * hp, BAND_CELLS, mode="mirror"), S_FLOOR ** 2))
-    # For rough buyer sketches (Voronoi/stepped), prevent flat polygon interiors from collapsing to S_FLOOR (4*4+4*4=32 <= PAD_MARGIN!)
     sv = float(sketch_s)
-    if sv > 0.0:
-        hp_w = sk64 - ndimage.gaussian_filter(sk64, 4.0, mode="mirror")
-        rms_w = np.sqrt(np.maximum(ndimage.gaussian_filter(hp_w * hp_w, 4.0, mode="mirror"), S_FLOOR ** 2))
-        h_rms = np.maximum(h_rms, 0.75 * sv * rms_w)
-    sc_raw = float(sm["a0"]) * (h_rms ** float(sm["beta"]))
+    a0, beta = float(sm["a0"]), float(sm["beta"])
+
+    def _sc_from(arr: np.ndarray, h_p: np.ndarray | None = None) -> np.ndarray:
+        hp_a = (arr - ndimage.gaussian_filter(arr, HP_CELLS, mode="mirror")) if h_p is None else h_p
+        rms = np.sqrt(np.maximum(ndimage.gaussian_filter(hp_a * hp_a, BAND_CELLS, mode="mirror"), S_FLOOR ** 2))
+        # For rough buyer sketches (Voronoi/stepped), prevent flat polygon interiors from collapsing to S_FLOOR (4*4+4*4=32 <= PAD_MARGIN!)
+        if sv > 0.0:
+            hp_w = arr - ndimage.gaussian_filter(arr, 4.0, mode="mirror")
+            rms_w = np.sqrt(np.maximum(ndimage.gaussian_filter(hp_w * hp_w, 4.0, mode="mirror"), S_FLOOR ** 2))
+            rms = np.maximum(rms, 0.75 * sv * rms_w)
+        return a0 * (rms ** beta)
+
+    if c7680 is not None and sea_c is not None and ocean_mask is not None:
+        sc_arr = np.asarray(sea_c, dtype=np.float32)
+        oc = np.clip(np.asarray(ocean_mask, dtype=np.float64), 0.0, 1.0)
+        c7_arr = np.asarray(c7680, dtype=np.float32)
+        # Separate land/ocean at the coarse 7.68 km grid BEFORE bicubic up_plan so deep submarine trenches
+        # never smear across the shoreline onto coastal benches, and coastal mountains never bleed onto ocean.
+        sk_land = up_plan_np(np.where(sc_arr > 0.5, 0.0, c7_arr)).astype(np.float64)
+        sk_sea = up_plan_np(np.where(sc_arr < 0.5, 0.0, c7_arr)).astype(np.float64)
+        sc_raw = (1.0 - oc) * _sc_from(sk_land) + oc * _sc_from(sk_sea)
+    else:
+        sc_raw = _sc_from(sk64, hp)
     sc_eff = sc_raw * scale_eff_mult(sv, float(sm["sketch_c1"]), float(sm["sketch_c2"]))
     return sc_eff, hp
 
 
-def compute_scale_t(sk: torch.Tensor, scale_meta: dict | None = None,
-                    sketch_s: float | torch.Tensor = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
+def compute_scale_t(
+    sk: torch.Tensor, scale_meta: dict | None = None, sketch_s: float | torch.Tensor = 0.0,
+    c7680: torch.Tensor | None = None, sea_c: torch.Tensor | None = None, ocean_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     sm = {**DEFAULT_SCALE_META, **(scale_meta or {})}
     skf = sk.float()
     hp = skf - G.gauss_t(skf, HP_CELLS)
-    h_rms = torch.sqrt(G.gauss_t(hp * hp, BAND_CELLS).clamp(min=S_FLOOR ** 2))
     if torch.is_tensor(sketch_s):
         sv = sketch_s.float().view(-1, 1, 1) if sketch_s.ndim == 1 else sketch_s.float()
         has_sk = bool((sv > 0.0).any())
     else:
         sv = float(sketch_s)
         has_sk = (sv > 0.0)
-    if has_sk:
-        hp_w = skf - G.gauss_t(skf, 4.0)
-        rms_w = torch.sqrt(G.gauss_t(hp_w * hp_w, 4.0).clamp(min=S_FLOOR ** 2))
-        h_rms = torch.maximum(h_rms, 0.75 * sv * rms_w)
-    sc_raw = float(sm["a0"]) * (h_rms ** float(sm["beta"]))
+    a0, beta = float(sm["a0"]), float(sm["beta"])
+
+    def _sc_from(arr: torch.Tensor, h_p: torch.Tensor | None = None) -> torch.Tensor:
+        hp_a = (arr - G.gauss_t(arr, HP_CELLS)) if h_p is None else h_p
+        rms = torch.sqrt(G.gauss_t(hp_a * hp_a, BAND_CELLS).clamp(min=S_FLOOR ** 2))
+        if has_sk:
+            hp_w = arr - G.gauss_t(arr, 4.0)
+            rms_w = torch.sqrt(G.gauss_t(hp_w * hp_w, 4.0).clamp(min=S_FLOOR ** 2))
+            rms = torch.maximum(rms, 0.75 * sv * rms_w)
+        return a0 * (rms ** beta)
+
+    if c7680 is not None and sea_c is not None and ocean_mask is not None:
+        oc = ocean_mask.float().clamp(0.0, 1.0)
+        c7f = c7680.float()
+        scf = sea_c.float()
+        z = torch.zeros_like(c7f)
+        sk_land = up_plan_t(torch.where(scf > 0.5, z, c7f))
+        sk_sea = up_plan_t(torch.where(scf < 0.5, z, c7f))
+        sc_raw = (1.0 - oc) * _sc_from(sk_land) + oc * _sc_from(sk_sea)
+    else:
+        sc_raw = _sc_from(skf, hp)
     sc_eff = sc_raw * scale_eff_mult(sv, float(sm["sketch_c1"]), float(sm["sketch_c2"]))
     return sc_eff, hp
 
@@ -625,6 +660,38 @@ def selftest():
     sc_pt, hp_pt = compute_scale_t(torch.from_numpy(up_np.astype(np.float32))[None], DEFAULT_SCALE_META, sketch_s=0.45)
     assert float(np.abs(sc_np - sc_pt[0].numpy()).max()) < 5e-3
     assert float(np.abs(hp_np - hp_pt[0].numpy()).max()) < 5e-3
+
+    # Coastal trench/cliff separation parity + bleed reduction test
+    c_coast = np.zeros((40, 40), dtype=np.float32)
+    c_coast[:, :18] = -4500.0
+    c_coast[:, 18:24] = 80.0
+    c_coast[:, 24:] = 2000.0
+    sea_coast = np.zeros((40, 40), dtype=np.float32)
+    sea_coast[:, :18] = 1.0
+    sk_coast = up_plan_np(c_coast).astype(np.float32)
+    oc_coast = upsample_mask_np(sea_coast, smooth_sigma=2.0).astype(np.float32)
+    sc_c_np, hp_c_np = compute_scale_np(sk_coast, DEFAULT_SCALE_META, sketch_s=0.0, c7680=c_coast, sea_c=sea_coast, ocean_mask=oc_coast)
+    sc_c_pt, hp_c_pt = compute_scale_t(
+        torch.from_numpy(sk_coast)[None], DEFAULT_SCALE_META, sketch_s=0.0,
+        c7680=torch.from_numpy(c_coast)[None], sea_c=torch.from_numpy(sea_coast)[None],
+        ocean_mask=torch.from_numpy(oc_coast)[None],
+    )
+    assert float(np.abs(sc_c_np - sc_c_pt[0].numpy()).max()) < 5e-3
+    assert float(np.abs(hp_c_np - hp_c_pt[0].numpy()).max()) < 5e-3
+    sc_unmasked, _ = compute_scale_np(sk_coast, DEFAULT_SCALE_META, sketch_s=0.0)
+    # Smooth coastal bench (cols 152..168 = coarse 19..21) must drop sharply when offshore -4500m trench is separated at coarse c7
+    bench_sep = float(sc_c_np[160, 152:168].mean())
+    bench_raw = float(sc_unmasked[160, 152:168].mean())
+    assert bench_sep < 0.15 * bench_raw, f"Coastal trench bleed not suppressed: sep={bench_sep:.2f} vs raw={bench_raw:.2f}"
+    # Partial-water fjord/lagoon parity (0 < sea_c <= 0.5) must match np == torch bit-for-bit
+    sea_part = np.full((40, 40), 0.25, dtype=np.float32)
+    oc_part = upsample_mask_np(sea_part, smooth_sigma=2.0).astype(np.float32)
+    sc_p_np, _ = compute_scale_np(up_np, DEFAULT_SCALE_META, sketch_s=0.0, c7680=c7680, sea_c=sea_part, ocean_mask=oc_part)
+    sc_p_pt, _ = compute_scale_t(
+        torch.from_numpy(up_np.astype(np.float32))[None], DEFAULT_SCALE_META, sketch_s=0.0,
+        c7680=torch.from_numpy(c7680)[None], sea_c=torch.from_numpy(sea_part)[None], ocean_mask=torch.from_numpy(oc_part)[None],
+    )
+    assert float(np.abs(sc_p_np - sc_p_pt[0].numpy()).max()) < 5e-3
 
     h_test = up_np + 0.7 * sc_np * rng.standard_normal((320, 320))
     y_np = encode_target_np(h_test, up_np, sc_np, DEFAULT_SCALE_META)

@@ -379,8 +379,8 @@ def train(args):
         # Strictly tapered physical guards normalized per-sample over bs:
         if args.sink_w > 0.0 or args.flat_w > 0.0 or args.ocean_w > 0.0:
             w_sink = (1.0 - sigma / 0.50).clamp(min=0.0)
-            w_flat = (1.0 - sigma / 0.04).clamp(min=0.0)
-            w_oc = (1.0 - sigma / 0.25).clamp(min=0.0)
+            w_flat = (1.0 - sigma / 0.08).clamp(min=0.0)
+            w_oc = (1.0 - sigma / 0.50).clamp(min=0.0)
             if float(w_sink.sum()) > 0.0 or float(w_flat.sum()) > 0.0 or float(w_oc.sum()) > 0.0:
                 h_pred = G1.decode_target_t(pred_f, batch["sk"], batch["sc"], scale_meta)
                 h_true = batch["h"]
@@ -399,7 +399,7 @@ def train(args):
                     lap_p = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1]).abs()
                     lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
                     land_in = (batch["sea"][:, 1:-1, 1:-1] < 0.25).float()
-                    flat_m = (sl_t < (G1.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 4.5).float() * land_in
+                    flat_m = (sl_t < (G1.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 15.0).float() * land_in
                     f_cnt = flat_m.sum(dim=(1, 2))
                     has_f = (f_cnt >= 16.0).float() * w_flat
                     if float(has_f.sum()) > 0.0:
@@ -409,16 +409,18 @@ def train(args):
                         per_f = ((torch.log(lp7 + 0.25) - torch.log(lt7 + 0.25)).abs() * flat_m).sum(dim=(1, 2)) / f_cnt.clamp(min=16.0)
                         loss = loss + float(args.flat_w) * (per_f * has_f).sum() / float(bs)
                 if args.ocean_w > 0.0 and float(w_oc.sum()) > 0.0:
-                    oc_m = (batch["sea"][:, 1:-1, 1:-1] > 0.65).float()
+                    oc_m = (batch["sea"][:, 1:-1, 1:-1] > 0.55).float()
                     o_cnt = oc_m.sum(dim=(1, 2))
-                    has_o = (o_cnt >= 16.0).float() * w_oc
+                    w_edm_oc = (w_edm[:, 0, 0, 0] / torch.exp(uw[:, 0].detach())).clamp(max=250.0) * w_oc
+                    has_o = (o_cnt >= 16.0).float() * w_edm_oc
                     if float(has_o.sum()) > 0.0:
                         lap_p_o = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1])
                         lap_t_o = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1])
                         hp_p_o = (h_pred - G.gauss_t(h_pred, 1.0))[:, 1:-1, 1:-1]
                         hp_t_o = (h_true - G.gauss_t(h_true, 1.0))[:, 1:-1, 1:-1]
                         sc_oc = sc_norm[:, 1:-1, 1:-1].clamp(1.0, 10.0)
-                        per_o = ((((lap_p_o - lap_t_o).abs() + (hp_p_o - hp_t_o).abs()) / sc_oc) * oc_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0)
+                        err_o = ((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)
+                        per_o = (err_o * oc_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0)
                         loss = loss + float(args.ocean_w) * (per_o * has_o).sum() / float(bs)
 
         opt.zero_grad(set_to_none=True)
@@ -521,8 +523,8 @@ def main():
     ap.add_argument("--sketch-prob", type=float, default=0.45)
     ap.add_argument("--fine-sigma-prob", type=float, default=0.20, help="Fraction of batch drawn from low sigma [0.01, 0.25) in strict FP32")
     ap.add_argument("--sink-w", type=float, default=0.08, help="Mid-low-sigma (<0.50) per-sample tapered macro 2x/4x/8x minpool soft-sink weight")
-    ap.add_argument("--flat-w", type=float, default=0.015, help="Ultra-low-sigma (<0.04) symmetric 7x7 RMS Laplacian log-match (+0.25 floor) strictly on <2 deg flats")
-    ap.add_argument("--ocean-w", type=float, default=0.08, help="Low-sigma (<0.25) ocean surface quietness weight (sea>0.65, clamp[1,10])")
+    ap.add_argument("--flat-w", type=float, default=0.015, help="Low-sigma (<0.08) symmetric 7x7 RMS Laplacian log-match (+0.25 floor) on <2 deg & lap_t<15.0 flats")
+    ap.add_argument("--ocean-w", type=float, default=0.025, help="EDM-parity low-sigma (<0.50) ocean surface quietness weight (sea>0.55, clamp[1,10], w_edm/exp(uw)<=250)")
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--val-every", type=int, default=2500)
     ap.add_argument("--save-every", type=int, default=2500)

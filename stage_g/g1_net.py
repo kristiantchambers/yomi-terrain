@@ -101,7 +101,13 @@ def prepare_canvas_cond_g1(
     """Build mirror-safe (sk_pad, sc_eff_pad, cond_sp_pad [8 or 12, H, W]) on padded 960 m canvas."""
     c_in = np.asarray(c7680_pad, dtype=np.float32)
     sk_pad = G1.up_plan_np(c_in).astype(np.float32)
-    sc_pad, hp_pad = G1.compute_scale_np(sk_pad, scale_meta=scale_meta, sketch_s=sketch_s)
+    if sea_pad is not None:
+        oc_pad = G1.upsample_mask_np(sea_pad, smooth_sigma=2.0).astype(np.float32)
+        sea_c_arr = np.asarray(sea_pad, dtype=np.float32)
+    else:
+        oc_pad = np.zeros_like(sk_pad, dtype=np.float32)
+        sea_c_arr = np.zeros_like(c_in, dtype=np.float32)
+    sc_pad, hp_pad = G1.compute_scale_np(sk_pad, scale_meta=scale_meta, sketch_s=sketch_s, c7680=c_in, sea_c=sea_c_arr, ocean_mask=oc_pad)
 
     if c7680_ctx is not None:
         ctx_c = np.asarray(c7680_ctx, dtype=np.float32)
@@ -122,11 +128,6 @@ def prepare_canvas_cond_g1(
     else:
         dr_c = np.zeros_like(c_in, dtype=np.float32)
     dr_pad = G1.upsample_bilinear_np(dr_c).astype(np.float32)
-
-    if sea_pad is not None:
-        oc_pad = G1.upsample_mask_np(sea_pad, smooth_sigma=2.0).astype(np.float32)
-    else:
-        oc_pad = np.zeros_like(sk_pad, dtype=np.float32)
 
     lk_960, re_960, rr_960 = None, None, None
     if v2_channels:

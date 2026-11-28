@@ -796,18 +796,22 @@ def fit_scale_g1(ds: G1ShardDataset, train_idx: np.ndarray, dev: torch.device,
     for k0 in range(0, n_take, bs):
         h_t = torch.from_numpy(h_all[k0:k0 + bs]).to(dev)
         c_t = torch.from_numpy(c_all[k0:k0 + bs]).to(dev)
-        oc_t = F.interpolate(torch.from_numpy(sea_all[k0:k0 + bs])[:, None].to(dev),
-                             scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
+        s_c = torch.from_numpy(sea_all[k0:k0 + bs]).to(dev)
+        oc_t = G.gauss_t(
+            F.interpolate(s_c[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False), 2.0
+        )[:, 0].clamp(0.0, 1.0)
         sk = G1.up_plan_t(c_t)
-        hp = sk - G.gauss_t(sk, G1.HP_CELLS)
-        h_rms = torch.sqrt(G.gauss_t(hp * hp, G1.BAND_CELLS).clamp(min=G1.S_FLOOR ** 2))[:, sl, sl]
+        h_rms = G1.compute_scale_t(
+            sk, {"a0": 1.0, "beta": 1.0, "sketch_c1": 0.0, "sketch_c2": 0.0},
+            sketch_s=0.0, c7680=c_t, sea_c=s_c, ocean_mask=oc_t,
+        )[0][:, sl, sl]
         tgt = (h_t - sk)[:, sl, sl]
         r_rms = torch.sqrt(G.gauss_t(tgt * tgt, G1.BAND_CELLS).clamp(min=G1.S_FLOOR ** 2))
         land = (oc_t[:, sl, sl] < 0.25)
         hs = h_rms[:, 8:-8:8, 8:-8:8].reshape(-1).cpu().numpy()
         rr = r_rms[:, 8:-8:8, 8:-8:8].reshape(-1).cpu().numpy()
         lm = land[:, 8:-8:8, 8:-8:8].reshape(-1).cpu().numpy()
-        ok = lm & (hs > 2.0) & (rr > 1.0)
+        ok = lm & (hs > 0.5) & (rr > 0.45)
         if ok.any():
             log_h.append(np.log(hs[ok]))
             log_r.append(np.log(rr[ok]))
@@ -828,10 +832,15 @@ def fit_scale_g1(ds: G1ShardDataset, train_idx: np.ndarray, dev: torch.device,
         for k0 in range(0, n_p2, bs):
             h_t = torch.from_numpy(h_all[k0:k0 + bs]).to(dev)
             c_t = torch.from_numpy(c_deg_all[k0:k0 + bs]).to(dev)
-            oc_t = F.interpolate(torch.from_numpy(sea_all[k0:k0 + bs])[:, None].to(dev),
-                                 scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
+            s_c = torch.from_numpy(sea_all[k0:k0 + bs]).to(dev)
+            oc_t = G.gauss_t(
+                F.interpolate(s_c[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False), 2.0
+            )[:, 0].clamp(0.0, 1.0)
             sk = G1.up_plan_t(c_t)
-            sc_raw, _ = G1.compute_scale_t(sk, {"a0": a0, "beta": beta, "sketch_c1": 0.0, "sketch_c2": 0.0}, sketch_s=sv)
+            sc_raw, _ = G1.compute_scale_t(
+                sk, {"a0": a0, "beta": beta, "sketch_c1": 0.0, "sketch_c2": 0.0},
+                sketch_s=sv, c7680=c_t, sea_c=s_c, ocean_mask=oc_t,
+            )
             sc_w = sc_raw[:, sl, sl]
             tgt = (h_t - sk)[:, sl, sl]
             land = (oc_t[:, sl, sl] < 0.25)
@@ -895,11 +904,11 @@ def assemble_g1_batch(
     B = int(h_pad.shape[0])
 
     sk_pad = G1.up_plan_t(c7_deg)
-    sc_pad, hp_pad = G1.compute_scale_t(sk_pad, sm, sketch_s=sketch_s)
     dr_pad = F.interpolate(dr_c[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
     oc_pad = G.gauss_t(
         F.interpolate(sea_c[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False), 2.0
     )[:, 0].clamp(0.0, 1.0)
+    sc_pad, hp_pad = G1.compute_scale_t(sk_pad, sm, sketch_s=sketch_s, c7680=c7_deg, sea_c=sea_c, ocean_mask=oc_pad)
     y_pad = G1.encode_target_t(h_pad, sk_pad, sc_pad, sm)
 
     tgt_pad = h_pad - sk_pad
