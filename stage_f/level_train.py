@@ -235,7 +235,7 @@ def fit_scale(packs, rng, n=1500):
     return f
 
 
-def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount_noise, gen):
+def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount_noise, gen, return_sc=False):
     """Fully vectorized GPU assembly (zero Python loops, zero CUDA syncs) -> (y, cond_sp, cond_vec)."""
     dev = res.device
     B = res.shape[0]
@@ -284,6 +284,8 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
     cvec[:, 6:] *= keep_fm[:, None]
     cvec *= keep_all[:, None]
 
+    if return_sc:
+        return y[:, None], cond_sp, cvec, lsc[:, None], keep_all
     return y[:, None], cond_sp, cvec
 
 
@@ -614,10 +616,10 @@ def main():
     while step < a.steps:
         r_c, c30_c, ar_c, bd_c, cv_c = next(stream)
         with torch.no_grad():
-            y, cond_sp, cond_vec = assemble_gpu_batch(
+            y, cond_sp, cond_vec, lsc_u, keep_all_u = assemble_gpu_batch(
                 r_c.to(dev, non_blocking=True), c30_c.to(dev, non_blocking=True),
                 ar_c.to(dev, non_blocking=True), bd_c.to(dev, non_blocking=True),
-                cv_c.to(dev, non_blocking=True), meta, H, drop, a.amount_noise, gen,
+                cv_c.to(dev, non_blocking=True), meta, H, drop, a.amount_noise, gen, return_sc=True,
             )
             B = y.shape[0]
             sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX)
@@ -639,22 +641,25 @@ def main():
         mse = (((d_f - y) ** 2) * rim_w).mean((1, 2, 3))
         u = unc(sigma)
         loss = ((sigma ** 2 + 1.0) / (sigma ** 2) * mse / torch.exp(u) + u).mean()
-        # Low-sigma (<=0.15) symmetric 1-px Laplacian + gradient magnitude L1 match:
-        # simultaneously sharpens soft canyon rims toward 100% AND kills flat plateau sandpaper to 1.00!
+        # Low-sigma (<=0.15) tapered signed+unsigned 1-px Laplacian + gradient match
+        # using un-dropped lsc_u and steady B*rim_w normalization (zero phase jitter):
         if a.struct_w > 0.0:
-            low_m = (sigma <= 0.15).float().view(B, 1, 1, 1)
-            if float(low_m.sum()) > 0.0:
-                sc_e = torch.exp(cond_sp[:, 2:3].float() * 3.0).clamp(min=0.05) * float(meta["y_scale"])
+            w_sig = ((1.0 - sigma / 0.15).clamp(min=0.0) * keep_all_u).view(B, 1, 1, 1)
+            if float(w_sig.sum()) > 0.0:
+                sc_e = torch.exp(lsc_u.float() * 3.0).clamp(min=0.05) * float(meta["y_scale"])
                 hp_d = d_f * sc_e
                 hp_y = y.float() * sc_e
-                lp_d = (hp_d[:, :, :-2, 1:-1] + hp_d[:, :, 2:, 1:-1] + hp_d[:, :, 1:-1, :-2] + hp_d[:, :, 1:-1, 2:] - 4.0 * hp_d[:, :, 1:-1, 1:-1]).abs()
-                lp_y = (hp_y[:, :, :-2, 1:-1] + hp_y[:, :, 2:, 1:-1] + hp_y[:, :, 1:-1, :-2] + hp_y[:, :, 1:-1, 2:] - 4.0 * hp_y[:, :, 1:-1, 1:-1]).abs()
-                gd_d = torch.sqrt((hp_d[:, :, 1:-1, 2:] - hp_d[:, :, 1:-1, :-2]).pow(2) + (hp_d[:, :, 2:, 1:-1] - hp_d[:, :, :-2, 1:-1]).pow(2) + 1e-6)
-                gd_y = torch.sqrt((hp_y[:, :, 1:-1, 2:] - hp_y[:, :, 1:-1, :-2]).pow(2) + (hp_y[:, :, 2:, 1:-1] - hp_y[:, :, :-2, 1:-1]).pow(2) + 1e-6)
-                norm_s = sc_e[:, :, 1:-1, 1:-1]
-                st_err = ((lp_d - lp_y).abs() + 0.5 * (gd_d - gd_y).abs()) / norm_s
-                w_st = low_m * rim_w[:, :, 1:-1, 1:-1]
-                loss = loss + float(a.struct_w) * (st_err * w_st).sum() / w_st.sum().clamp(min=1.0)
+                lp_d = hp_d[:, :, :-2, 1:-1] + hp_d[:, :, 2:, 1:-1] + hp_d[:, :, 1:-1, :-2] + hp_d[:, :, 1:-1, 2:] - 4.0 * hp_d[:, :, 1:-1, 1:-1]
+                lp_y = hp_y[:, :, :-2, 1:-1] + hp_y[:, :, 2:, 1:-1] + hp_y[:, :, 1:-1, :-2] + hp_y[:, :, 1:-1, 2:] - 4.0 * hp_y[:, :, 1:-1, 1:-1]
+                gx_d, gy_d = hp_d[:, :, 1:-1, 2:] - hp_d[:, :, 1:-1, :-2], hp_d[:, :, 2:, 1:-1] - hp_d[:, :, :-2, 1:-1]
+                gx_y, gy_y = hp_y[:, :, 1:-1, 2:] - hp_y[:, :, 1:-1, :-2], hp_y[:, :, 2:, 1:-1] - hp_y[:, :, :-2, 1:-1]
+                gd_d = torch.sqrt(gx_d * gx_d + gy_d * gy_d + 1e-6)
+                gd_y = torch.sqrt(gx_y * gx_y + gy_y * gy_y + 1e-6)
+                st_err = (0.5 * (lp_d - lp_y).abs() + 0.5 * (lp_d.abs() - lp_y.abs()).abs()
+                          + 0.25 * ((gx_d - gx_y).abs() + (gy_d - gy_y).abs())
+                          + 0.25 * (gd_d - gd_y).abs()) / sc_e[:, :, 1:-1, 1:-1]
+                w_st = w_sig * rim_w[:, :, 1:-1, 1:-1]
+                loss = loss + float(a.struct_w) * (st_err * w_st).sum() / (B * rim_w[:, :, 1:-1, 1:-1].sum())
 
         if not torch.isfinite(loss):
             nan_streak += 1

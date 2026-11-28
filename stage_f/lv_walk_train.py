@@ -43,7 +43,7 @@ from train_util import PowerEma, batch_stream, cuda_speed, device, sqrt_lr  # no
 
 EMAS = (0.05, 0.10)
 P_MEAN, P_STD = math.log(1.5), 1.4
-BLUR_BUCKETS = (0.15, 0.25, 0.35, 0.45)
+BLUR_BUCKETS = (0.20, 0.35, 0.55, 0.75)
 
 
 class PacksWalk:
@@ -59,6 +59,7 @@ class PacksWalk:
         self.dx_arr, self.cmean_arr, self.sq_names, self.profiles = [], [], [], []
         self.pool_2m, self.pool_1m, self.pool_05m = [], [], []
         self.fam_2m, self.fam_1m, self.fam_05m = {}, {}, {}
+        self.scarce_2m, self.scarce_1m, self.scarce_05m = [], [], []
         self.pool_scarce = []
         by_fam = {}
         dropped_wins = 0
@@ -96,19 +97,26 @@ class PacksWalk:
                 # Commercial-clean: climate strictly None (cv[2:6]=0.0)
                 cv[k] = I.build_cond_vec_np(dx, 0.0, False, None, False, fi, fi >= 0)
                 pair = (p_idx, k)
+                is_sc = fam in ("karst", "karst_plateau", "sandstone_pillars", "badlands", "sand_sea", "canyon", "table_mountains", "fjords")
                 if dx >= 1.5:
                     self.pool_2m.append(pair)
                     if fam:
                         self.fam_2m.setdefault(fam, []).append(pair)
+                    if is_sc:
+                        self.scarce_2m.append(pair)
                 elif dx >= 0.75:
                     self.pool_1m.append(pair)
                     if fam:
                         self.fam_1m.setdefault(fam, []).append(pair)
+                    if is_sc:
+                        self.scarce_1m.append(pair)
                 else:
                     self.pool_05m.append(pair)
                     if fam:
                         self.fam_05m.setdefault(fam, []).append(pair)
-                if fam in ("karst", "sandstone_pillars", "badlands", "sand_sea", "canyon", "table_mountains"):
+                    if is_sc:
+                        self.scarce_05m.append(pair)
+                if is_sc:
                     self.pool_scarce.append(pair)
             self.cvec_base.append(cv)
             self.dx_arr.append(dxs)
@@ -121,6 +129,9 @@ class PacksWalk:
         self.fam_2m = [np.array(v, dtype=np.int32).reshape(-1, 2) for v in self.fam_2m.values() if len(v) > 0]
         self.fam_1m = [np.array(v, dtype=np.int32).reshape(-1, 2) for v in self.fam_1m.values() if len(v) > 0]
         self.fam_05m = [np.array(v, dtype=np.int32).reshape(-1, 2) for v in self.fam_05m.values() if len(v) > 0]
+        self.scarce_2m = np.array(self.scarce_2m, dtype=np.int32).reshape(-1, 2)
+        self.scarce_1m = np.array(self.scarce_1m, dtype=np.int32).reshape(-1, 2)
+        self.scarce_05m = np.array(self.scarce_05m, dtype=np.int32).reshape(-1, 2)
         self.pool_scarce = np.array(self.pool_scarce, dtype=np.int32).reshape(-1, 2)
         self.all_pairs = np.vstack([p for p in (self.pool_2m, self.pool_1m, self.pool_05m) if len(p)])
         self.summary = {
@@ -131,22 +142,26 @@ class PacksWalk:
             "scarce": len(self.pool_scarce), "with_climate": 0, "families": by_fam,
         }
 
-    def sample_indices(self, rng, batch, share_2m=0.35, share_1m=0.25, share_05m=0.40, family_balance=0.65):
-        pools = [(self.pool_2m, self.fam_2m, share_2m),
-                 (self.pool_1m, self.fam_1m, share_1m),
-                 (self.pool_05m, self.fam_05m, share_05m)]
-        avail = [(p, fp, w) for p, fp, w in pools if len(p) > 0]
+    def sample_indices(self, rng, batch, share_2m=0.30, share_1m=0.30, share_05m=0.40, family_balance=0.80, scarce_share=0.15):
+        pools = [(self.pool_2m, self.fam_2m, self.scarce_2m, share_2m),
+                 (self.pool_1m, self.fam_1m, self.scarce_1m, share_1m),
+                 (self.pool_05m, self.fam_05m, self.scarce_05m, share_05m)]
+        avail = [(p, fp, sp, w) for p, fp, sp, w in pools if len(p) > 0]
         if len(avail) <= 1:
             return self.all_pairs[rng.integers(0, len(self.all_pairs), size=batch)]
-        tot_w = sum(w for _, _, w in avail)
-        counts = [int(round(batch * w / tot_w)) for _, _, w in avail]
+        tot_w = sum(w for _, _, _, w in avail)
+        counts = [int(round(batch * w / tot_w)) for _, _, _, w in avail]
         counts[0] += batch - sum(counts)
         out = []
-        for (pool, fpools, _), n in zip(avail, counts):
+        for (pool, fpools, spool, _), n in zip(avail, counts):
             if n <= 0:
                 continue
-            n_bal = int(round(n * float(family_balance))) if (fpools and family_balance > 0.0) else 0
-            n_uni = n - n_bal
+            n_sc = int(round(n * float(scarce_share))) if (len(spool) > 0 and scarce_share > 0.0) else 0
+            n_rem = n - n_sc
+            n_bal = int(round(n_rem * float(family_balance))) if (fpools and family_balance > 0.0) else 0
+            n_uni = n_rem - n_bal
+            if n_sc > 0:
+                out.append(spool[rng.integers(0, len(spool), size=n_sc)])
             if n_bal > 0:
                 f_idx = rng.integers(0, len(fpools), size=n_bal)
                 for fi in f_idx:
@@ -158,16 +173,16 @@ class PacksWalk:
         rng.shuffle(pairs)
         return pairs
 
-    def make_raw_batch(self, rng, batch, share_2m=0.35, share_1m=0.25, share_05m=0.40, family_balance=0.65):
-        """Fast CPU batch fetch + D4 dihedral aug + 64x64 strata beds lookup (upsampled on GPU) -> pinned tensors."""
-        pairs = self.sample_indices(rng, batch, share_2m, share_1m, share_05m, family_balance=family_balance)
-        bd_sz = I.WIN // I.C  # 64x64 coarse core -> 16x fewer pixels & zero scipy up4_np on CPU!
+    def make_raw_batch(self, rng, batch, share_2m=0.30, share_1m=0.30, share_05m=0.40, family_balance=0.80, scarce_share=0.15):
+        """Fast CPU batch fetch + D4 dihedral aug + full-256x256 up4 strata beds lookup (matching exam_walk.py)."""
+        pairs = self.sample_indices(rng, batch, share_2m, share_1m, share_05m, family_balance=family_balance, scarce_share=scarce_share)
         rs = np.empty((batch, I.WIN, I.WIN), dtype=np.float32)
         cs = np.empty((batch, I.BOX, I.BOX), dtype=np.float32)
         ar = np.empty((batch, I.BOX, I.BOX), dtype=np.float32)
-        bd = np.empty((batch, bd_sz, bd_sz), dtype=np.float32)
+        bd = np.empty((batch, I.WIN, I.WIN), dtype=np.float32)
         cv = np.empty((batch, I.COND_DIM), dtype=np.float32)
         dxs = np.empty((batch,), dtype=np.float32)
+        sl = slice(I.I0, I.I0 + I.WIN)
         for b, (pi, k) in enumerate(pairs):
             r0 = np.array(self.res0[pi][k], dtype=np.float32)
             c0 = np.array(self.coarse[pi][k], dtype=np.float32)
@@ -176,14 +191,14 @@ class PacksWalk:
             cm = float(self.cmean_arr[pi][k])
             sq = self.sq_names[pi][k]
             prof = self.profiles[pi].get(sq)
-            # Sample dynamic strata beds on 64x64 coarse core (upsampled to 256x256 on GPU in 0.03 ms!)
+            # Evaluate strata beds on full 256x256 cubic-upsampled elevation (matches exam_walk.py bit-for-bit!)
             if prof is not None:
-                c_core = c0[I.MARGIN:I.MARGIN + bd_sz, I.MARGIN:I.MARGIN + bd_sz] + cm
-                smooth_m = float(rng.uniform(4.0, 15.0))
-                z_jit = float(rng.uniform(-0.5 * smooth_m, 0.5 * smooth_m))
-                b0 = I.sample_beds_from_profile(prof, c_core, smooth_m=smooth_m, z_jitter_m=z_jit)
+                c_up = I.up4_np(c0)[sl, sl] + cm
+                smooth_m = float(rng.uniform(3.0, 12.0))
+                z_jit = float(rng.uniform(-0.4 * smooth_m, 0.4 * smooth_m))
+                b0 = I.sample_beds_from_profile(prof, c_up, smooth_m=smooth_m, z_jitter_m=z_jit)
             else:
-                b0 = np.zeros((bd_sz, bd_sz), dtype=np.float32)
+                b0 = np.zeros((I.WIN, I.WIN), dtype=np.float32)
 
             rot = int(rng.integers(0, 4))
             flp = bool(rng.integers(0, 2))
@@ -341,9 +356,10 @@ def synthesize_pass1_coarse_gpu(pass1_net, c96_c, meta, dev, gen, amp=True):
 
 @torch.no_grad()
 def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop, amount_noise, gen,
-                            blur_prob=0.20, pass1_net=None, pass1_prob=0.0, amp=True, return_syn_mask=False):
-    """Vectorized GPU batch builder matching exam_walk.py and C++ runtime bit-for-bit, with optional
-    on-policy Pass-1 rollout conditioning (`pass1_prob`) on 0.5 m samples and strictly zero WorldClim."""
+                            blur_prob=0.20, pass1_net=None, pass1_prob=0.0, amp=True, return_syn_mask=False,
+                            return_sc=False):
+    """Vectorized GPU batch builder matching exam_walk.py and C++ runtime bit-for-bit, with two-sided
+    Pass-1 coarse degradation (soft/HP-attenuated AND chattery/oversharp) and zero blur_s oracle leak."""
     B = r0.shape[0]
     dev = r0.device
     dxb = dx_t.view(B, 1, 1)
@@ -353,8 +369,7 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     u4_sharp = I.up4_t(c_c)[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
     fine = u4_sharp + r0
 
-    # Optional on-policy synthetic Pass-1 rollout conditioning on 0.5 m samples (fixes 2-pass hp_pad shift!)
-    blur_s = torch.zeros(B, device=dev, dtype=torch.float32)
+    # Optional on-policy synthetic Pass-1 rollout conditioning on 0.5 m samples
     c_b = c_c.clone()
     is_syn = torch.zeros(B, device=dev, dtype=torch.bool)
     if pass1_net is not None and pass1_prob > 0.0:
@@ -364,22 +379,46 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
             c_b[do_p1] = synthesize_pass1_coarse_gpu(pass1_net, c_c[do_p1], meta, dev, gen, amp=amp)
             is_syn = do_p1
 
-    # Mild coarse-grid blur augmentation (20%) on non-synthetic samples
+    # Realistic two-sided Pass-1 coarse degradation (0.42 on dx<1.5 for 2-pass cascade, blur_prob on 2m):
+    # - 60% soft / HP-attenuated Pass-1 (fixes casc_canyon / karst / volcanic collapse)
+    # - 40% chattery / oversharp Pass-1 (fixes casc_glacial 147% noise amplification)
+    # CRITICAL: blur_s is NEVER passed into scale_rel_t (eliminates train/test oracle leak!).
     if blur_prob > 0.0:
         u_b = torch.rand(B, generator=gen).to(dev, non_blocking=True)
-        do_b = (u_b < blur_prob) & (~is_syn)
-        if do_b.any():
-            b_idx = torch.randint(0, len(BLUR_BUCKETS), (B,), generator=gen).to(dev, non_blocking=True)
-            for bi, sig in enumerate(BLUR_BUCKETS):
-                sel = do_b & (b_idx == bi)
-                if sel.any():
-                    c_b[sel] = I.gauss_t(c_c[sel], sig)
-                    blur_s[sel] = sig
+        p_deg = torch.where(dx_t < 1.5, torch.full_like(dx_t, max(float(blur_prob), 0.42)),
+                            torch.full_like(dx_t, float(blur_prob)))
+        do_deg = (u_b < p_deg) & (~is_syn)
+        if do_deg.any():
+            u_mode = torch.rand(B, generator=gen).to(dev, non_blocking=True)
+            do_soft = do_deg & (u_mode < 0.60)
+            do_chat = do_deg & (u_mode >= 0.60)
+            if do_soft.any():
+                u_kind = torch.rand(B, generator=gen).to(dev, non_blocking=True)
+                do_blur = do_soft & (u_kind < 0.55)
+                do_atten = do_soft & (u_kind >= 0.55)
+                if do_blur.any():
+                    b_idx = torch.randint(0, len(BLUR_BUCKETS), (B,), generator=gen).to(dev, non_blocking=True)
+                    for bi, sig in enumerate(BLUR_BUCKETS):
+                        sel = do_blur & (b_idx == bi)
+                        if sel.any():
+                            c_b[sel] = I.gauss_t(c_c[sel], sig)
+                if do_atten.any():
+                    c_low = I.gauss_t(c_c[do_atten], 1.2)
+                    g = (0.65 + 0.25 * torch.rand((int(do_atten.sum()), 1, 1), generator=gen).to(dev, non_blocking=True))
+                    c_b[do_atten] = c_low + g * (c_c[do_atten] - c_low)
+            if do_chat.any():
+                n_ch = int(do_chat.sum())
+                c_sub = c_c[do_chat]
+                hp_c = c_sub - I.gauss_t(c_sub, 0.8)
+                rms_c = torch.sqrt((hp_c ** 2).mean((-2, -1), keepdim=True).clamp(min=0.0025))
+                alpha = (0.08 + 0.17 * torch.rand((n_ch, 1, 1), generator=gen).to(dev, non_blocking=True))
+                eps = (0.03 + 0.07 * torch.rand((n_ch, 1, 1), generator=gen).to(dev, non_blocking=True))
+                n_grid = torch.randn(c_sub.shape, generator=gen).to(dev, non_blocking=True)
+                c_b[do_chat] = c_sub + alpha * hp_c + eps * rms_c * n_grid
 
     u4_pad = I.up4_t(c_b)
     hp_pad = u4_pad - I.gauss_t(u4_pad, I.HP_CELLS)
-    sc_rel = I.scale_rel_t(hp_pad, dxb, meta["a0"], meta["beta"], meta.get("alpha_dx", 0.0),
-                           blur_s=blur_s, blur_c1=meta.get("blur_c1", 0.0), blur_c2=meta.get("blur_c2", 0.0))
+    sc_rel = I.scale_rel_t(hp_pad, dxb, meta["a0"], meta["beta"], meta.get("alpha_dx", 0.0))
     sc_m = dxb * sc_rel
 
     sl = slice(I.I0, I.I0 + I.WIN)
@@ -438,6 +477,8 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     cvec[:, 6:26] *= keep_fm[:, None]
     # Keep dx_log (cv[26:28]) ALWAYS told except during unconditional keep_all==0 CFG dropout
     cvec *= keep_all[:, None]
+    if return_sc:
+        return y[:, None], cond_sp, cvec, sc_rel[:, None], keep_all
     if return_syn_mask:
         return y[:, None], cond_sp, cvec, is_syn
     return y[:, None], cond_sp, cvec
@@ -468,12 +509,15 @@ def main():
     ap.add_argument("--ch", default="48,96,192,384")
     ap.add_argument("--blocks", default="2,2,3,3")
     ap.add_argument("--td", type=int, default=192)
-    ap.add_argument("--share-2m", type=float, default=0.35)
-    ap.add_argument("--share-1m", type=float, default=0.25)
+    ap.add_argument("--share-2m", type=float, default=0.30)
+    ap.add_argument("--share-1m", type=float, default=0.30)
     ap.add_argument("--share-05m", type=float, default=0.40)
-    ap.add_argument("--family-balance", type=float, default=0.65, help="Fraction of each scale pool drawn equally across terrain families")
+    ap.add_argument("--family-balance", type=float, default=0.80, help="Fraction of each scale pool drawn equally across terrain families")
+    ap.add_argument("--scarce-share", type=float, default=0.15, help="Fraction of each scale pool drawn from scarce steep/cliff families")
+    ap.add_argument("--drop-beds", type=float, default=0.25, help="Strata beds dropout probability (overrides meta on resume)")
+    ap.add_argument("--drop-amount", type=float, default=0.30, help="Amount dial dropout probability (overrides meta on resume)")
     ap.add_argument("--fine-sigma-prob", type=float, default=0.35, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
-    ap.add_argument("--struct-w", type=float, default=0.08, help="Low-sigma (<=0.15) symmetric 1-px Laplacian+gradient structural match weight")
+    ap.add_argument("--struct-w", type=float, default=0.25, help="Low-sigma (<=0.15) tapered signed+unsigned 1-px Laplacian+gradient structural match weight")
     ap.add_argument("--blur-prob", type=float, default=0.20)
     ap.add_argument("--exam-every", type=int, default=20000)
     ap.add_argument("--exam-steps", type=int, default=36)
@@ -506,6 +550,9 @@ def main():
     meta_f = out / "meta.json"
     if a.resume and meta_f.exists():
         meta = json.loads(meta_f.read_text())
+        meta.setdefault("drop", {})
+        meta["drop"]["beds"] = float(a.drop_beds)
+        meta["drop"]["amount"] = float(a.drop_amount)
     else:
         if a.init_meta and Path(a.init_meta).is_file():
             im = json.loads(Path(a.init_meta).read_text())
@@ -523,7 +570,7 @@ def main():
             "skel_mult": I.SKEL_MULT, "hp_mult": I.HP_MULT, "drain_div": I.DRAIN_DIV,
             "p_mean": P_MEAN, "p_std": P_STD, "batch": a.batch, "blur_prob": a.blur_prob,
             "shares": {"2m": a.share_2m, "1m": a.share_1m, "05m": a.share_05m},
-            "drop": {"amount": 0.50, "drain": 0.25, "beds": 0.50, "skel_hp": 0.10, "climate": 1.0, "family": 0.20, "all": 0.08},
+            "drop": {"amount": float(a.drop_amount), "drain": 0.25, "beds": float(a.drop_beds), "skel_hp": 0.10, "climate": 1.0, "family": 0.20, "all": 0.08},
             "packs": packs.summary,
         }
         meta_f.write_text(json.dumps(meta, indent=1) + "\n")
@@ -575,7 +622,8 @@ def main():
     print(f"LvWalk Teacher | {nparams:.2f}M params | dev={dev} | amp={a.amp} | speed={a.speed}", flush=True)
 
     stream = batch_stream(
-        lambda rng: packs.make_raw_batch(rng, a.batch, a.share_2m, a.share_1m, a.share_05m, family_balance=a.family_balance),
+        lambda rng: packs.make_raw_batch(rng, a.batch, a.share_2m, a.share_1m, a.share_05m,
+                                         family_balance=a.family_balance, scarce_share=a.scarce_share),
         seed=a.seed + 17 * step, workers=a.workers,
     )
     gen = torch.Generator(device="cpu").manual_seed(a.seed + step)
@@ -596,12 +644,13 @@ def main():
         mse_sum, ok_step = 0.0, True
         for _ in range(ga):
             r0_c, c96_c, ar_c, bd_c, cv_c, dx_c = next(stream)
-            y, cond_sp, cond_vec = assemble_gpu_batch_walk(
+            y, cond_sp, cond_vec, sc_rel_u, keep_all_u = assemble_gpu_batch_walk(
                 r0_c.to(dev, non_blocking=True), c96_c.to(dev, non_blocking=True),
                 ar_c.to(dev, non_blocking=True), bd_c.to(dev, non_blocking=True),
                 cv_c.to(dev, non_blocking=True), dx_c.to(dev, non_blocking=True),
                 meta, meta["drop"], 0.10, gen, blur_prob=a.blur_prob,
-                pass1_net=pass1_net, pass1_prob=(a.pass1_prob if pass1_net is not None else 0.0), amp=a.amp,
+                pass1_net=pass1_net, pass1_prob=(a.pass1_prob if pass1_net is not None else 0.0),
+                amp=a.amp, return_sc=True,
             )
             B = y.shape[0]
             sigma = torch.exp(P_MEAN + P_STD * torch.randn(B, generator=gen)).clamp(LN.SMIN, LN.SMAX)
@@ -622,20 +671,24 @@ def main():
             u_w = unc(sigma)
             loss = (mse / torch.exp(u_w) + u_w).mean()
 
-            # Low-sigma (<=0.15) symmetric 1-px Laplacian + gradient magnitude L1 match:
-            # sharpens fine 0.5m/1m/2m rock grit & cliff crests AND eliminates flat-ground micro-sandpaper!
+            # Low-sigma (<=0.15) tapered signed+unsigned 1-px Laplacian & gradient structural match
+            # using un-dropped sc_rel_u and B*H*W normalization (steady variance, zero phase jitter):
             if a.struct_w > 0.0:
-                low_m = (sigma <= 0.15).float().view(B, 1, 1, 1)
-                if float(low_m.sum()) > 0.0:
-                    sc_e = torch.exp(cond_sp[:, 2:3].float() * 3.0).clamp(min=1e-4) * float(meta["y_scale"])
+                w_sig = ((1.0 - sigma / 0.15).clamp(min=0.0) * keep_all_u).view(B, 1, 1, 1)
+                if float(w_sig.sum()) > 0.0:
+                    sc_e = sc_rel_u.float().clamp(min=1e-4) * float(meta["y_scale"])
                     hp_d = pred_f * sc_e
                     hp_y = y.float() * sc_e
-                    lp_d = (hp_d[:, :, :-2, 1:-1] + hp_d[:, :, 2:, 1:-1] + hp_d[:, :, 1:-1, :-2] + hp_d[:, :, 1:-1, 2:] - 4.0 * hp_d[:, :, 1:-1, 1:-1]).abs()
-                    lp_y = (hp_y[:, :, :-2, 1:-1] + hp_y[:, :, 2:, 1:-1] + hp_y[:, :, 1:-1, :-2] + hp_y[:, :, 1:-1, 2:] - 4.0 * hp_y[:, :, 1:-1, 1:-1]).abs()
-                    gd_d = torch.sqrt((hp_d[:, :, 1:-1, 2:] - hp_d[:, :, 1:-1, :-2]).pow(2) + (hp_d[:, :, 2:, 1:-1] - hp_d[:, :, :-2, 1:-1]).pow(2) + 1e-6)
-                    gd_y = torch.sqrt((hp_y[:, :, 1:-1, 2:] - hp_y[:, :, 1:-1, :-2]).pow(2) + (hp_y[:, :, 2:, 1:-1] - hp_y[:, :, :-2, 1:-1]).pow(2) + 1e-6)
-                    st_err = ((lp_d - lp_y).abs() + 0.5 * (gd_d - gd_y).abs()) / sc_e[:, :, 1:-1, 1:-1]
-                    loss = loss + float(a.struct_w) * (st_err * low_m).sum() / (low_m.sum() * st_err.shape[-2] * st_err.shape[-1]).clamp(min=1.0)
+                    lp_d = hp_d[:, :, :-2, 1:-1] + hp_d[:, :, 2:, 1:-1] + hp_d[:, :, 1:-1, :-2] + hp_d[:, :, 1:-1, 2:] - 4.0 * hp_d[:, :, 1:-1, 1:-1]
+                    lp_y = hp_y[:, :, :-2, 1:-1] + hp_y[:, :, 2:, 1:-1] + hp_y[:, :, 1:-1, :-2] + hp_y[:, :, 1:-1, 2:] - 4.0 * hp_y[:, :, 1:-1, 1:-1]
+                    gx_d, gy_d = hp_d[:, :, 1:-1, 2:] - hp_d[:, :, 1:-1, :-2], hp_d[:, :, 2:, 1:-1] - hp_d[:, :, :-2, 1:-1]
+                    gx_y, gy_y = hp_y[:, :, 1:-1, 2:] - hp_y[:, :, 1:-1, :-2], hp_y[:, :, 2:, 1:-1] - hp_y[:, :, :-2, 1:-1]
+                    gd_d = torch.sqrt(gx_d * gx_d + gy_d * gy_d + 1e-6)
+                    gd_y = torch.sqrt(gx_y * gx_y + gy_y * gy_y + 1e-6)
+                    st_err = (0.5 * (lp_d - lp_y).abs() + 0.5 * (lp_d.abs() - lp_y.abs()).abs()
+                              + 0.25 * ((gx_d - gx_y).abs() + (gy_d - gy_y).abs())
+                              + 0.25 * (gd_d - gd_y).abs()) / sc_e[:, :, 1:-1, 1:-1]
+                    loss = loss + float(a.struct_w) * (st_err * w_sig).sum() / (B * st_err.shape[-2] * st_err.shape[-1])
 
             if not torch.isfinite(loss):
                 ok_step = False
