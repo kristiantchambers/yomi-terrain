@@ -120,8 +120,7 @@ def _bare_c30(w):
     m = r7.shape[0] // 4
     c_in = r7.reshape(m, 4, m, 4).mean(axis=(1, 3))
     off = (g30.shape[0] - m) // 2
-    g30[off:off + m, off:off + m] = c_in
-    return g30.astype(np.float32)
+    return LT._feather_bare_margin(g30, c_in, off).astype(np.float32)
 
 
 def _lap_crest_ratios(grounds: dict, sel: list) -> dict:
@@ -362,12 +361,7 @@ def main():
     run_g = cuda_speed(guide_net, a.speed)[1] if guide_net is not None else None
     fake_net, run_fake = cuda_speed(fake_net, a.speed)
 
-    rim_w = torch.full((1, 1, H, H), 0.35, device=dev)
-    if H > 48:
-        rim_w[:, :, 16:-16, 16:-16] = 1.0
-    else:
-        rim_w.fill_(1.0)
-    rim_w = rim_w / rim_w.mean()
+    rim_w = torch.ones((1, 1, H, H), device=dev)  # uniform 1.0 matching level_train.py (exact Tweedie parity)
 
     drop = dict(meta["drop"])
     drop["all"] = 0.0
@@ -387,9 +381,9 @@ def main():
                 )
         stream = _fake_stream()
     else:
-        packs = LT.Packs(pack_paths, tmeta.get("land_share", 0.6), False, a.held_too, bare_earth_c30=a.bare_earth_c30)
+        packs = LT.Packs(pack_paths, tmeta.get("land_share", 0.6), False, False, bare_earth_c30=a.bare_earth_c30)
         print(json.dumps({"packs": packs.count, "device": str(dev), "bare_earth_c30": a.bare_earth_c30}), flush=True)
-        stream = batch_stream(lambda rng: packs.make_raw_batch(rng, a.batch, 4.0),
+        stream = batch_stream(lambda rng: packs.make_raw_batch(rng, a.batch, 4.0, family_balance=0.80),
                               seed=a.seed + 31 * (ect_done + dmd_done), workers=a.workers)
 
     def save():
@@ -412,8 +406,9 @@ def main():
         bd = bd_c.to(dev, non_blocking=True)
         cv = cv_c.to(dev, non_blocking=True)
         B = r.shape[0]
-        # True real 7.5 m LiDAR elevation (relative to tile mean) for unpaired DemGrad reference
-        cop_real = LI.up30_t(c30, n=256, first=LI.MARGIN7)
+        # Exact aligned real 7.5 m LiDAR elevation (first=0 on 384x384 then crop [MARGIN7:MARGIN7+256], NEVER first=MARGIN7!)
+        sl_m = slice(LI.MARGIN7, LI.MARGIN7 + 256)
+        cop_real = LI.up30_t(c30, n=384, first=0)[:, sl_m, sl_m]
         h_real_clean = cop_real + r
         if H < 256:
             off = (256 - H) // 2
@@ -421,14 +416,30 @@ def main():
 
         is_syn = torch.zeros(B, device=dev, dtype=torch.bool)
         c30_in = c30
+        ar_in = ar
+        r_in = r
         if allow_onpolicy and lv30_net is not None and a.onpolicy_prob > 0.0:
-            do_syn = torch.rand(B, generator=gen).to(dev, non_blocking=True) < float(a.onpolicy_prob)
-            if do_syn.any():
+            do_syn_c = torch.rand(B, generator=gen) < float(a.onpolicy_prob)
+            if bool(do_syn_c.any()):
+                idx_syn = torch.nonzero(do_syn_c, as_tuple=False).squeeze(1)
+                idx_syn_g = idx_syn.to(dev, non_blocking=True)
                 c30_in = c30.clone()
-                c30_in[do_syn] = OP.synthesize_lv30_c30_gpu(lv30_net, lv30_meta, c30[do_syn], gen, amp=a.amp)
-                is_syn = do_syn
+                c30_syn = OP.synthesize_lv30_c30_gpu(lv30_net, lv30_meta, c30[idx_syn_g], gen, amp=a.amp)
+                c30_in[idx_syn_g] = c30_syn
+                # Recompute D8 drainage on synthesized c30 (NEVER leak GT coarse drainage!) & real residual vs syn coarse
+                import level_data as LD
+                ar_in = ar.clone()
+                c_np = c30_syn.detach().cpu().numpy()
+                ar_syn = np.stack([np.log10(LD.area_m2(c_np[j])).astype(np.float32) for j in range(len(c_np))], axis=0)
+                ar_in[idx_syn_g] = torch.from_numpy(ar_syn).to(dev, non_blocking=True)
+                cop_syn = LI.up30_t(c30_syn, n=384, first=0)[:, sl_m, sl_m]
+                r_in = r.clone()
+                r_in[idx_syn_g] = (cop_real[idx_syn_g] + r[idx_syn_g]) - cop_syn
+                is_syn = do_syn_c.to(dev, non_blocking=True)
 
-        y, cond_sp, cond_vec = LT.assemble_gpu_batch(r, c30_in, ar, bd, cv, meta, H, drop, 0.12, gen)
+        # Avoid double-degrading on-policy synthetic rows (coarse_deg_prob=0.0 when allow_onpolicy has synthetic rows)
+        deg_p = 0.0 if bool(is_syn.any()) else 0.30
+        y, cond_sp, cond_vec = LT.assemble_gpu_batch(r_in, c30_in, ar_in, bd, cv, meta, H, drop, 0.12, gen, coarse_deg_prob=deg_p)
         return y, cond_sp, cond_vec, is_syn, h_real_clean
 
     def run_d_step(y, cond_sp, cond_vec, is_syn, h_real_clean):
@@ -557,7 +568,7 @@ def main():
         set_requires_grad(anchor_net, False)
         torch.save(eval_ema.net.state_dict(), out / "student-ect.pt")
         if E.FIX.exists() and not a.dry_run:
-            rec, grounds_ect = sit_exam_fewstep(eval_ema.net, meta, dev, 1, a.mid_sigma, tile=H, quick=a.exam_quick, amp=a.amp)
+            rec, grounds_ect = sit_exam_fewstep(eval_ema.net, meta, dev, 1, a.mid_sigma, tile=H, quick=a.exam_quick, amp=False)
             sc = exam75_score(rec)
             rec["score"] = sc
             (out / "exam-ect-1step.json").write_text(json.dumps(rec, indent=1) + "\n")
@@ -681,7 +692,7 @@ def main():
             pushed = [ck, meta_f, sp, out / "ema.pt"]
             if E.FIX.exists():
                 t_e = time.time()
-                rec, grounds_g = sit_exam_fewstep(eval_ema.net, meta, dev, 1, a.mid_sigma, tile=H, quick=a.exam_quick, amp=a.amp)
+                rec, grounds_g = sit_exam_fewstep(eval_ema.net, meta, dev, 1, a.mid_sigma, tile=H, quick=a.exam_quick, amp=False)
                 sc = exam75_score(rec)
                 rec["g_step"] = dmd_done
                 rec["score"] = sc

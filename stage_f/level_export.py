@@ -168,15 +168,16 @@ def load_mlx_from_torch(mnet, sd):
 # ---- Core ML ANE wrapper (bakes one EDM noise level sigma; dynamic cond_vec) ----
 
 class BakedEDMStep(torch.nn.Module):
-    """One EDM denoiser step at fixed sigma for Core ML ANE.
-    Input x_raw [1, 8, H, W]: channel 0 is noisy x (NOT yet scaled by c_in); channels 1..7 are cond_sp.
-    Input cond_vec [1, 26]: live drama dial, climate, family.
-    Output [1, 1, H, W]: c_skip * x0 + c_out * net([c_in * x0, cond_sp], log(sigma)/4, cond_vec)."""
+    """One EDM denoiser step at fixed sigma for Core ML ANE or dynamic-batch ONNX.
+    Input x_raw [B, C_in, H, W]: channel 0 is noisy x (NOT yet scaled by c_in); channels 1.. are cond_sp.
+    Input cond_vec [B, cond_dim]: live drama dial, climate (zeroed), family.
+    Output [B, 1, H, W]: c_skip * x0 + c_out * net([c_in * x0, cond_sp], log(sigma)/4, cond_vec)."""
 
-    def __init__(self, net, sigma, sd=1.0):
+    def __init__(self, net, sigma, sd=1.0, ane_mode=True, onnx_mode=False):
         super().__init__()
         self.net = net
-        self.net.set_ane_mode(True)
+        self.net.set_ane_mode(ane_mode)
+        self.net.set_onnx_mode(onnx_mode)
         self.c_skip = float(sd ** 2 / (sigma ** 2 + sd ** 2))
         self.c_out = float(sigma * sd / math.sqrt(sigma ** 2 + sd ** 2))
         self.c_in = float(1.0 / math.sqrt(sigma ** 2 + sd ** 2))
@@ -199,88 +200,114 @@ class BakedEDMStep(torch.nn.Module):
 def export_ane_step(tnet, sigma, hw, out_dir, stem, quant="none"):
     import coremltools as ct
     warnings.filterwarnings("ignore")
-    mod = BakedEDMStep(tnet, sigma).eval()
-    rng = np.random.default_rng(7)
-    x_np = rng.standard_normal((1, LN.SPATIAL_IN, hw, hw)).astype(np.float32)
-    x_np[:, 0] *= float(sigma)
+    cin = int(getattr(tnet, "cin", LN.SPATIAL_IN))
     cond_dim = int(tnet.cond_dim)
-    cv_np = rng.standard_normal((1, cond_dim)).astype(np.float32)
-    x_t, cv_t = torch.from_numpy(x_np), torch.from_numpy(cv_np)
-    with torch.no_grad():
-        ref = mod(x_t, cv_t).numpy()
-        traced = torch.jit.trace(mod, (x_t, cv_t))
-    t0 = time.time()
-    ml = ct.convert(
-        traced,
-        inputs=[
-            ct.TensorType(name="x", shape=(1, LN.SPATIAL_IN, hw, hw), dtype=np.float16),
-            ct.TensorType(name="cond_vec", shape=(1, cond_dim), dtype=np.float16),
-        ],
-        outputs=[ct.TensorType(name="out", dtype=np.float16)],
-        convert_to="mlprogram",
-        compute_precision=ct.precision.FLOAT16,
-        compute_units=ct.ComputeUnit.CPU_AND_NE,
-        minimum_deployment_target=ct.target.macOS15,
-    )
-    if quant == "w8":
-        import coremltools.optimize as cto
-        ml = cto.coreml.linear_quantize_weights(
-            ml, cto.coreml.OptimizationConfig(global_config=cto.coreml.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8"))
+    mod = BakedEDMStep(tnet, sigma, ane_mode=True, onnx_mode=False).eval()
+    try:
+        rng = np.random.default_rng(7)
+        x_np = rng.standard_normal((1, cin, hw, hw)).astype(np.float32)
+        x_np[:, 0] *= float(sigma)
+        cv_np = rng.standard_normal((1, cond_dim)).astype(np.float32)
+        x_t, cv_t = torch.from_numpy(x_np), torch.from_numpy(cv_np)
+        with torch.no_grad():
+            ref = mod(x_t, cv_t).numpy()
+            traced = torch.jit.trace(mod, (x_t, cv_t))
+        t0 = time.time()
+        ml = ct.convert(
+            traced,
+            inputs=[
+                ct.TensorType(name="x", shape=(1, cin, hw, hw), dtype=np.float16),
+                ct.TensorType(name="cond_vec", shape=(1, cond_dim), dtype=np.float16),
+            ],
+            outputs=[ct.TensorType(name="out", dtype=np.float16)],
+            convert_to="mlprogram",
+            compute_precision=ct.precision.FLOAT16,
+            compute_units=ct.ComputeUnit.CPU_AND_NE,
+            minimum_deployment_target=ct.target.macOS15,
         )
-    pkg = out_dir / f"{stem}.mlpackage"
-    if pkg.exists():
+        if quant == "w8":
+            import coremltools.optimize as cto
+            ml = cto.coreml.linear_quantize_weights(
+                ml, cto.coreml.OptimizationConfig(global_config=cto.coreml.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8"))
+            )
+        pkg = out_dir / f"{stem}.mlpackage"
+        if pkg.exists():
+            shutil.rmtree(pkg)
+        ml.save(str(pkg))
+        ml = ct.models.MLModel(str(pkg), compute_units=ct.ComputeUnit.CPU_AND_NE)
+        plan = plan_summary(ml, verbose=True)
+        off = [o for o in plan.get("off_ane", []) if o[1] != "none"]
+        if off:
+            raise SystemExit(f"ANE placement failed for {stem}: {len(off)} ops off ANE: {off[:8]}")
+        spec = ml.get_spec().description
+        oname = spec.output[0].name
+        x_16, cv_16 = x_np.astype(np.float16), cv_np.astype(np.float16)
+        for _ in range(3):
+            got = np.asarray(ml.predict({"x": x_16, "cond_vec": cv_16})[oname], np.float32)
+        if not np.isfinite(got).all():
+            raise SystemExit(f"ANE FP16 non-finite output for {stem}")
+        ts = []
+        for _ in range(15):
+            t1 = time.perf_counter()
+            ml.predict({"x": x_16, "cond_vec": cv_16})
+            ts.append((time.perf_counter() - t1) * 1e3)
+        rel_rms = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
+        if rel_rms > 0.05:
+            raise SystemExit(f"ANE FP16 parity failed for {stem}: rel_rms={rel_rms:.5f} > 0.05")
+        dst = out_dir / f"{stem}.mlmodelc"
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(ml.get_compiled_model_path(), dst)
         shutil.rmtree(pkg)
-    ml.save(str(pkg))
-    ml = ct.models.MLModel(str(pkg), compute_units=ct.ComputeUnit.CPU_AND_NE)
-    plan = plan_summary(ml, verbose=True)
-    off = [o for o in plan.get("off_ane", []) if o[1] != "none"]
-    if off:
-        raise SystemExit(f"ANE placement failed for {stem}: {len(off)} ops off ANE: {off[:8]}")
-    spec = ml.get_spec().description
-    oname = spec.output[0].name
-    x_16, cv_16 = x_np.astype(np.float16), cv_np.astype(np.float16)
-    for _ in range(3):
-        got = np.asarray(ml.predict({"x": x_16, "cond_vec": cv_16})[oname], np.float32)
-    ts = []
-    for _ in range(15):
-        t1 = time.perf_counter()
-        ml.predict({"x": x_16, "cond_vec": cv_16})
-        ts.append((time.perf_counter() - t1) * 1e3)
-    rel_rms = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
-    dst = out_dir / f"{stem}.mlmodelc"
-    if dst.exists():
-        shutil.rmtree(dst)
-    shutil.copytree(ml.get_compiled_model_path(), dst)
-    shutil.rmtree(pkg)
-    return {
-        "stem": stem, "sigma": float(sigma), "hw": hw, "quant": quant, "output": oname,
-        "ops_ane_pct": round(plan["ops_ane_pct"], 1), "off_ane": len(off),
-        "fp16_rel_rms": round(rel_rms, 5), "ms_median": round(float(np.median(ts)), 1),
-        "convert_s": round(time.time() - t0, 1),
-    }
+        return {
+            "stem": stem, "sigma": float(sigma), "hw": hw, "quant": quant, "output": oname,
+            "ops_ane_pct": round(plan["ops_ane_pct"], 1), "off_ane": len(off),
+            "fp16_rel_rms": round(rel_rms, 5), "ms_median": round(float(np.median(ts)), 1),
+            "convert_s": round(time.time() - t0, 1),
+        }
+    finally:
+        tnet.set_ane_mode(False)
+        tnet.set_onnx_mode(False)
 
 
 def export_onnx_step(tnet, sigma, hw, out_dir, stem):
-    """Export dynamic-batch ONNX for cross-platform GPU/CPU inference (opset 18 + ORT parity check)."""
+    """Export dynamic-batch ONNX for cross-platform GPU/CPU inference (opset 18 + ORT B=1 & B=4 parity check)."""
     import onnxruntime as ort
-    mod = BakedEDMStep(tnet, sigma).eval()
-    rng = np.random.default_rng(13)
-    x_np = rng.standard_normal((1, LN.SPATIAL_IN, hw, hw)).astype(np.float32)
-    x_np[:, 0] *= float(sigma)
-    cv_np = rng.standard_normal((1, int(tnet.cond_dim))).astype(np.float32)
-    with torch.no_grad():
-        ref = mod(torch.from_numpy(x_np), torch.from_numpy(cv_np)).numpy()
-    onnx_path = out_dir / f"{stem}.onnx"
-    torch.onnx.export(
-        mod, (torch.from_numpy(x_np), torch.from_numpy(cv_np)), str(onnx_path),
-        input_names=["x", "cond_vec"], output_names=["out"],
-        dynamic_axes={"x": {0: "batch"}, "cond_vec": {0: "batch"}, "out": {0: "batch"}},
-        opset_version=18, dynamo=False,
-    )
-    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    got = sess.run(["out"], {"x": x_np, "cond_vec": cv_np})[0]
-    rel_rms = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
-    return {"path": onnx_path.name, "size_mb": round(onnx_path.stat().st_size / 1e6, 2), "rel_rms": round(rel_rms, 6)}
+    cin = int(getattr(tnet, "cin", LN.SPATIAL_IN))
+    cond_dim = int(tnet.cond_dim)
+    mod = BakedEDMStep(tnet, sigma, ane_mode=False, onnx_mode=True).eval()
+    try:
+        rng = np.random.default_rng(13)
+        x1 = rng.standard_normal((1, cin, hw, hw)).astype(np.float32)
+        x1[:, 0] *= float(sigma)
+        cv1 = rng.standard_normal((1, cond_dim)).astype(np.float32)
+        x4 = rng.standard_normal((4, cin, hw, hw)).astype(np.float32)
+        x4[:, 0] *= float(sigma)
+        cv4 = rng.standard_normal((4, cond_dim)).astype(np.float32)
+        with torch.no_grad():
+            ref1 = mod(torch.from_numpy(x1), torch.from_numpy(cv1)).numpy()
+            ref4 = mod(torch.from_numpy(x4), torch.from_numpy(cv4)).numpy()
+        onnx_path = out_dir / f"{stem}.onnx"
+        torch.onnx.export(
+            mod, (torch.from_numpy(x1), torch.from_numpy(cv1)), str(onnx_path),
+            input_names=["x", "cond_vec"], output_names=["out"],
+            dynamic_axes={"x": {0: "batch"}, "cond_vec": {0: "batch"}, "out": {0: "batch"}},
+            opset_version=18, dynamo=False,
+        )
+        sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+        got1 = sess.run(["out"], {"x": x1, "cond_vec": cv1})[0]
+        got4 = sess.run(["out"], {"x": x4, "cond_vec": cv4})[0]
+        rel1 = float(np.sqrt(np.mean((got1 - ref1) ** 2)) / max(np.sqrt(np.mean(ref1 ** 2)), 1e-6))
+        rel4 = float(np.sqrt(np.mean((got4 - ref4) ** 2)) / max(np.sqrt(np.mean(ref4 ** 2)), 1e-6))
+        if not (np.isfinite(got1).all() and np.isfinite(got4).all() and rel1 < 1e-3 and rel4 < 1e-3):
+            raise SystemExit(f"ONNX parity failed for {stem}: rel1={rel1:.6f} rel4={rel4:.6f}")
+        return {
+            "path": onnx_path.name, "size_mb": round(onnx_path.stat().st_size / 1e6, 2),
+            "rel_rms_b1": round(rel1, 6), "rel_rms_b4": round(rel4, 6),
+        }
+    finally:
+        tnet.set_ane_mode(False)
+        tnet.set_onnx_mode(False)
 
 
 def main():
@@ -288,7 +315,7 @@ def main():
     ap.add_argument("run", help="run dir containing meta.json and weights")
     ap.add_argument("out", help="destination model folder under build/tdrt/")
     ap.add_argument("--weights", default="ema.pt", help="weights file inside run dir (ema.pt, ema-0.05.pt, ckpt.pt)")
-    ap.add_argument("--steps", type=int, default=2, choices=(1, 2))
+    ap.add_argument("--steps", type=int, default=0, choices=(0, 1, 2), help="0=auto from meta.json student_steps (default 1)")
     ap.add_argument("--mid-sigma", type=float, default=0.0, help="step 2 sigma (default: meta.json mid_sigma or 1.8)")
     ap.add_argument("--tile", type=int, default=0, help="tile size (default: meta.json crop)")
     ap.add_argument("--batches", default="1,16")
@@ -300,13 +327,17 @@ def main():
     run, out = Path(a.run), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     meta = json.loads((run / "meta.json").read_text())
+    n_steps = int(a.steps) if int(a.steps) > 0 else int(meta.get("student_steps", 1))
     wpath = run / a.weights
     ck = torch.load(wpath, map_location="cpu", weights_only=False)
     if isinstance(ck, dict) and "net" in ck and "ema" in ck:
         sd = ck["ema"].get("0.05", ck["ema"]) if isinstance(ck["ema"], dict) else ck["ema"]
         step = ck.get("step")
+    elif isinstance(ck, dict) and "ema" in ck and isinstance(ck["ema"], dict):
+        sd, step = ck["ema"], ck.get("step")
     else:
         sd, step = ck, None
+    sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
 
     hw = a.tile or int(meta["crop"])
     mid_sigma = a.mid_sigma or float(meta.get("mid_sigma", 1.8))
@@ -368,24 +399,25 @@ def main():
     ane_info, onnx_info = {}, {}
     if not a.no_ane:
         ane_info["step1"] = export_ane_step(tnet, LN.SMAX, hw, out, "level_ane_s1", quant=a.quant)
-        if a.steps >= 2:
+        if n_steps >= 2:
             ane_info["step2"] = export_ane_step(tnet, mid_sigma, hw, out, "level_ane_s2", quant=a.quant)
         print(json.dumps({"ane": ane_info}), flush=True)
     if not a.no_onnx:
         onnx_info["step1"] = export_onnx_step(tnet, LN.SMAX, hw, out, "level_s1")
-        if a.steps >= 2:
+        if n_steps >= 2:
             onnx_info["step2"] = export_onnx_step(tnet, mid_sigma, hw, out, "level_s2")
         print(json.dumps({"onnx": onnx_info}), flush=True)
 
-    # 3) level.json metadata for runtime
+    # 3) level.json metadata for runtime (preserve all amount_mean* keys; force blur_c1=blur_c2=0.0 zero-oracle parity)
     dx_val = meta.get("dx", meta.get("ref_dx", 1.875))
     info = {
         "arch": meta.get("arch", "LevelUNet-v2"), "level": meta.get("level", ""), "run": str(run), "weights": a.weights, "step": step,
-        "dx": dx_val, "dx_m": dx_val, "ref_dx": meta.get("ref_dx", dx_val), "tile": hw, "steps": a.steps,
+        "dx": dx_val, "dx_m": dx_val, "ref_dx": meta.get("ref_dx", dx_val), "tile": hw, "steps": n_steps,
         "sigma": [LN.SMIN, LN.SMAX], "mid_sigma": mid_sigma, "cond_dim": meta["cond_dim"],
         "a0": meta["a0"], "beta": meta["beta"], "alpha_dx": meta.get("alpha_dx", 0.0), "y_scale": meta["y_scale"],
-        "blur_c1": meta.get("blur_c1", 0.0), "blur_c2": meta.get("blur_c2", 0.0),
+        "blur_c1": 0.0, "blur_c2": 0.0,
         "band_cells": meta["band_cells"], "hp_cells": meta["hp_cells"],
+        "margin": meta.get("margin", 16), "bare_earth_c30": meta.get("bare_earth_c30", True),
         "s_floor": meta.get("s_floor", meta.get("s_floor_slope", 0.05)),
         "s_floor_slope": meta.get("s_floor_slope", 0.005),
         "skel_mult": meta.get("skel_mult", 30.0), "hp_mult": meta.get("hp_mult", 3.0), "drain_div": meta.get("drain_div", 4.0),
@@ -395,8 +427,11 @@ def main():
         "families": meta["families"], "zero_worldclim": True,
         "mlx_parity_rms_rel": round(rms_rel, 6), "ane": ane_info, "onnx": onnx_info,
     }
+    for k_am in ("amount_mean", "amount_mean_lid", "amount_mean_cop", "amount_mean_2m", "amount_mean_1m", "amount_mean_05m", "per_scale_y_std"):
+        if k_am in meta:
+            info[k_am] = meta[k_am]
     (out / "level.json").write_text(json.dumps(info, indent=1) + "\n")
-    print(json.dumps({"exported": str(out), "tile": hw, "steps": a.steps}), flush=True)
+    print(json.dumps({"exported": str(out), "tile": hw, "steps": n_steps}), flush=True)
 
 
 if __name__ == "__main__":

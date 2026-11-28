@@ -216,9 +216,10 @@ At every `10,000`-step milestone:
    - Both standalone per-biome exams AND full end-to-end 5-stage chained cascades (`World Builder → Mid-Scale → 30 m → 7.5 m → 2 m → 0.5 m`) must earn a **Google Gemini Pro (`Model="pro"`) PASS** before export.
 4. **Production Export & Final Untouched Test:**
    - Export all 5 verified models via `stage_g/g1_export.py`, `stage_g/g2_export.py`, and `stage_f/level_export.py` to:
-     - **Core ML (`.mlpackage`)** verified at **100% Apple Neural Engine (`0` off-ANE ops)**
-     - **Dynamic-batch ONNX (`.onnx`)** verified numerically against PyTorch
-   - Run the **ONCE-ONLY untouched `test` splits** for World Builder and Mid-Scale (+ 1,000 km hydrology check).
+     - **Compiled Core ML (`.mlmodelc`)** verified at **100% Apple Neural Engine (`0` off-ANE ops)** and finite FP16 parity (`rel_rms < 0.05`) on both Step 1 and Step 2
+     - **Dynamic-batch ONNX (`.onnx`)** verified numerically against PyTorch at **both `B=1` and `B=4`** (`rel_rms < 1e-3`)
+     - Runtime `level.json` preserving all `amount_mean*` keys and enforcing `blur_c1 = blur_c2 = 0.0` (zero-oracle parity)
+   - Run the **ONCE-ONLY untouched `test` splits** for World Builder (`exam960.py --split test --hydro-1000km`) and Mid-Scale (`exam240.py --split test`).
    - Render final 5-stage showcase + blind A/B sheets (keys strictly in separate `*_key.txt` files).
 
 ---

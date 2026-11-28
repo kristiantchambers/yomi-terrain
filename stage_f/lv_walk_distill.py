@@ -430,7 +430,7 @@ def main():
             print(f"[Phase B walk] using Phase A ECT anchor for on-policy Pass-1 rollouts (prob={a.pass1_prob})", flush=True)
         torch.save(eval_ema.net.state_dict(), out / "student-ect.pt")
         if EW.FIX.exists() and not a.dry_run:
-            rec, grounds_ect = EW.evaluate_model(eval_ema.net, meta, dev, steps=1, quick=a.exam_quick, amp=a.amp, return_grounds=True)
+            rec, grounds_ect = EW.evaluate_model(eval_ema.net, meta, dev, steps=1, quick=a.exam_quick, amp=False, return_grounds=True)
             sc = exam_walk_score(rec)
             rec["score"] = sc
             (out / "exam-ect-1step.json").write_text(json.dumps(rec, indent=1) + "\n")
@@ -556,7 +556,7 @@ def main():
             pushed = [ck, meta_f, sp, out / "ema.pt"]
             if EW.FIX.exists():
                 t_e = time.time()
-                rec, grounds_g = EW.evaluate_model(eval_ema.net, meta, dev, steps=1, quick=a.exam_quick, amp=a.amp, return_grounds=True)
+                rec, grounds_g = EW.evaluate_model(eval_ema.net, meta, dev, steps=1, quick=a.exam_quick, amp=False, return_grounds=True)
                 sc = exam_walk_score(rec)
                 rec["g_step"] = dmd_done
                 rec["score"] = sc

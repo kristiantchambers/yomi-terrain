@@ -159,7 +159,7 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, s
     t0 = time.time()
     rep, vis, bvis = EX.evaluate_model(
         "g2", g2_net=net.eval(), g2_dev=dev, g2_scale_meta=scale_meta, g2_steps=student_steps,
-        g2_guide=1.0, amp=amp, fixture_path=fixture_path, skip_lv30=True, return_buyer_vis=True,
+        g2_guide=1.0, amp=False, fixture_path=fixture_path, skip_lv30=True, return_buyer_vis=True,
         split=split,
     )
     if sheet_path is not None:

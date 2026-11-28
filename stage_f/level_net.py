@@ -67,17 +67,28 @@ class BottleneckAttn(nn.Module):
             self.proj.weight.mul_(0.1)
         nn.init.zeros_(self.proj.bias)
         self.ane_mode = False
+        self.onnx_mode = False
 
     def forward(self, x):
-        B, C, H, W = int(x.shape[0]), int(x.shape[1]), int(x.shape[2]), int(x.shape[3])
         q, k, v = self.qkv(self.norm(x)).chunk(3, dim=1)
-        if self.ane_mode:
+        if self.onnx_mode:
+            # Keep batch dimension symbolic (never int(x.shape[0])) so ONNX exports support dynamic batch B >= 1!
+            B = x.shape[0]
+            C, H, W = x.shape[1], x.shape[2], x.shape[3]
+            q = q.reshape(B, self.heads, self.dh, -1).transpose(-2, -1)
+            k = k.reshape(B, self.heads, self.dh, -1).transpose(-2, -1)
+            v = v.reshape(B, self.heads, self.dh, -1).transpose(-2, -1)
+            attn = F.softmax(torch.matmul(q * self.scale, k.transpose(-2, -1)), dim=-1)
+            out = torch.matmul(attn, v).transpose(-2, -1).reshape(B, C, H, W)
+        elif self.ane_mode:
+            B, C, H, W = int(x.shape[0]), int(x.shape[1]), int(x.shape[2]), int(x.shape[3])
             q = q.reshape(B, self.heads, self.dh, H * W)
             k = k.reshape(B, self.heads, self.dh, H * W)
             v = v.reshape(B, self.heads, self.dh, H * W)
             attn = F.softmax(torch.einsum("bhcn,bhcm->bhnm", q * self.scale, k), dim=-1)
             out = torch.einsum("bhcm,bhnm->bhcn", v, attn).reshape(B, C, H, W)
         else:
+            B, C, H, W = int(x.shape[0]), int(x.shape[1]), int(x.shape[2]), int(x.shape[3])
             q = q.reshape(B, self.heads, self.dh, H * W).transpose(-2, -1)
             k = k.reshape(B, self.heads, self.dh, H * W).transpose(-2, -1)
             v = v.reshape(B, self.heads, self.dh, H * W).transpose(-2, -1)
@@ -177,6 +188,11 @@ class LevelUNet(nn.Module):
         for m in self.modules():
             if isinstance(m, BottleneckAttn):
                 m.ane_mode = enabled
+
+    def set_onnx_mode(self, enabled=True):
+        for m in self.modules():
+            if isinstance(m, BottleneckAttn):
+                m.onnx_mode = enabled
 
     def embed(self, t, cond_vec):
         h2 = self.td // 2

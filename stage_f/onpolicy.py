@@ -289,7 +289,8 @@ def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
     skel_hp = (hp_w / float(lv30_meta["hp_div"])).clamp(-30.0, 30.0)
     lsc = (torch.log(sc_w) / 3.0).clamp(-4.0, 4.0)
     zeros = torch.zeros_like(skel0)
-    csp = torch.nan_to_num(torch.stack([skel0, skel_hp, lsc, zeros, zeros, zeros, zeros], dim=1), nan=0.0)
+    wc = I30.water_coast_mask_t(s240_64 + c30_m)
+    csp = torch.nan_to_num(torch.stack([skel0, skel_hp, lsc, zeros, zeros, zeros, wc], dim=1), nan=0.0)
     cv = torch.zeros((B, int(lv30_meta["cond_dim"])), device=dev, dtype=torch.float32)
     # Request sharp bare-earth LiDAR style (is_lidar=1, is_lidar_told=1)
     cv[:, 26] = 1.0
@@ -298,7 +299,12 @@ def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
     z = torch.randn((B, 1, I30.WIN, I30.WIN), generator=gen).to(dev, non_blocking=True)
     s_max = torch.full((B,), LN.SMAX, device=dev)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
-        y = LN.denoise(lv30_net, z * LN.SMAX, s_max, csp, cv).float()[:, 0]
+        y = LN.denoise(lv30_net, z * LN.SMAX, s_max, csp, cv).float()
+        if int(lv30_meta.get("student_steps", 1)) >= 2:
+            smid = float(lv30_meta.get("mid_sigma", 1.8))
+            z2 = torch.randn((B, 1, I30.WIN, I30.WIN), generator=gen).to(dev, non_blocking=True)
+            y = LN.denoise(lv30_net, y + z2 * smid, torch.full((B,), smid, device=dev), csp, cv).float()
+    y = y[:, 0]
     g30 = sk_w + y * sc_w * float(lv30_meta["y_scale"])                             # [B, 256, 256] @ 30 m
     c30_syn = g30[:, 80:176, 80:176]                                                # exact [B, 96, 96] center!
     c30_syn = c30_syn + (c30_m - c30_syn.mean((-2, -1), keepdim=True))

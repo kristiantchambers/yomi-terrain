@@ -41,7 +41,7 @@ def _eval_g1_student(student_net: nn.Module, dev: torch.device, fixture_path: Pa
     import exam960 as EX1
     rep, _, _ = EX1.evaluate_g1(
         student_net.eval(), dev, fixture_path, scale_meta,
-        steps=student_steps, sigma_mid=sigma_mid, guide=1.0, amp=amp, sheet_path=sheet_path, split="val",
+        steps=student_steps, sigma_mid=sigma_mid, guide=1.0, amp=False, sheet_path=sheet_path, split="val",
     )
     return rep
 
@@ -84,7 +84,8 @@ def distill(args):
 
     ds = P1.G1ShardDataset(Path(args.pack), v2_channels=v2_ch)
     n_val = min(64, max(8, ds.n // 50)) if not args.dry_run else min(8, ds.n // 4)
-    train_idx = np.arange(n_val, ds.n)
+    val_idx = set(np.linspace(0, max(0, ds.n - 1), n_val, dtype=int).tolist())
+    train_idx = np.array([i for i in range(ds.n) if i not in val_idx], dtype=np.int64)
     workers = args.workers if args.workers >= 0 else (0 if sys.platform == "darwin" else max(4, min(12, (os.cpu_count() or 8) - 2)))
     ds.ensure_sharp_area_cache(workers=(max(1, min(os.cpu_count() or 4, 48)) if not args.dry_run else 1))
     guide_net = None
@@ -189,7 +190,7 @@ def distill(args):
         print(f"\n=== G1 Phase A (Heun ECT): {ect_done} -> {args.ect_steps} (bs={args.bs_ect}) ===", flush=True)
         gen = torch.Generator(device="cpu").manual_seed(args.seed + 202 + ect_done)
         stream = T1._make_g1_raw_stream(ds, train_idx, args.bs_ect, seed=args.seed + 303 + ect_done,
-                                        workers=workers, family_share=0.55, sketch_prob=args.sketch_prob)
+                                        workers=workers, family_share=0.65, sketch_prob=args.sketch_prob)
         losses = []
         while ect_done < args.ect_steps:
             if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
@@ -204,7 +205,11 @@ def distill(args):
             with torch.no_grad():
                 u = torch.rand(bs, generator=gen).to(dev)
                 sigma = torch.exp(math.log(0.05) + u * (math.log(N.SMAX) - math.log(0.05)))
-                sigma[:max(1, bs // 2)] = N.SMAX
+                n_max = max(1, bs // 2)
+                sigma[:n_max] = N.SMAX
+                if args.student_steps >= 2 and bs >= 4:
+                    n_mid = max(1, bs // 4)
+                    sigma[n_max:n_max + n_mid] = float(args.sigma_mid)
                 r_sig = (sigma * ratio).clamp(min=N.SMIN)
                 x_t = y + sigma.view(bs, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev)
                 d1 = D2._teacher_denoise(run_t, run_guide, x_t, sigma, csp, cv, args.teacher_guide, args.teacher_apg_eta, args.amp, dev)
@@ -256,7 +261,7 @@ def distill(args):
             anchor_net.load_state_dict(student_ema.state_dict())
             T2._atomic_save({"ema": student_ema.state_dict(), "ect_step": ect_done, "meta": meta}, ect_path)
             if fixture_path is not None and fixture_path.is_file():
-                ev = _eval_g1_student(student_ema, dev, fixture_path, scale_meta, args.student_steps, args.amp, out_dir / "eval_ect.jpg")
+                ev = _eval_g1_student(student_ema, dev, fixture_path, scale_meta, args.student_steps, False, out_dir / "eval_ect.jpg", sigma_mid=args.sigma_mid)
                 with open(out_dir / "eval_distill.jsonl", "a") as f:
                     f.write(json.dumps({"phase": "ect", "step": ect_done, **ev}) + "\n")
                 print(f"[G1 EVAL ECT] {json.dumps(ev)}", flush=True)
@@ -321,8 +326,8 @@ def distill(args):
             fmid_r_dm = fr_dm[-1].detach().float()
             fmid_f_dm = f_dm_feats[-1].detach().float()
             h_gen_det = G1.decode_target_t(x_gen_det, b["sk"], b["sc"], scale_meta)
-            dg_r = dem_disc.dem_features(b["h"], b["sea"]).detach()
-            dg_f = dem_disc.dem_features(h_gen_det, b["sea"]).detach()
+            dg_r = dem_disc.dem_features(b["h"], b["sea"], ref_m=20.0).detach()
+            dg_f = dem_disc.dem_features(h_gen_det, b["sea"], ref_m=20.0).detach()
 
         l_r3 = O.r3gan_d_loss(disc_head, fr, ff, gamma_r12=0.5, eps_std=0.05)
         l_dem = O.r3gan_d_loss(lambda xs: dem_disc(xs[0]), [dg_r], [dg_f], gamma_r12=0.5, eps_std=0.05)
@@ -391,13 +396,13 @@ def distill(args):
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
                 _, fr_g = N.denoise_g2(fake_net, y + s_g.view(bs, 1, 1, 1) * zg, s_g, csp, cv, return_feats=True)
             lr_g = [l.detach() for l in disc_head([f.float() for f in fr_g])]
-            lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(b["h"], b["sea"]))]
+            lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(b["h"], b["sea"], ref_m=20.0))]
 
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
             _, fg_g = N.denoise_g2(fake_net, x_gen + s_g.view(bs, 1, 1, 1) * zg, s_g, csp, cv, return_feats=True)
         lf_g = disc_head([f.float() for f in fg_g])
         h_gen = G1.decode_target_t(x_gen, b["sk"], b["sc"], scale_meta)
-        lf_dem = dem_disc(dem_disc.dem_features(h_gen, b["sea"]))
+        lf_dem = dem_disc(dem_disc.dem_features(h_gen, b["sea"], ref_m=20.0))
         loss_gan = O.r3gan_g_loss(lr_g, lf_g) + 1.0 * O.r3gan_g_loss(lr_dem, lf_dem)
 
         with torch.no_grad():
@@ -471,7 +476,7 @@ def distill(args):
             for v in hist.values(): v.clear()
 
         if args.eval_every > 0 and fixture_path is not None and fixture_path.is_file() and (g_done % args.eval_every == 0 or g_done == args.g_steps):
-            ev = _eval_g1_student(student_ema, dev, fixture_path, scale_meta, args.student_steps, args.amp, out_dir / f"eval_g{g_done:04d}.jpg")
+            ev = _eval_g1_student(student_ema, dev, fixture_path, scale_meta, args.student_steps, False, out_dir / f"eval_g{g_done:04d}.jpg", sigma_mid=args.sigma_mid)
             with open(out_dir / "eval_distill.jsonl", "a") as f:
                 f.write(json.dumps({"phase": "phase_b", "g_step": g_done, **ev}) + "\n")
             print(f"[G1 EVAL g={g_done}] {json.dumps(ev)}", flush=True)
