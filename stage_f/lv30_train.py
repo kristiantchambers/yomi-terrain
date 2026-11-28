@@ -291,7 +291,7 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
                 do_bl_c = do_soft_c & (u_k_c < 0.55)
                 do_at_c = do_soft_c & (u_k_c >= 0.55)
                 if bool(do_bl_c.any()):
-                    buckets = (0.28, 0.36, 0.44)
+                    buckets = (0.32, 0.40, 0.48)
                     b_idx_c = torch.randint(0, len(buckets), (B,), generator=gen)
                     for bi, sig in enumerate(buckets):
                         sel_c = do_bl_c & (b_idx_c == bi)
