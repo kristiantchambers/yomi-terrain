@@ -43,7 +43,7 @@ from train_util import PowerEma, batch_stream, cuda_speed, device, sample_split_
 
 EMAS = (0.05, 0.10)
 P_MEAN, P_STD = math.log(1.5), 1.4
-BLUR_BUCKETS = (0.12, 0.20, 0.28, 0.35)
+BLUR_BUCKETS = (0.10, 0.16, 0.22, 0.28)
 
 
 class PacksWalk:
@@ -396,13 +396,12 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
             ar_in[idx_p1_g] = torch.from_numpy(ar_syn).to(dev, non_blocking=True)
             is_syn_c = do_p1_c
 
-    # Realistic two-sided Pass-1 coarse degradation (0.33 on dx<0.75 for 2-pass cascade, blur_prob on 1m/2m):
-    # - 60% soft / HP-attenuated Pass-1 (fixes casc_canyon / karst / volcanic collapse)
-    # - 40% mild chattery Pass-1 (guards casc_glacial without cliff-edge ringing)
-    # CRITICAL: blur_s is NEVER passed into scale_rel_t (eliminates train/test oracle leak!).
+    # Mild two-sided Pass-1 coarse degradation (0.18 on dx<0.75 for 2-pass cascade, blur_prob=0.10 on 1m/2m):
+    # Heavy synthetic blur/chatter without a blur_s oracle makes Pass 2 fight itself (chatter on casc_glacial + soft w05_canyon);
+    # true 2-pass cascade alignment is finished in lv_walk_distill.py Phase B with frozen on-policy --pass1-ckpt.
     if blur_prob > 0.0:
         u_b_c = torch.rand(B, generator=gen)
-        p_deg_c = torch.where(dx_cpu < 0.75, torch.full_like(dx_cpu, max(float(blur_prob), 0.33)),
+        p_deg_c = torch.where(dx_cpu < 0.75, torch.full_like(dx_cpu, max(float(blur_prob), 0.18)),
                               torch.full_like(dx_cpu, float(blur_prob)))
         do_deg_c = (u_b_c < p_deg_c) & (~is_syn_c)
         if bool(do_deg_c.any()):
@@ -432,8 +431,8 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
                 c_sub = c_c[sel_ch]
                 hp_c = c_sub - I.gauss_t(c_sub, 0.8)
                 rms_c = torch.sqrt((hp_c ** 2).mean((-2, -1), keepdim=True).clamp(min=0.0025))
-                alpha = (0.07 + 0.13 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
-                eps = (0.025 + 0.055 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                alpha = (0.04 + 0.06 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                eps = (0.01 + 0.02 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
                 c_b[sel_ch] = c_sub + alpha * hp_c + eps * rms_c * torch.randn_like(c_sub)
 
     u4_pad = I.up4_t(c_b)
