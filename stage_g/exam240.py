@@ -1022,9 +1022,11 @@ def _score_buyer_single(drawn: np.ndarray) -> dict:
 
 
 def _make_g2_drawer(net, dev: torch.device, scale_meta: dict | None = None, steps: int = 1,
-                    guide: float = 1.0, guide_net=None, apg_eta: float = 1.0, amp: bool = False):
+                    guide: float = 1.0, guide_net=None, apg_eta: float = 1.0, amp: bool = False,
+                    sigma_mid: float | None = None):
     import g2_net as N
     sm = {**G.DEFAULT_SCALE_META, **(scale_meta or {})}
+    s_mid = N.SIGMA_MID_2STEP if sigma_mid is None else float(sigma_mid)
 
     def draw_padded(pm_c: np.ndarray, sea_c: np.ndarray, out_n: int = 256,
                     crop_c0: int | None = None, seed: int = 11, fam_idx: int = -1,
@@ -1064,7 +1066,7 @@ def _make_g2_drawer(net, dev: torch.device, scale_meta: dict | None = None, step
         z = torch.from_numpy(G.world_noise(seed, i0_world, i0_world, out_n, out_n, G.OUT_CH))[None].to(dev)
         z2 = torch.from_numpy(G.world_noise(seed + 1000003, i0_world, i0_world, out_n, out_n, G.OUT_CH))[None].to(dev)
         y = N.sample_g2(net, csp, cv, steps=steps, noise=z, noise_mid=z2, seed=seed, guide=guide, guide_net=guide_net,
-                        apg_eta=apg_eta, amp=amp)[0].cpu().numpy()
+                        apg_eta=apg_eta, sigma_mid=s_mid, amp=amp)[0].cpu().numpy()
         return G.decode_target_np(
             y,
             sk_f[local_i0:local_i0 + out_n, local_i0:local_i0 + out_n],
@@ -1081,7 +1083,7 @@ def _make_g2_drawer(net, dev: torch.device, scale_meta: dict | None = None, step
         ))[None].to(dev)
         zm = torch.from_numpy(z_mid_t)[None].to(dev) if z_mid_t is not None else None
         y = N.sample_g2(net, csp, cv, steps=steps, noise=torch.from_numpy(z_t)[None].to(dev), noise_mid=zm,
-                        seed=seed, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)[0].cpu().numpy()
+                        seed=seed, guide=guide, guide_net=guide_net, apg_eta=apg_eta, sigma_mid=s_mid, amp=amp)[0].cpu().numpy()
         return G.decode_target_np(y, sk_t, sc_t, scale_meta=sm)
 
     return draw_padded, draw_tile_fn
@@ -1093,7 +1095,8 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
                    g2_scale_meta: dict | None = None, g2_steps: int = 1,
                    g2_guide: float = 1.0, g2_guide_net=None, g2_apg_eta: float = 1.0, amp: bool = False,
                    fixture_path: Path | str = FIX_PATH, skip_lv30: bool = False,
-                   return_buyer_vis: bool = False, split: str = "all"):
+                   return_buyer_vis: bool = False, split: str = "all",
+                   g2_sigma_mid: float | None = None):
     z = np.load(fixture_path, allow_pickle=True)
     all_metas = json.loads(str(z["meta"].item()))
     has_splits = any("split" in m for m in all_metas)
@@ -1111,6 +1114,7 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
         g2_draw_pad, g2_draw_tile = _make_g2_drawer(
             g2_net, g2_dev, scale_meta=g2_scale_meta, steps=g2_steps,
             guide=g2_guide, guide_net=g2_guide_net, apg_eta=g2_apg_eta, amp=amp,
+            sigma_mid=g2_sigma_mid,
         )
 
     scores_le60, scores_le60_nk, scores_gt60, scores_lid, scores_coast = [], [], [], [], []
@@ -1234,9 +1238,10 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
                 lake_240=slk384, lake_keep=(1.0 if slk384 is not None else 0.0),
             )
             fi_alps = G.FAMILIES.index("glacial")
+            s_mid = N.SIGMA_MID_2STEP if g2_sigma_mid is None else float(g2_sigma_mid)
             if g2_steps == 2 and g2_guide == 1.0 and g2_guide_net is None:
-                fwd_f = N.tile_stitch_g2_2step(g2_net, g2_dev, sk384, sc384, csp384, g2_scale_meta, seed=77, fam_idx=fi_alps, reverse_order=False, amp=amp)
-                rev_f = N.tile_stitch_g2_2step(g2_net, g2_dev, sk384, sc384, csp384, g2_scale_meta, seed=77, fam_idx=fi_alps, reverse_order=True, amp=amp)
+                fwd_f = N.tile_stitch_g2_2step(g2_net, g2_dev, sk384, sc384, csp384, g2_scale_meta, seed=77, fam_idx=fi_alps, sigma_mid=s_mid, reverse_order=False, amp=amp)
+                rev_f = N.tile_stitch_g2_2step(g2_net, g2_dev, sk384, sc384, csp384, g2_scale_meta, seed=77, fam_idx=fi_alps, sigma_mid=s_mid, reverse_order=True, amp=amp)
             else:
                 fwd_f = N.tile_stitch_g2(g2_draw_tile, sk384, sc384, csp384, seed=77, fam_idx=fi_alps, reverse_order=False)
                 rev_f = N.tile_stitch_g2(g2_draw_tile, sk384, sc384, csp384, seed=77, fam_idx=fi_alps, reverse_order=True)
@@ -1260,9 +1265,12 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
         }
         if mode == "g2":
             # Self-normalising shifted-lattice probe (neutral = 1.000) + blend-strip overlap correlation rho
+            def _z2(r0, c0):
+                return G.world_noise(77 + 1000003, r0, c0, G.WIN, G.WIN, G.OUT_CH) if g2_steps == 2 else None
             z_b = G.world_noise(77, 64, 64, G.WIN, G.WIN, G.OUT_CH)
             tile_b = np.asarray(
-                g2_draw_tile(sk384[64:320, 64:320], sc384[64:320, 64:320], csp384[:, 64:320, 64:320], z_b, fam_idx=fi_alps),
+                g2_draw_tile(sk384[64:320, 64:320], sc384[64:320, 64:320], csp384[:, 64:320, 64:320], z_b,
+                             fam_idx=fi_alps, z_mid_t=_z2(64, 64)),
                 dtype=np.float64,
             )
             # Compare identical canvas region [120:264, 120:264] (= fwd[64:208, 64:208] = tile_b[56:200, 56:200])
@@ -1281,11 +1289,11 @@ def evaluate_model(mode: str, g2_net=None, g2_dev: torch.device | None = None,
                 u = u - u.mean(); v = v - v.mean()
                 return float((u * v).sum() / math.sqrt(max(float((u * u).sum() * (v * v).sum()), 1e-18)))
             t00 = np.asarray(g2_draw_tile(sk384[0:256, 0:256], sc384[0:256, 0:256], csp384[:, 0:256, 0:256],
-                                          G.world_noise(77, 0, 0, G.WIN, G.WIN, G.OUT_CH), fam_idx=fi_alps), dtype=np.float64)
+                                          G.world_noise(77, 0, 0, G.WIN, G.WIN, G.OUT_CH), fam_idx=fi_alps, z_mid_t=_z2(0, 0)), dtype=np.float64)
             t10 = np.asarray(g2_draw_tile(sk384[128:384, 0:256], sc384[128:384, 0:256], csp384[:, 128:384, 0:256],
-                                          G.world_noise(77, 128, 0, G.WIN, G.WIN, G.OUT_CH), fam_idx=fi_alps), dtype=np.float64)
+                                          G.world_noise(77, 128, 0, G.WIN, G.WIN, G.OUT_CH), fam_idx=fi_alps, z_mid_t=_z2(128, 0)), dtype=np.float64)
             t01 = np.asarray(g2_draw_tile(sk384[0:256, 128:384], sc384[0:256, 128:384], csp384[:, 0:256, 128:384],
-                                          G.world_noise(77, 0, 128, G.WIN, G.WIN, G.OUT_CH), fam_idx=fi_alps), dtype=np.float64)
+                                          G.world_noise(77, 0, 128, G.WIN, G.WIN, G.OUT_CH), fam_idx=fi_alps, z_mid_t=_z2(0, 128)), dtype=np.float64)
             h00, h10, h01 = _hp25(t00), _hp25(t10), _hp25(t01)
             rho_v = _corr2(h00[184:200, 56:200], h10[56:72, 56:200])
             rho_h = _corr2(h00[56:200, 184:200], h01[56:200, 56:72])
@@ -1636,6 +1644,7 @@ def main():
     ap.add_argument("--g2-ckpt", default="")
     ap.add_argument("--g2-guide-ckpt", default="")
     ap.add_argument("--g2-steps", type=int, default=1)
+    ap.add_argument("--g2-sigma-mid", type=float, default=None)
     ap.add_argument("--g2-guide", type=float, default=1.0)
     ap.add_argument("--g2-apg-eta", type=float, default=1.0)
     ap.add_argument("--amp", action="store_true")
@@ -1653,12 +1662,13 @@ def main():
         dev = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
         net, info = N.load_g2_from_ckpt(a.g2_ckpt, dev)
         sm = N.extract_scale_meta(info["meta"])
+        s_mid = a.g2_sigma_mid if a.g2_sigma_mid is not None else info["meta"].get("sigma_mid")
         gnet = N.load_g2_from_ckpt(a.g2_guide_ckpt, dev)[0] if a.g2_guide_ckpt else None
         rep, vis, bvis = evaluate_model(
             "g2", g2_net=net, g2_dev=dev, g2_scale_meta=sm, g2_steps=a.g2_steps,
             g2_guide=a.g2_guide, g2_guide_net=gnet, g2_apg_eta=a.g2_apg_eta,
             amp=a.amp, fixture_path=a.fixture, skip_lv30=a.skip_lv30,
-            return_buyer_vis=True, split=a.split,
+            return_buyer_vis=True, split=a.split, g2_sigma_mid=s_mid,
         )
         if a.sheet:
             render_g2_sheet(a.fixture, vis, bvis, a.sheet, title=f"G2 s={a.g2_steps} ({a.split})")

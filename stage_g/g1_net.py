@@ -231,6 +231,7 @@ def synthesize_g1_tiled(
             z2_t = torch.from_numpy(G.world_noise(seed + 1000003, 0, 0, G1.WIN, G1.WIN, G1.OUT_CH))[None].to(dev)
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
                 x0_1 = N.denoise_g2(net, z_t * SMAX, sig1, csp_t, cv_t).float()
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and float(sigma_mid) >= 0.25 and dev.type in ("cuda", "cpu")):
                 y = N.denoise_g2(net, x0_1 + float(sigma_mid) * z2_t, sig2, csp_t, cv_t).float()
         else:
             y = N.sample_g2(net, csp_t, cv_t, steps=steps, noise=z_t, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)
@@ -270,7 +271,7 @@ def synthesize_g1_tiled(
             csp_t = torch.from_numpy(csp_pad[:, pr0:pr0 + G1.WIN, pc0:pc0 + G1.WIN])[None].to(dev)
             z2 = G.world_noise(seed + 1000003, r0, c0, G1.WIN, G1.WIN, G1.OUT_CH)
             x_mid = torch.from_numpy(x0_canvas[:, r0:r0 + G1.WIN, c0:c0 + G1.WIN] + float(sigma_mid) * z2)[None].to(dev)
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and float(sigma_mid) >= 0.25 and dev.type in ("cuda", "cpu")):
                 y = N.denoise_g2(net, x_mid, sig2, csp_t, cv_t).float()[0].cpu().numpy()
             h_tile = G1.decode_target_np(
                 y, sk_pad[pr0:pr0 + G1.WIN, pc0:pc0 + G1.WIN], sc_pad[pr0:pr0 + G1.WIN, pc0:pc0 + G1.WIN], scale_meta

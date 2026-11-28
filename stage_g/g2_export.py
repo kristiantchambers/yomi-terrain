@@ -91,8 +91,10 @@ class BakedG2Step(torch.nn.Module):
 
 
 def _real_earth_parity_check(mod: BakedG2Step, ml, oname: str, fixture_path: Path,
-                             scale_meta: dict | None = None) -> dict:
-    """Measure Core ML FP16 vs PyTorch FP32 parity on real held-out Alps and Grand Canyon terrain."""
+                             scale_meta: dict | None = None,
+                             step1_mod: BakedG2Step | None = None, step1_ml=None,
+                             step1_oname: str | None = None, sigma_mid: float | None = None) -> dict:
+    """Measure Core ML FP16 vs PyTorch FP32 parity on real held-out Alps and Grand Canyon terrain (Step 1 or chained Step 2)."""
     z = np.load(fixture_path, allow_pickle=True)
     metas = {m["name"]: m for m in json.loads(str(z["meta"].item()))}
     sm = {**G.DEFAULT_SCALE_META, **(scale_meta or {})}
@@ -124,10 +126,21 @@ def _real_earth_parity_check(mod: BakedG2Step, ml, oname: str, fixture_path: Pat
         else:
             cv = G.build_cond_vec_np(fi, True, 0.0, False)[None].astype(np.float32)
         noise = G.world_noise(100 + i, 96, 96, 256, 256, G.OUT_CH)
-        x_np = np.concatenate([noise, csp], axis=0)[None].astype(np.float32)
-        with torch.no_grad():
-            ref = mod(torch.from_numpy(x_np), torch.from_numpy(cv)).numpy()[0]
-        got = np.asarray(ml.predict({"x": x_np.astype(np.float16), "cond_vec": cv.astype(np.float16)})[oname], np.float32)[0]
+        if step1_mod is not None and step1_ml is not None and step1_oname is not None and sigma_mid is not None:
+            x1_np = np.concatenate([noise, csp], axis=0)[None].astype(np.float32)
+            z2 = G.world_noise(100 + i + 1000003, 96, 96, 256, 256, G.OUT_CH)
+            with torch.no_grad():
+                x0_ref = step1_mod(torch.from_numpy(x1_np), torch.from_numpy(cv)).numpy()[0]
+                x2_ref_np = np.concatenate([x0_ref + float(sigma_mid) * z2, csp], axis=0)[None].astype(np.float32)
+                ref = mod(torch.from_numpy(x2_ref_np), torch.from_numpy(cv)).numpy()[0]
+            x0_got = np.asarray(step1_ml.predict({"x": x1_np.astype(np.float16), "cond_vec": cv.astype(np.float16)})[step1_oname], np.float32)[0]
+            x2_got_np = np.concatenate([x0_got + float(sigma_mid) * z2, csp], axis=0)[None].astype(np.float32)
+            got = np.asarray(ml.predict({"x": x2_got_np.astype(np.float16), "cond_vec": cv.astype(np.float16)})[oname], np.float32)[0]
+        else:
+            x_np = np.concatenate([noise, csp], axis=0)[None].astype(np.float32)
+            with torch.no_grad():
+                ref = mod(torch.from_numpy(x_np), torch.from_numpy(cv)).numpy()[0]
+            got = np.asarray(ml.predict({"x": x_np.astype(np.float16), "cond_vec": cv.astype(np.float16)})[oname], np.float32)[0]
         rel = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
         h_ref = G.decode_target_np(ref, sk_f[i0:i0 + 256, i0:i0 + 256], sc_f[i0:i0 + 256, i0:i0 + 256], sm)
         h_got = G.decode_target_np(got, sk_f[i0:i0 + 256, i0:i0 + 256], sc_f[i0:i0 + 256, i0:i0 + 256], sm)
@@ -291,6 +304,15 @@ def export_onnx(net: torch.nn.Module, out_path: Path, opset: int = 18) -> dict:
         sess = ort.InferenceSession(str(out_path), so, providers=["CPUExecutionProvider"])
 
         g = torch.Generator().manual_seed(11)
+        x1 = torch.randn(1, net.cin, 256, 256, generator=g)
+        t1 = torch.full((1,), float(math.log(N.SMAX) / 4.0))
+        cv1 = torch.rand(1, net.cond_dim, generator=g)
+        with torch.no_grad():
+            ref1 = net(x1, t1, cv1).numpy()
+        got1 = sess.run(None, {"x": x1.numpy(), "t": t1.numpy(), "cond_vec": cv1.numpy()})[0]
+        d1 = got1 - ref1
+        rel1 = float(np.sqrt(np.mean(d1 ** 2)) / max(np.sqrt(np.mean(ref1 ** 2)), 1e-8))
+
         x256 = torch.randn(4, net.cin, 256, 256, generator=g)
         t256 = torch.full((4,), float(math.log(N.SMAX) / 4.0))
         cv256 = torch.rand(4, net.cond_dim, generator=g)
@@ -302,9 +324,9 @@ def export_onnx(net: torch.nn.Module, out_path: Path, opset: int = 18) -> dict:
             sess.run(None, feeds256)
         ts = []
         for _ in range(3):
-            t1 = time.perf_counter()
+            t1_p = time.perf_counter()
             sess.run(None, feeds256)
-            ts.append((time.perf_counter() - t1) / 4.0 * 1e3)
+            ts.append((time.perf_counter() - t1_p) / 4.0 * 1e3)
         d256 = got256 - ref256
         rel256 = float(np.sqrt(np.mean(d256 ** 2)) / max(np.sqrt(np.mean(ref256 ** 2)), 1e-8))
 
@@ -323,6 +345,8 @@ def export_onnx(net: torch.nn.Module, out_path: Path, opset: int = 18) -> dict:
         "exporter": how,
         "export_s": round(export_s, 1),
         "onnx_mb": round(out_path.stat().st_size / (1024 * 1024), 1),
+        "b1_256_max_abs": float(np.abs(d1).max()),
+        "b1_256_rel_rms": rel1,
         "b4_256_max_abs": float(np.abs(d256).max()),
         "b4_256_rel_rms": rel256,
         "b3_128_max_abs": float(np.abs(d128).max()),
@@ -369,6 +393,20 @@ def export_checkpoint(ckpt_path: Path, out_dir: Path, stem: str = "g2", hw: int 
     if steps >= 2:
         ane_s2 = export_coreml_ane(net, hw=hw, out_dir=out_dir, stem=f"{stem}_s2_ane", sigma=sigma_mid,
                                    unit_noise_input=False, quant=quant, fixture_path=None)
+        if fixture_path is not None and fixture_path.is_file() and hw == 256:
+            import coremltools as ct
+            net.set_ane_mode(True)
+            try:
+                mod1 = BakedG2Step(net.eval(), sigma=N.SMAX, unit_noise_input=True).eval()
+                mod2 = BakedG2Step(net.eval(), sigma=sigma_mid, unit_noise_input=False).eval()
+                ml1 = ct.models.CompiledMLModel(str(out_dir / f"{stem}_s1_ane.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE)
+                ml2 = ct.models.CompiledMLModel(str(out_dir / f"{stem}_s2_ane.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE)
+                ane_s2["real_earth_fp16"] = _real_earth_parity_check(
+                    mod2, ml2, ane_s2["output"], fixture_path, scale_meta=scale_meta,
+                    step1_mod=mod1, step1_ml=ml1, step1_oname=ane_s1["output"], sigma_mid=sigma_mid,
+                )
+            finally:
+                net.set_ane_mode(False)
     onnx = export_onnx(net, out_dir / f"{stem}.onnx")
     rep = {"ckpt": str(ckpt_path), "ckpt_info": ck_info, "ane_s1": ane_s1, "ane_s2": ane_s2, "onnx": onnx}
     (out_dir / f"{stem}_export_report.json").write_text(json.dumps(rep, indent=1) + "\n")
@@ -381,7 +419,11 @@ def export_checkpoint(ckpt_path: Path, out_dir: Path, stem: str = "g2", hw: int 
     if ane_s2 is not None:
         assert ane_s2["off_ane"] == 0, f"S2 ops fell off ANE: {ane_s2['off_ane_details']}"
         assert math.isfinite(ane_s2["fp16_rel_rms"]) and ane_s2["fp16_rel_rms"] < 0.05, f"S2 FP16 parity failed: {ane_s2}"
-    assert onnx["b4_256_rel_rms"] < 1e-4 and onnx["b3_128_rel_rms"] < 1e-4, "ONNX parity failed"
+        for sname, srep in (ane_s2.get("real_earth_fp16") or {}).items():
+            assert srep.get("finite", True) and srep["y_rel_rms"] < 0.05 and srep["elev_rms_m"] < 2.5 and srep.get("res_corr", 1.0) > 0.995, (
+                f"Real Earth Step-2 ANE FP16 overflow on {sname}: {srep}"
+            )
+    assert onnx["b1_256_rel_rms"] < 1e-4 and onnx["b4_256_rel_rms"] < 1e-4 and onnx["b3_128_rel_rms"] < 1e-4, "ONNX parity failed"
     for sname, srep in (ane_s1.get("real_earth_fp16") or {}).items():
         assert srep.get("finite", True) and srep["y_rel_rms"] < 0.05 and srep["elev_rms_m"] < 2.5 and srep.get("res_corr", 1.0) > 0.995, (
             f"Real Earth ANE FP16 overflow on {sname}: {srep}"

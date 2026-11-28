@@ -352,7 +352,7 @@ def evaluate_g1(
     guide: float = 1.0,
     guide_net: torch.nn.Module | None = None,
     apg_eta: float = 1.0,
-    amp: bool = True,
+    amp: bool = False,
     sheet_path: Path | None = None,
     split: str = "all",
     include_1000km_hydro: bool = False,
@@ -430,6 +430,7 @@ def evaluate_g1(
             z2_t = torch.from_numpy(G.world_noise(5001 + 1000003, r0, c0, G1.WIN, G1.WIN, G1.OUT_CH))[None].to(dev)
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
                 x0_1 = N1.N.denoise_g2(net, z_t * N1.SMAX, sig1, csp_t, cv_gl).float()
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and float(sigma_mid) >= 0.25 and dev.type in ("cuda", "cpu")):
                 y = N1.N.denoise_g2(net, x0_1 + float(sigma_mid) * z2_t, sig2, csp_t, cv_gl).float()
         else:
             y = N1.N.sample_g2(net, csp_t, cv_gl, steps=steps, noise=z_t, guide=guide, guide_net=guide_net, apg_eta=apg_eta, amp=amp)
@@ -673,6 +674,8 @@ def main():
     ap.add_argument("--fixture", default=str(FIX_PATH))
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--steps", type=int, default=1)
+    ap.add_argument("--sigma-mid", type=float, default=None)
+    ap.add_argument("--amp", action="store_true")
     ap.add_argument("--split", choices=("val", "test", "all"), default="val")
     ap.add_argument("--hydro-1000km", action="store_true")
     ap.add_argument("--sheet", default="")
@@ -685,8 +688,9 @@ def main():
         dev = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
         net, info = N1.load_g1_from_ckpt(a.ckpt, dev)
         sc = N1.extract_scale_meta(info["meta"])
+        s_mid = float(a.sigma_mid if a.sigma_mid is not None else info["meta"].get("sigma_mid", N1.SIGMA_MID_2STEP))
         rep, _, _ = evaluate_g1(
-            net, dev, Path(a.fixture), sc, steps=a.steps, split=a.split,
+            net, dev, Path(a.fixture), sc, steps=a.steps, sigma_mid=s_mid, amp=a.amp, split=a.split,
             include_1000km_hydro=a.hydro_1000km,
             sheet_path=(Path(a.sheet) if a.sheet else None),
         )

@@ -415,12 +415,13 @@ def sample_g2(net: nn.Module, cond_sp: torch.Tensor, cond_vec: torch.Tensor, ste
         sig2 = torch.full((B,), float(sigma_mid), device=dev, dtype=torch.float32)
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
             x0_1 = denoise_g2(net, noise * SMAX, sig1, cond_sp, cond_vec).float()
-            if noise_mid is None:
-                g2 = torch.Generator(device="cpu").manual_seed(int(seed) + 1000003)
-                z_m = torch.randn((B, G.OUT_CH, H, W), generator=g2).to(dev)
-            else:
-                z_m = noise_mid
-            x_mid = x0_1 + float(sigma_mid) * z_m
+        if noise_mid is None:
+            g2 = torch.Generator(device="cpu").manual_seed(int(seed) + 1000003)
+            z_m = torch.randn((B, G.OUT_CH, H, W), generator=g2).to(dev)
+        else:
+            z_m = noise_mid
+        x_mid = x0_1 + float(sigma_mid) * z_m
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and float(sigma_mid) >= 0.25 and dev.type in ("cuda", "cpu")):
             return denoise_g2(net, x_mid, sig2, cond_sp, cond_vec).float()
 
     ts = (SMAX ** (1 / 7) + torch.arange(steps, dtype=torch.float32) / (steps - 1) * (SMIN ** (1 / 7) - SMAX ** (1 / 7))) ** 7
@@ -553,7 +554,7 @@ def tile_stitch_g2_2step(
         csp = torch.from_numpy(full_csp[:, r0:r0 + G.WIN, c0:c0 + G.WIN])[None].to(dev)
         z2 = G.world_noise(seed + 1000003, r0, c0, G.WIN, G.WIN, G.OUT_CH)
         x_mid = torch.from_numpy(x0_canvas[:, r0:r0 + G.WIN, c0:c0 + G.WIN] + float(sigma_mid) * z2)[None].to(dev)
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type in ("cuda", "cpu")):
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and float(sigma_mid) >= 0.25 and dev.type in ("cuda", "cpu")):
             x0_2 = denoise_g2(net, x_mid, sig2, csp, cv).float()[0].cpu().numpy()
         tile_h = G.decode_target_np(x0_2, sk, sc, scale_meta=scale_meta)
         core = tile_h[G.HALO:G.WIN - G.HALO, G.HALO:G.WIN - G.HALO]

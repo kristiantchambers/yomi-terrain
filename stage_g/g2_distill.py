@@ -88,6 +88,108 @@ def sync_async(out_dir: Path, sync_dir: str | Path | None, names: tuple[str, ...
     HFS.sync_files_target(out_dir, str(sync_dir) if sync_dir else None, names, wait=wait)
 
 
+def sample_distill_sigma_g(
+    bs: int, s_lo: float, s_hi: float, dev: torch.device, gen: torch.Generator,
+    n_fp32: int | None = None, split_cut: float = 0.25,
+) -> tuple[torch.Tensor, int]:
+    """Static-shape stratified log-uniform sigma: [:n_fp32] in [s_lo, split_cut) (FP32), [n_fp32:] in [split_cut, s_hi] (bf16)."""
+    if s_lo >= split_cut or s_hi <= split_cut:
+        u = torch.rand(bs, generator=gen).to(dev)
+        sig = torch.exp(math.log(s_lo) + u * (math.log(s_hi) - math.log(s_lo)))
+        return sig, (bs if s_hi <= split_cut else 0)
+    if bs <= 1:
+        u = torch.rand(1, generator=gen).to(dev)
+        sig = torch.exp(math.log(s_lo) + u * (math.log(s_hi) - math.log(s_lo)))
+        return sig, (1 if float(sig.item()) < split_cut else 0)
+    if n_fp32 is None:
+        frac = (math.log(split_cut) - math.log(s_lo)) / max(math.log(s_hi) - math.log(s_lo), 1e-6)
+        n_fp32 = max(1, min(bs - 1, int(round(bs * frac))))
+    else:
+        n_fp32 = max(0, min(bs, int(n_fp32)))
+    u = torch.rand(bs, generator=gen).to(dev)
+    sig = torch.empty(bs, device=dev, dtype=torch.float32)
+    if n_fp32 > 0:
+        sig[:n_fp32] = torch.exp(math.log(s_lo) + u[:n_fp32] * (math.log(split_cut) - math.log(s_lo)))
+    if n_fp32 < bs:
+        sig[n_fp32:] = torch.exp(math.log(split_cut) + u[n_fp32:] * (math.log(s_hi) - math.log(split_cut)))
+    return sig, n_fp32
+
+
+def _as_fp32(res, return_feats: bool):
+    if not return_feats:
+        return res.float()
+    d, f = res
+    return d.float(), [t.float() for t in f]
+
+
+def denoise_g2_split_fp32(
+    net: torch.nn.Module,
+    x: torch.Tensor,
+    sigma: torch.Tensor,
+    csp: torch.Tensor,
+    cv: torch.Tensor,
+    *,
+    amp: bool = False,
+    return_feats: bool = False,
+    n_fp32: int | None = None,
+    split_cut: float = 0.25,
+):
+    """Static-shape Split-FP32 wrapper for Stage G denoise_g2: strict FP32 below split_cut, bf16 above (always returns FP32)."""
+    use_bf16 = bool(amp and x.device.type == "cuda")
+    if not use_bf16:
+        with torch.autocast(x.device.type, enabled=False):
+            return _as_fp32(N.denoise_g2(net, x, sigma, csp, cv, return_feats=return_feats), return_feats)
+    bs = int(x.shape[0])
+    if n_fp32 is not None:
+        nf = max(0, min(bs, int(n_fp32)))
+        if nf == 0:
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=True):
+                res = N.denoise_g2(net, x, sigma, csp, cv, return_feats=return_feats)
+            return _as_fp32(res, return_feats)
+        if nf == bs:
+            with torch.autocast("cuda", enabled=False):
+                res = N.denoise_g2(net, x, sigma, csp, cv, return_feats=return_feats)
+            return _as_fp32(res, return_feats)
+        with torch.autocast("cuda", enabled=False):
+            r_lo = N.denoise_g2(net, x[:nf], sigma[:nf], csp[:nf], cv[:nf], return_feats=return_feats)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=True):
+            r_hi = N.denoise_g2(net, x[nf:], sigma[nf:], csp[nf:], cv[nf:], return_feats=return_feats)
+        if not return_feats:
+            return torch.cat([r_lo.float(), r_hi.float()], dim=0)
+        d_lo, f_lo = r_lo
+        d_hi, f_hi = r_hi
+        return (
+            torch.cat([d_lo.float(), d_hi.float()], dim=0),
+            [torch.cat([a.float(), b.float()], dim=0) for a, b in zip(f_lo, f_hi)],
+        )
+    # Dynamic exact split for eager variable-batch calls (e.g. PatchGAN on real_mask)
+    lo_idx = torch.nonzero(sigma < float(split_cut), as_tuple=False).squeeze(1)
+    hi_idx = torch.nonzero(sigma >= float(split_cut), as_tuple=False).squeeze(1)
+    if lo_idx.numel() == 0:
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=True):
+            res = N.denoise_g2(net, x, sigma, csp, cv, return_feats=return_feats)
+        return _as_fp32(res, return_feats)
+    if hi_idx.numel() == 0:
+        with torch.autocast("cuda", enabled=False):
+            res = N.denoise_g2(net, x, sigma, csp, cv, return_feats=return_feats)
+        return _as_fp32(res, return_feats)
+    with torch.autocast("cuda", enabled=False):
+        r_lo = N.denoise_g2(net, x[lo_idx], sigma[lo_idx], csp[lo_idx], cv[lo_idx], return_feats=return_feats)
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=True):
+        r_hi = N.denoise_g2(net, x[hi_idx], sigma[hi_idx], csp[hi_idx], cv[hi_idx], return_feats=return_feats)
+    inv = torch.empty(bs, dtype=torch.long, device=x.device)
+    inv[lo_idx] = torch.arange(lo_idx.numel(), device=x.device)
+    inv[hi_idx] = torch.arange(hi_idx.numel(), device=x.device) + lo_idx.numel()
+    if not return_feats:
+        return torch.cat([r_lo.float(), r_hi.float()], dim=0)[inv]
+    d_lo, f_lo = r_lo
+    d_hi, f_hi = r_hi
+    return (
+        torch.cat([d_lo.float(), d_hi.float()], dim=0)[inv],
+        [torch.cat([a.float(), b.float()], dim=0)[inv] for a, b in zip(f_lo, f_hi)],
+    )
+
+
 def _teacher_denoise(
     run_t: torch.nn.Module,
     run_guide: torch.nn.Module | None,
@@ -99,16 +201,14 @@ def _teacher_denoise(
     apg_eta: float,
     amp: bool,
     dev: torch.device,
+    n_fp32: int | None = None,
 ) -> torch.Tensor:
-    """Teacher denoiser with Guidance Interval ([0.4, 25.0]) + optional APG autoguidance."""
-    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
-        d_c = N.denoise_g2(run_t, x, sigma, csp, cv).float()
-        if guide == 1.0 or run_guide is None:
-            return d_c
-        d_u = N.denoise_g2(run_guide, x, sigma, csp, cv).float()
-    active = ((sigma >= 0.4) & (sigma <= 25.0)).view(-1, 1, 1, 1)
-    if not active.any():
+    """Teacher denoiser with Guidance Interval ([0.4, 25.0]), optional APG autoguidance, and Split-FP32 <0.25."""
+    d_c = denoise_g2_split_fp32(run_t, x, sigma, csp, cv, amp=amp, n_fp32=n_fp32).float()
+    if guide == 1.0 or run_guide is None:
         return d_c
+    active = ((sigma >= 0.4) & (sigma <= 25.0)).view(-1, 1, 1, 1)
+    d_u = denoise_g2_split_fp32(run_guide, x, sigma, csp, cv, amp=amp, n_fp32=n_fp32).float()
     d_guided = N.apply_apg(d_c, d_u, guide, apg_eta=apg_eta)
     return torch.where(active, d_guided, d_c)
 
@@ -154,13 +254,13 @@ def _exam_composite_score(rep: dict) -> float:
 
 def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, scale_meta: dict, amp: bool,
                   student_steps: int = 1, sheet_path: Path | None = None, title: str = "",
-                  split: str = "val") -> dict:
+                  split: str = "val", sigma_mid: float = N.SIGMA_MID_2STEP) -> dict:
     import exam240 as EX
     t0 = time.time()
     rep, vis, bvis = EX.evaluate_model(
         "g2", g2_net=net.eval(), g2_dev=dev, g2_scale_meta=scale_meta, g2_steps=student_steps,
         g2_guide=1.0, amp=False, fixture_path=fixture_path, skip_lv30=True, return_buyer_vis=True,
-        split=split,
+        split=split, g2_sigma_mid=sigma_mid,
     )
     if sheet_path is not None:
         EX.render_g2_sheet(fixture_path, vis, bvis, sheet_path, title=title)
@@ -238,6 +338,12 @@ def _synthesize_g1_c960_gpu(g1_net, g1_meta: dict, g1_scale: dict, c960_pad: tor
     s_max = torch.full((B,), N.SMAX, device=dev)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
         y = N.denoise_g2(g1_net, z * N.SMAX, s_max, csp, cv).float()
+    if int(g1_meta.get("student_steps", 1)) >= 2:
+        ms = float(g1_meta.get("sigma_mid", N.SIGMA_MID_2STEP))
+        z2 = torch.randn((B, 1, G1.WIN, G1.WIN), generator=gen).to(dev)
+        s_mid = torch.full((B,), ms, device=dev)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda" and ms >= 0.25):
+            y = N.denoise_g2(g1_net, y + ms * z2, s_mid, csp, cv).float()
     h960 = G1.decode_target_t(y, sk_pad[:, sl, sl], sc_pad[:, sl, sl], g1_scale)  # [B, 256, 256]
     c960_syn = h960[:, 88:168, 88:168]  # exact [B, 80, 80] center
     c960_syn = c960_syn + (c960_pad.mean((-2, -1), keepdim=True) - c960_syn.mean((-2, -1), keepdim=True))
@@ -310,16 +416,22 @@ def distill(args):
     teacher, info = N.load_g2_from_ckpt(Path(args.teacher_ckpt), dev)
     meta = dict(info["meta"])
     scale_meta = N.extract_scale_meta(meta)
+    if args.student_steps >= 2 and float(args.sigma_mid) < 0.35:
+        raise ValueError(f"--sigma-mid must be >= 0.35 for Split-FP32 parity (got {args.sigma_mid})")
     meta["student_steps"] = int(args.student_steps)
     meta["sigma_mid"] = float(args.sigma_mid)
     teacher.eval().requires_grad_(False)
     guide_net = None
-    if args.guide_ckpt and Path(args.guide_ckpt).is_file() and args.teacher_guide > 1.0:
+    if args.guide_ckpt and args.teacher_guide > 1.0:
+        if not Path(args.guide_ckpt).is_file():
+            raise FileNotFoundError(f"--guide-ckpt not found: {args.guide_ckpt}")
         guide_net, _ = N.load_g2_from_ckpt(Path(args.guide_ckpt), dev)
         guide_net.eval().requires_grad_(False)
 
     student = N.build_g2_net(meta).to(dev)
-    if args.init_student_ckpt and Path(args.init_student_ckpt).is_file():
+    if args.init_student_ckpt:
+        if not Path(args.init_student_ckpt).is_file():
+            raise FileNotFoundError(f"--init-student-ckpt not found: {args.init_student_ckpt}")
         s_init, _ = N.load_g2_from_ckpt(Path(args.init_student_ckpt), dev)
         student.load_state_dict(s_init.state_dict())
         del s_init
@@ -331,7 +443,9 @@ def distill(args):
     anchor_net = copy.deepcopy(student).eval().requires_grad_(False)
 
     g1_sync_net, g1_sync_meta, g1_sync_scale = None, None, None
-    if args.g1_sync_ckpt and Path(args.g1_sync_ckpt).is_file() and args.g1_sync_prob > 0.0:
+    if args.g1_sync_ckpt and args.g1_sync_prob > 0.0:
+        if not Path(args.g1_sync_ckpt).is_file():
+            raise FileNotFoundError(f"--g1-sync-ckpt not found: {args.g1_sync_ckpt}")
         import g1_net as N1
         g1_sync_net, g1_info = N1.load_g1_from_ckpt(Path(args.g1_sync_ckpt), dev)
         g1_sync_meta = g1_info["meta"]
@@ -434,6 +548,7 @@ def distill(args):
         stream = _make_raw_stream(ds, train_idx, args.bs_ect, seed=args.seed + 303 + ect_done,
                                   workers=workers, family_share=args.family_share, blur_prob=args.blur_prob)
         losses = []
+        nan_streak = 0
 
         while ect_done < args.ect_steps:
             if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
@@ -449,37 +564,46 @@ def distill(args):
             q_step = 0.25 * (0.20 ** prog)
             ratio = 1.0 - q_step
             with torch.no_grad():
-                u = torch.rand(bs, generator=gen).to(dev)
-                sigma = torch.exp(math.log(0.05) + u * (math.log(N.SMAX) - math.log(0.05)))
-                n_max = max(1, bs // 2)
-                sigma[:n_max] = N.SMAX
-                if args.student_steps >= 2 and bs >= 4:
-                    n_mid = max(1, bs // 4)
-                    sigma[n_max:n_max + n_mid] = float(args.sigma_mid)
+                n_lo = max(1, bs // 8)
+                sigma, nf_ect = sample_distill_sigma_g(bs, 0.05, N.SMAX, dev, gen, n_fp32=n_lo, split_cut=0.35)
+                n_max = max(1, (bs - nf_ect) // 2)
+                sigma[nf_ect:nf_ect + n_max] = N.SMAX
+                if args.student_steps >= 2 and (bs - nf_ect - n_max) >= 1:
+                    n_mid = max(1, (bs - nf_ect) // 4)
+                    sigma[nf_ect + n_max:min(bs, nf_ect + n_max + n_mid)] = float(args.sigma_mid)
                 r_sig = (sigma * ratio).clamp(min=N.SMIN)
                 x_t = y + sigma.view(bs, 1, 1, 1) * torch.randn(y.shape, generator=gen).to(dev)
-                d1 = _teacher_denoise(run_t, run_guide, x_t, sigma, csp, cv, args.teacher_guide, args.teacher_apg_eta, args.amp, dev)
+                d1 = _teacher_denoise(run_t, run_guide, x_t, sigma, csp, cv, args.teacher_guide, args.teacher_apg_eta, args.amp, dev, n_fp32=nf_ect)
                 v1 = (x_t - d1) / sigma.view(bs, 1, 1, 1)
                 x_eu = x_t + (r_sig - sigma).view(bs, 1, 1, 1) * v1
-                d2 = _teacher_denoise(run_t, run_guide, x_eu, r_sig, csp, cv, args.teacher_guide, args.teacher_apg_eta, args.amp, dev)
+                d2 = _teacher_denoise(run_t, run_guide, x_eu, r_sig, csp, cv, args.teacher_guide, args.teacher_apg_eta, args.amp, dev, n_fp32=nf_ect)
                 v2 = (x_eu - d2) / r_sig.view(bs, 1, 1, 1)
                 x_r = x_t + 0.5 * (r_sig - sigma).view(bs, 1, 1, 1) * (v1 + v2)
-                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                    tgt = N.denoise_g2(run_tgt, x_r, r_sig, csp, cv).float()
+                tgt = denoise_g2_split_fp32(run_tgt, x_r, r_sig, csp, cv, amp=args.amp, n_fp32=nf_ect).float()
 
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                stu = N.denoise_g2(run_s, x_t, sigma, csp, cv).float()
+            stu = denoise_g2_split_fp32(run_s, x_t, sigma, csp, cv, amp=args.amp, n_fp32=nf_ect).float()
             diff = stu - tgt
             huber = (torch.sqrt(diff.pow(2) + 0.03 ** 2) - 0.03) * mask
             cm = huber.sum(dim=(2, 3)) / mask.sum(dim=(2, 3)).clamp(min=1.0)
             cm = cm / (sigma - r_sig).clamp(min=1e-3).view(bs, 1) * sigma.clamp(max=10.0).view(bs, 1)
             uw = unc(sigma)
             loss_cm = (cm / torch.exp(uw) + uw).mean()
-            assert torch.isfinite(loss_cm), f"Non-finite ECT loss at step {ect_done}"
+            if not torch.isfinite(loss_cm):
+                nan_streak += 1
+                if nan_streak >= 20:
+                    raise RuntimeError(f"g2_distill Phase A aborted after {nan_streak} consecutive non-finite losses")
+                continue
 
             opt_ect.zero_grad(set_to_none=True)
             loss_cm.backward()
-            torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+            gn = float(torch.nn.utils.clip_grad_norm_(list(student.parameters()) + list(unc.parameters()), 1.0))
+            if not math.isfinite(gn):
+                opt_ect.zero_grad(set_to_none=True)
+                nan_streak += 1
+                if nan_streak >= 20:
+                    raise RuntimeError(f"g2_distill Phase A aborted after {nan_streak} consecutive non-finite grad norms")
+                continue
+            nan_streak = 0
             opt_ect.step()
 
             with torch.no_grad():
@@ -513,6 +637,7 @@ def distill(args):
                 ev = _eval_student(
                     student_ema, dev, fixture_path, scale_meta, args.amp, student_steps=args.student_steps,
                     sheet_path=out_dir / "eval_ect.jpg", title=f"ECT {args.student_steps}-step",
+                    sigma_mid=args.sigma_mid,
                 )
                 with open(out_dir / "eval_distill.jsonl", "a") as f:
                     f.write(json.dumps({"phase": "ect", "step": ect_done, **ev}) + "\n")
@@ -566,7 +691,10 @@ def distill(args):
         b = P.assemble_g2_batch(raw, dev, scale_meta=scale_meta, drop=drop_distill, gen=gen_b, crop_sz=G.WIN)
         return b, is_syn
 
-    def _d_step() -> dict[str, float]:
+    d_nan_streak = 0
+
+    def _d_step(use_step2: bool = True) -> dict[str, float]:
+        nonlocal d_nan_streak
         b, is_syn = _fetch_phase_b_batch()
         y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
         bs = y.shape[0]
@@ -579,22 +707,28 @@ def distill(args):
         with torch.no_grad():
             x_gen_det, _, _ = _sample_student_train(
                 run_s, y.shape, csp, cv, gen_b, dev, args.amp,
-                student_steps=args.student_steps, sigma_mid=args.sigma_mid, detach_first=True,
+                student_steps=(2 if (args.student_steps >= 2 and use_step2) else 1), sigma_mid=args.sigma_mid, detach_first=True,
             )
-            u_dm = torch.rand(bs, generator=gen_b).to(dev)
-            s_dm = torch.exp(math.log(0.10) + u_dm * (math.log(25.0) - math.log(0.10)))
+            s_dm, nf_dm = sample_distill_sigma_g(bs, 0.10, 25.0, dev, gen_b, split_cut=0.25)
             z_dm = torch.randn(y.shape, generator=gen_b).to(dev)
             x_dm_f = x_gen_det + s_dm.view(bs, 1, 1, 1) * z_dm
             x_dm_r = y + s_dm.view(bs, 1, 1, 1) * z_dm
 
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-            f_pred, f_dm_feats = N.denoise_g2(run_fake, x_dm_f, s_dm, csp, cv, return_feats=True)
+        f_pred, f_dm_feats = denoise_g2_split_fp32(run_fake, x_dm_f, s_dm, csp, cv, amp=args.amp, return_feats=True, n_fp32=nf_dm)
         w_f = ((s_dm ** 2 + 1.0) / (s_dm ** 2)).view(bs, 1, 1, 1)
         f_loss = (w_f * ((f_pred.float() - x_gen_det).pow(2)) * mask).sum() / mask.sum().clamp(min=1.0)
-        opt_fake.zero_grad(set_to_none=True)
-        f_loss.backward()
-        torch.nn.utils.clip_grad_norm_(fake_net.parameters(), 1.0)
-        opt_fake.step()
+        d_bad = False
+        if torch.isfinite(f_loss):
+            opt_fake.zero_grad(set_to_none=True)
+            f_loss.backward()
+            gn_f = float(torch.nn.utils.clip_grad_norm_(fake_net.parameters(), 1.0))
+            if math.isfinite(gn_f):
+                opt_fake.step()
+            else:
+                opt_fake.zero_grad(set_to_none=True)
+                d_bad = True
+        else:
+            d_bad = True
 
         with torch.no_grad():
             h_gen_det = G.decode_target_t(x_gen_det, b["sk"], b["sc"], scale_meta)
@@ -612,10 +746,9 @@ def distill(args):
                 u_g = torch.rand(br, generator=gen_b).to(dev)
                 s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
                 zg = torch.randn(yr.shape, generator=gen_b).to(dev)
-                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                    _, fr = N.denoise_g2(fake_net, yr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, return_feats=True)
-                    _, ff = N.denoise_g2(fake_net, xgr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, return_feats=True)
-                    _, fr_dm = N.denoise_g2(fake_net, x_dm_r[real_mask], s_dm[real_mask], cspr, cvr, return_feats=True)
+                _, fr = denoise_g2_split_fp32(fake_net, yr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, amp=args.amp, return_feats=True)
+                _, ff = denoise_g2_split_fp32(fake_net, xgr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, amp=args.amp, return_feats=True)
+                _, fr_dm = denoise_g2_split_fp32(fake_net, x_dm_r[real_mask], s_dm[real_mask], cspr, cvr, amp=args.amp, return_feats=True)
                 fr = [f.detach().float() for f in fr]
                 ff = [f.detach().float() for f in ff]
                 fmid_r_dm = fr_dm[-1].detach().float()
@@ -624,19 +757,29 @@ def distill(args):
             l_bce = bce_head.bce_d_loss(bce_head(fmid_r_dm), bce_head(fmid_f_dm))
         d_tot = l_r3 + 0.75 * l_dem + l_bce
 
-        opt_disc.zero_grad(set_to_none=True)
-        d_tot.backward()
-        torch.nn.utils.clip_grad_norm_(
-            list(disc_head.parameters()) + list(dem_disc.parameters()) + list(bce_head.parameters()), 1.0
-        )
-        opt_disc.step()
+        if torch.isfinite(d_tot):
+            opt_disc.zero_grad(set_to_none=True)
+            d_tot.backward()
+            gn_d = float(torch.nn.utils.clip_grad_norm_(
+                list(disc_head.parameters()) + list(dem_disc.parameters()) + list(bce_head.parameters()), 1.0
+            ))
+            if math.isfinite(gn_d):
+                opt_disc.step()
+            else:
+                opt_disc.zero_grad(set_to_none=True)
+                d_bad = True
+        else:
+            d_bad = True
+        d_nan_streak = (d_nan_streak + 1) if d_bad else 0
+        if d_nan_streak >= 20:
+            raise RuntimeError(f"g2_distill Phase B D-step aborted after {d_nan_streak} consecutive non-finite steps")
         return {"f_loss": float(f_loss.detach()), "d_r3": float(l_r3.detach()), "d_dem": float(l_dem.detach()), "d_bce": float(l_bce.detach())}
 
     while d_warm_done < args.d_warmup:
         if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
             stop_for_time = True
             break
-        ds_m = _d_step()
+        ds_m = _d_step(use_step2=(args.student_steps >= 2))
         d_warm_done += 1
         if d_warm_done % 25 == 0 or d_warm_done == args.d_warmup:
             print(json.dumps({"phase": "d_warm", "step": d_warm_done, **{k: round(v, 4) for k, v in ds_m.items()}}), flush=True)
@@ -646,15 +789,17 @@ def distill(args):
         return
 
     hist: dict[str, list[float]] = {k: [] for k in ("dmd", "gan", "anc", "spec", "nyq", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce", "ms")}
+    nan_streak_b = 0
     while g_done < args.g_steps:
         if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
             stop_for_time = True
             break
 
         t0 = time.perf_counter()
+        use_step2 = (args.student_steps >= 2) and (g_done % 4 != 3)
         last_d = {}
         for _ in range(args.ttur):
-            last_d = _d_step()
+            last_d = _d_step(use_step2=use_step2)
 
         b, is_syn = _fetch_phase_b_batch()
         y, csp, cv, mask = b["y"], b["cond_sp"], b["cond_vec"], b["mask"]
@@ -665,22 +810,19 @@ def distill(args):
             for p in m.parameters():
                 p.requires_grad_(False)
 
-        use_step2 = (args.student_steps >= 2) and (g_done % 4 != 3)
         s_max = torch.full((bs,), N.SMAX, device=dev)
         x_gen, x_in_anc, sig_anc = _sample_student_train(
             run_s, y.shape, csp, cv, gen_b, dev, args.amp,
             student_steps=(2 if use_step2 else 1), sigma_mid=args.sigma_mid, detach_first=True,
         )
 
-        # 1) DMD2 weighted by decoupled JS f-distill w_JS (down to sigma=0.10 for fine canyon detail)
+        # 1) DMD2 weighted by decoupled JS f-distill w_JS (Split-FP32 <0.25 down to sigma=0.10)
         with torch.no_grad():
-            u_dm = torch.rand(bs, generator=gen_b).to(dev)
-            s_dm = torch.exp(math.log(0.10) + u_dm * (math.log(25.0) - math.log(0.10)))
+            s_dm, nf_dm = sample_distill_sigma_g(bs, 0.10, 25.0, dev, gen_b, split_cut=0.25)
             x_dm = x_gen.detach() + s_dm.view(bs, 1, 1, 1) * torch.randn(y.shape, generator=gen_b).to(dev)
-            d_real = _teacher_denoise(run_t, run_guide, x_dm, s_dm, csp, cv, args.teacher_guide, args.teacher_apg_eta, args.amp, dev)
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                d_fake, f_dm = N.denoise_g2(fake_net, x_dm, s_dm, csp, cv, return_feats=True)
-                d_fake = d_fake.float()
+            d_real = _teacher_denoise(run_t, run_guide, x_dm, s_dm, csp, cv, args.teacher_guide, args.teacher_apg_eta, args.amp, dev, n_fp32=nf_dm)
+            d_fake, f_dm = denoise_g2_split_fp32(run_fake, x_dm, s_dm, csp, cv, amp=args.amp, return_feats=True, n_fp32=nf_dm)
+            d_fake = d_fake.float()
             w_js = bce_head.js_weight(bce_head(f_dm[-1].float()))
             norm = (x_gen.detach() - d_real).abs().mean(dim=(2, 3), keepdim=True).clamp(min=0.05)
             grad_dm = ((d_fake - d_real) / norm).clamp(-5.0, 5.0)
@@ -700,11 +842,9 @@ def distill(args):
                 u_g = torch.rand(br, generator=gen_b).to(dev)
                 s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
                 zg = torch.randn(yr.shape, generator=gen_b).to(dev)
-                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                    _, fr_g = N.denoise_g2(fake_net, yr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, return_feats=True)
+                _, fr_g = denoise_g2_split_fp32(fake_net, yr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, amp=args.amp, return_feats=True)
                 lr_g = [l.detach() for l in disc_head([f.float() for f in fr_g])]
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                _, fg_g = N.denoise_g2(fake_net, xgr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, return_feats=True)
+            _, fg_g = denoise_g2_split_fp32(fake_net, xgr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, amp=args.amp, return_feats=True)
             lf_g = disc_head([f.float() for f in fg_g])
             loss_gan = loss_gan + O.r3gan_g_loss(lr_g, lf_g)
 
@@ -753,11 +893,22 @@ def distill(args):
         gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
         loss_phys = 0.22 * l_spec + 0.28 * l_nyq + 0.15 * l_lake + 0.08 * l_sink + 0.05 * l_ov
         loss_g = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + loss_phys
-        assert torch.isfinite(loss_g), f"Non-finite Phase B G-loss at g={g_done}: dmd={loss_dmd} gan={loss_gan}"
+        if not torch.isfinite(loss_g):
+            nan_streak_b += 1
+            if nan_streak_b >= 20:
+                raise RuntimeError(f"g2_distill Phase B aborted after {nan_streak_b} consecutive non-finite losses")
+            continue
 
         opt_g.zero_grad(set_to_none=True)
         loss_g.backward()
-        torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+        gn_g = float(torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0))
+        if not math.isfinite(gn_g):
+            opt_g.zero_grad(set_to_none=True)
+            nan_streak_b += 1
+            if nan_streak_b >= 20:
+                raise RuntimeError(f"g2_distill Phase B aborted after {nan_streak_b} consecutive non-finite grad norms")
+            continue
+        nan_streak_b = 0
         opt_g.step()
 
         with torch.no_grad():
@@ -790,10 +941,11 @@ def distill(args):
             for v in hist.values():
                 v.clear()
 
-        if fixture_path is not None and fixture_path.is_file() and (g_done % args.eval_every == 0 or g_done == args.g_steps):
+        if args.eval_every > 0 and fixture_path is not None and fixture_path.is_file() and (g_done % args.eval_every == 0 or g_done == args.g_steps):
             ev = _eval_student(
                 student_ema, dev, fixture_path, scale_meta, args.amp, student_steps=args.student_steps,
                 sheet_path=out_dir / f"eval_g{g_done:04d}.jpg", title=f"PhaseB {args.student_steps}-step g={g_done}",
+                sigma_mid=args.sigma_mid,
             )
             with open(out_dir / "eval_distill.jsonl", "a") as f:
                 f.write(json.dumps({"phase": "phase_b", "g_step": g_done, **ev}) + "\n")
