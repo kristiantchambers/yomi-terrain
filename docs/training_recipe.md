@@ -67,7 +67,7 @@ Run all 6 checks before starting a fresh teacher run:
 | **Mid-Scale (240 m)** | `stage_g/g2_train.py` CLI (`--hp-cells 2.0 --band-cells 2.5`) | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32` | `3×` boost on `table_mountains`/`karst`/`karst_plateau`/`granite_domes`/`volcanic_highlands`, macro `(2,4,8)` sink guard (`sink_w=0.08`, `clamp[1,12]`), `<2°` masked flat RMS (`0.025`) |
 | **30 m Terrain** | `stage_f/lv30_inputs.py` | `128` px | `8.0` (`32`) | `7.0` (`28`) | `32 + 28 = 60 <= 128` | `220` held-out boxes (`boxes` + `half_km`), two-sided `s240` coarse degradation (`60%` soft / `40%` chatter), `blur_plane = 0`, 15% scarce karst/pillar pool |
 | **7.5 m Terrain** | `stage_f/level_inputs.py` | `64` px (`MARGIN7`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | Direct `tgt = res`, `fit()` `(sv>0.05)&(rv>0.015)`, feathered bare-earth margin, `beds()` `cnt>=16`, `coarse_deg_prob=0.45` (soft `0.20–0.75`, atten `0.60–0.88`), `stride=192` + `tent(256)` draw, normalized `label`, `rim_w=1.0`, `amount_mean` preserved |
-| **Walkable Detail (2/1/0.5 m)** | `stage_f/lv_walk_inputs.py` | `64` px (`I0`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | `256×256` strata beds via 512-bin GPU 1D LUT (`max_err < 0.001`), two-sided Pass-1 degradation on `28%` of `dx < 0.75` (`15%` on 1m/2m), `BLUR_BUCKETS <= 0.35`, `--drop-amount 0.55`, `--scarce-share 0.20` (`canyon`/`table_mountains`/`karst_plateau`/`fjords`), `cop0` DC-centered in both train & exam |
+| **Walkable Detail (2/1/0.5 m)** | `stage_f/lv_walk_inputs.py` | `64` px (`I0`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | `256×256` strata beds via 512-bin GPU 1D LUT (`max_err < 0.001`), two-sided Pass-1 degradation on `33%` of `dx < 0.75` (`15%` on 1m/2m; chatter `alpha 0.07–0.20, eps 0.025–0.08`), `BLUR_BUCKETS <= 0.35`, `--drop-amount 0.55`, `--scarce-share 0.20` (`canyon`/`table_mountains`/`karst_plateau`/`fjords`), `cop0` DC-centered in both train & exam |
 
 ---
 
@@ -142,6 +142,7 @@ python3 -u stage_f/level_train.py \
 ```
 
 ### 4.5 Walkable Detail (2 m / 1 m / 0.5 m) — A100-80GB (Static-Shape Split-FP32 `--amp`, Native `--batch 64`, Strict FP32 Exams)
+*(Two-sided coarse Pass-1 degradation in `stage_f/lv_walk_train.py`: `p_deg = 0.33` on `dx < 0.75` and `--blur-prob 0.15` on `1 m / 2 m`; 60% soft/HP-attenuated + 40% chattery `alpha ∈ [0.07, 0.20]`, `eps ∈ [0.025, 0.08]`.)*
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 python3 -u stage_f/lv_walk_train.py \
