@@ -370,7 +370,13 @@ def main():
             d_warmed = False
             dmd_done = 0
             best_score = float("inf")
-        print(f"resumed lv75 distill: ect={ect_done}/{a.ect_steps} dmd={dmd_done}/{a.dmd_steps} d_warmed={d_warmed} best={best_score}", flush=True)
+        for pg in opt_g.param_groups:
+            pg["lr"] = a.lr
+        for pg in opt_fake.param_groups:
+            pg["lr"] = a.fake_lr
+        for pg in opt_disc.param_groups:
+            pg["lr"] = a.disc_lr
+        print(f"resumed lv75 distill: ect={ect_done}/{a.ect_steps} dmd={dmd_done}/{a.dmd_steps} d_warmed={d_warmed} best={best_score} lrs=({a.lr:.1e},{a.fake_lr:.1e},{a.disc_lr:.1e})", flush=True)
 
     student, run_s = cuda_speed(student, a.speed)
     teacher, run_t = cuda_speed(teacher, a.speed)
@@ -691,8 +697,10 @@ def main():
             loss_dem = OP.r3gan_g_loss(lr_dem, lf_dem)
 
         loss_sharp = torch.zeros((), device=dev)
-        if a.sharp_w > 0:
-            loss_sharp = OP.pixel_sharpness_loss(h_gen_r, h_real_clean, scale_ref=1.5, deficit_mult=1.8)
+        if a.sharp_w > 0 and int(real_mask.sum()) >= 2:
+            loss_sharp = OP.pixel_sharpness_loss(
+                h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=1.5, deficit_mult=1.15,
+            )
 
         nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0
         with torch.no_grad():

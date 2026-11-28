@@ -131,6 +131,10 @@ def score_window(drawn, real, dx):
     out["curvature_peak"] = round(ed[1] / max(er[1], 1e-6), 3)
     if er[2] > 1e-6:
         out["breaks_in_lines"] = round(ed[2] / er[2], 3)
+    lp = nd.laplace(d)[4:-4, 4:-4]
+    lt = nd.laplace(r)[4:-4, 4:-4]
+    out["lap_1px"] = round(float(np.sqrt(np.mean(lp ** 2)) / max(np.sqrt(np.mean(lt ** 2)), 1e-9)), 3)
+    out["crest_p98"] = round(float(np.percentile(np.abs(lp), 98) / max(np.percentile(np.abs(lt), 98), 1e-9)), 3)
     return out
 
 

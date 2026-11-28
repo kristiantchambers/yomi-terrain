@@ -237,7 +237,13 @@ def main():
         opt_g.load_state_dict(st["opt_g"])
         opt_fake.load_state_dict(st["opt_fake"])
         ect_done = int(st["ect_done"])
-        print(f"resumed: ect={ect_done}/{a.ect_steps} dmd={dmd_done}/{a.dmd_steps} d_warmed={d_warmed} best={best_score}", flush=True)
+        for pg in opt_g.param_groups:
+            pg["lr"] = a.lr
+        for pg in opt_fake.param_groups:
+            pg["lr"] = a.fake_lr
+        for pg in opt_disc.param_groups:
+            pg["lr"] = a.disc_lr
+        print(f"resumed: ect={ect_done}/{a.ect_steps} dmd={dmd_done}/{a.dmd_steps} d_warmed={d_warmed} best={best_score} lrs=({a.lr:.1e},{a.fake_lr:.1e},{a.disc_lr:.1e})", flush=True)
 
     student, run_s = cuda_speed(student, a.speed)
     teacher, run_t = cuda_speed(teacher, a.speed)
@@ -546,19 +552,19 @@ def main():
             lg_list = disc_head([f.float() for f in feats_g])
             loss_gan = sum(-lg.mean() for lg in lg_list) / len(lg_list)
 
-        # 2c) Unpaired 3-scale log DemGrad + asymmetric 1-px sharpness on ALL LiDAR rows (real + on-policy G2!)
+        # 2c) Unpaired 3-scale log DemGrad on LiDAR + gentle symmetric-safe 1-px sharpness strictly on REAL paired LiDAR (~is_syn)
         loss_dem = torch.zeros((), device=dev)
         loss_sharp = torch.zeros((), device=dev)
         lid_any = (is_lid > 0.5)
-        if int(lid_any.sum()) >= 2 and (a.demgrad_w > 0 or a.sharp_w > 0):
+        if int(lid_any.sum()) >= 2 and a.demgrad_w > 0:
             h_gen_l = _decode_rel_h30(x_gen[lid_any], cond_sp[lid_any], meta)
-            if a.demgrad_w > 0:
-                with torch.no_grad():
-                    lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(h_real_clean[lid_any]))]
-                lf_dem = dem_disc(dem_disc.dem_features(h_gen_l))
-                loss_dem = OP.r3gan_g_loss(lr_dem, lf_dem)
-            if a.sharp_w > 0:
-                loss_sharp = OP.pixel_sharpness_loss(h_gen_l, h_real_clean[lid_any], scale_ref=5.0, deficit_mult=1.8)
+            with torch.no_grad():
+                lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(h_real_clean[lid_any]))]
+            lf_dem = dem_disc(dem_disc.dem_features(h_gen_l))
+            loss_dem = OP.r3gan_g_loss(lr_dem, lf_dem)
+        if int(lid_paired.sum()) >= 2 and a.sharp_w > 0:
+            h_gen_p = _decode_rel_h30(x_gen[lid_paired], cond_sp[lid_paired], meta)
+            loss_sharp = OP.pixel_sharpness_loss(h_gen_p, h_real_clean[lid_paired], scale_ref=5.0, deficit_mult=1.15)
 
         # 2d) Matched-step anchor against Phase A geometry
         nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0

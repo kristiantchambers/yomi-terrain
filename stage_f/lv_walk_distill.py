@@ -76,9 +76,16 @@ def exam_walk_score(rec: dict) -> float:
     amc = _f(s["cascade_2pass"], "amount_med", 0.5)
     kidc = max(0.0, _f(s["cascade_2pass"], "kid", 1.0))
     floor95 = max(0.0, 0.95 - am2) + max(0.0, 0.95 - am05) + 1.5 * max(0.0, 0.95 - amc)
+    # Penalize worst-window edge/crest overshoot & softening + per-cascade spread so best.pt never hides outliers
+    all_w = list(rec.get("by_window", {}).values()) + list(rec.get("by_cascade", {}).values())
+    w_lap = max((abs(float(w.get("lap_1px", 1.0)) - 1.0) for w in all_w), default=0.0)
+    w_cr = max((abs(float(w.get("crest_p98", 1.0)) - 1.0) for w in all_w), default=0.0)
+    casc_err = sum(abs(float(w.get("amount", 0.5)) - 1.0) + 0.5 * abs(float(w.get("lap_1px", 1.0)) - 1.0)
+                   for w in rec.get("by_cascade", {}).values())
     return round(
         1.5 * abs(am2 - 1.0) + 1.5 * abs(am05 - 1.0) + 2.0 * abs(amc - 1.0)
-        + 1.0 * abs(fl2 - 1.0) + 1.0 * abs(fl05 - 1.0) + 0.5 * kidc + 0.3 * kid05 + 8.0 * floor95,
+        + 1.0 * abs(fl2 - 1.0) + 1.0 * abs(fl05 - 1.0) + 0.5 * kidc + 0.3 * kid05 + 8.0 * floor95
+        + 2.5 * w_lap + 2.0 * w_cr + 1.5 * casc_err,
         5,
     )
 
@@ -113,6 +120,7 @@ def main():
     ap.add_argument("--huber-c", type=float, default=0.03)
     ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
     ap.add_argument("--mid-sigma", type=float, default=1.8)
+    ap.add_argument("--detach-first", action="store_true", help="Detach Step-1 in 2-step mode (default: end-to-end backprop through Step-1 -> Step-2)")
     ap.add_argument("--blur-prob", type=float, default=0.10)
     ap.add_argument("--scarce-share", type=float, default=0.20)
     ap.add_argument("--pass1-ckpt", default="", help="Optional frozen 1-step Pass-1 ckpt (or 'ect' to use Phase A anchor)")
@@ -487,7 +495,7 @@ def main():
         print(f"[Phase B walk] warming fake_net + MultiScaleDiscHead + DemGrad for {a.d_warmup} steps...", flush=True)
         for w_i in range(a.d_warmup):
             y, csp, cv, dx, is_syn, hr = fetch_batch(allow_pass1=True)
-            use_s2_w = (a.student_steps >= 2) and (w_i % 4 != 3)
+            use_s2_w = (a.student_steps >= 2)
             fl, dl, dml = run_d_step(y, csp, cv, dx, is_syn, hr, use_step2=use_s2_w)
             if (w_i + 1) % max(1, a.d_warmup // 4) == 0:
                 print(f"  d_warmup {w_i+1}/{a.d_warmup} | fake_edm={fl:.4f} disc={dl:.4f} dem={dml:.4f}", flush=True)
@@ -495,13 +503,13 @@ def main():
         save()
         LT.push_files(a.push, ect_push, sync=False)
 
-    # ==== PHASE B: Fixed-Normalizer DMD2 (5:1 TTUR, Split-FP32 <0.25) + Detached Multi-Scale PatchGAN + Unpaired DemGrad ====
+    # ==== PHASE B: Fixed-Normalizer DMD2 (5:1 TTUR, Split-FP32 <0.25) + Detached Multi-Scale PatchGAN + Optional DemGrad ====
     if pass1_net is None and a.pass1_prob > 0.0:
         pass1_net = anchor_net
     t_log, nan_streak = time.time(), 0
     seen_dmd, seen_gan, seen_dem, seen_anc, seen_f, seen_d = [], [], [], [], [], []
     while dmd_done < a.dmd_steps:
-        use_step2 = (a.student_steps >= 2) and (dmd_done % 4 != 3)
+        use_step2 = (a.student_steps >= 2)
         for _ in range(a.ttur):
             y_d, csp_d, cv_d, dx_d, syn_d, hr_d = fetch_batch(allow_pass1=True)
             fl, dl, _ = run_d_step(y_d, csp_d, cv_d, dx_d, syn_d, hr_d, use_step2=use_step2)
@@ -515,7 +523,7 @@ def main():
         set_requires_grad(dem_disc, False)
         x_gen, x_in_anc, sig_anc = sample_student_train(
             run_s, LN.denoise, y.shape, cond_sp, cond_vec, gen, dev, a.amp, LN.SMAX,
-            student_steps=(2 if use_step2 else 1), mid_sigma=a.mid_sigma, detach_first=True,
+            student_steps=(2 if use_step2 else 1), mid_sigma=a.mid_sigma, detach_first=a.detach_first,
         )
 
         with torch.no_grad():
@@ -527,7 +535,8 @@ def main():
             norm = (x_gen.detach() - d_real).abs().mean((1, 2, 3), keepdim=True).clamp(min=0.05)
             grad_dm = ((d_fake - d_real) / norm).clamp(-5.0, 5.0)
             dmd_tgt = (x_gen.detach() - grad_dm).detach()
-        w_syn = torch.where(is_syn, 0.65, 1.0).view(-1, 1, 1, 1)
+        syn_w_val = 0.65 if (a.demgrad_w > 0 or a.sharp_w > 0) else 1.0
+        w_syn = torch.where(is_syn, syn_w_val, 1.0).view(-1, 1, 1, 1)
         loss_dmd = 0.5 * (w_syn * ((x_gen - dmd_tgt) ** 2)).mean()
 
         loss_gan = torch.zeros((), device=dev)
@@ -559,11 +568,13 @@ def main():
                 h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=sref[real_mask], deficit_mult=1.0,
             )
 
-        nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0
-        with torch.no_grad():
-            x_anc = denoise_split_fp32(run_anc, LN.denoise, x_in_anc, sig_anc, cond_sp, cond_vec, amp=a.amp, n_fp32=nf_anc).float()
-        da = x_gen - x_anc
-        loss_anc = (w_syn * (torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c)).mean()
+        loss_anc = torch.zeros((), device=dev)
+        if a.anchor_w > 0:
+            nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0
+            with torch.no_grad():
+                x_anc = denoise_split_fp32(run_anc, LN.denoise, x_in_anc, sig_anc, cond_sp, cond_vec, amp=a.amp, n_fp32=nf_anc).float()
+            da = x_gen - x_anc
+            loss_anc = (w_syn * (torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c)).mean()
 
         loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.sharp_w * loss_sharp + a.anchor_w * loss_anc
         if not torch.isfinite(loss_g):
