@@ -238,7 +238,23 @@ def _exam_composite_score(rep: dict) -> float:
     seam_val = float(seam.get("seam_shifted_ratio", seam.get("seam_ratio", 1.0)))
     rho_f = float(seam.get("rho_feather_s25", 1.0))
     seam_err = abs(seam_val - 1.0) + max(0.0, 0.99 - rho_f) * 10.0
-    # Strict >=0.95 detail floor penalty so best.pt never trades away teacher sharpness
+    # Strict >=0.95 detail floor + weak-family & high-freq overshoot penalties so best.pt never hides weak/hot outliers
+    by_fam = rep.get("by_family") or {}
+    cst = rep.get("coastal") or {}
+    worst = rep.get("worst_windows") or {}
+    fam_p48 = [float(v["psd48"]) for v in by_fam.values() if isinstance(v, dict) and v.get("psd48") is not None]
+    fam_b0 = [float(v["b0_land"]) for v in by_fam.values() if isinstance(v, dict) and v.get("b0_land") is not None]
+    min_fam_p48 = min(fam_p48) if fam_p48 else 1.0
+    min_fam_b0 = min(fam_b0) if fam_b0 else 1.0
+    hot_vals = list(fam_p48)
+    for grp in (cst, a60):
+        if grp.get("psd_048_070_med") is not None:
+            hot_vals.append(float(grp["psd_048_070_med"]))
+    for item in (worst.get("psd48") or []):
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            hot_vals.append(float(item[1]))
+    hot_over = max((max(0.0, v - 1.08) for v in hot_vals), default=0.0)
+    fam_def = max(0.0, 0.95 - min_fam_p48) + max(0.0, 0.95 - min_fam_b0)
     floor95 = (
         max(0.0, 0.95 - float(b60.get("hp_ratio_med", 1.0)))
         + max(0.0, 0.95 - float(b60.get("band0_ratio_med", 1.0)))
@@ -247,14 +263,16 @@ def _exam_composite_score(rep: dict) -> float:
     )
     return round(
         2.0 * hp_err + 2.5 * b0_err + 2.5 * psd48_err + lid_err + 1.2 * flat_err + 1.0 * lake_err
-        + 0.4 * drift_err + 0.8 * pit_err + 0.6 * rdg_err + 0.25 * skid + 2.0 * seam_err + 8.0 * floor95,
+        + 0.4 * drift_err + 0.8 * pit_err + 0.6 * rdg_err + 0.25 * skid + 2.0 * seam_err
+        + 8.0 * floor95 + 4.0 * fam_def + 4.0 * hot_over,
         5,
     )
 
 
 def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, scale_meta: dict, amp: bool,
                   student_steps: int = 1, sheet_path: Path | None = None, title: str = "",
-                  split: str = "val", sigma_mid: float = N.SIGMA_MID_2STEP) -> dict:
+                  split: str = "val", sigma_mid: float = N.SIGMA_MID_2STEP,
+                  json_path: Path | None = None) -> dict:
     import exam240 as EX
     t0 = time.time()
     rep, vis, bvis = EX.evaluate_model(
@@ -264,6 +282,8 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, s
     )
     if sheet_path is not None:
         EX.render_g2_sheet(fixture_path, vis, bvis, sheet_path, title=title)
+    if json_path is not None:
+        json_path.write_text(json.dumps(rep, indent=1) + "\n")
     b60 = rep.get("below_60") or {}
     a60 = rep.get("above_60") or {}
     lid = rep.get("lidar_240") or {}
@@ -282,7 +302,10 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, s
         "nk_hydro": rep.get("below_60_nonkarst_hydro"),
         "above_60": {k: a60.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "flat_lap_ratio_med", "ownflat_lap_nowat_ratio_med", "flat_frac_ratio_med", "lake_std_med_m", "struct_kid", "flood_pit_gt10m_pct_drawn_vs_truth")},
         "lidar_240": {k: lid.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "struct_kid")},
-        "coastal": {k: cst.get(k) for k in ("hp_ratio_med", "band0_ratio_med")},
+        "coastal": {k: cst.get(k) for k in ("hp_ratio_med", "band0_ratio_med", "psd_048_070_med", "ownflat_lap_nowat_ratio_med")},
+        "by_family": rep.get("by_family"),
+        "worst_windows": rep.get("worst_windows"),
+        "buyer_maps": rep.get("buyer_maps"),
         "seam": rep.get("seam"),
         "source_lidar_preserve": rep.get("source_lidar_preserve"),
         "blur": rep.get("blur_probe"),
@@ -293,9 +316,11 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, s
 
 @torch.no_grad()
 def _synthesize_g1_c960_gpu(g1_net, g1_meta: dict, g1_scale: dict, c960_pad: torch.Tensor,
-                            gen: torch.Generator, sea_c960: torch.Tensor | None = None, amp: bool = True) -> torch.Tensor:
-    """Coarsen c960_pad [B, 80, 80] @ 960 m -> 10x10 @ 7.68 km -> iteratively reflect-pad to 40x40
-    -> run frozen 1-step G1 student (256x256 @ 960 m) -> center crop [88:168, 88:168] = exact [B, 80, 80] @ 960 m."""
+                            gen: torch.Generator, sea_c960: torch.Tensor | None = None,
+                            fam_idx_g2: np.ndarray | None = None, d8_pool=None, amp: bool = True) -> torch.Tensor:
+    """Coarsen c960_pad [B, 80, 80] @ 960 m -> 10x10 @ 7.68 km -> reflect-pad to 40x40
+    -> compute true breached D8 drainage + family conditioning matching inference
+    -> run frozen G1 student (1-step or 2-step) -> center crop [88:168, 88:168] = exact [B, 80, 80] @ 960 m."""
     import torch.nn.functional as F
     import g1_geometry as G1
 
@@ -320,20 +345,42 @@ def _synthesize_g1_c960_gpu(g1_net, g1_meta: dict, g1_scale: dict, c960_pad: tor
     sc_pad, hp_pad = G1.compute_scale_t(sk_pad, g1_scale, sketch_s=0.0, c7680=c7_40, sea_c=s7_40, ocean_mask=oc_pad)
     zeros = torch.zeros_like(sk_pad)
     v2_ch = (int(g1_meta.get("spatial_in", G1.SPATIAL_IN)) == G1.V2_SPATIAL_IN)
+
+    # Compute true breached D8 drainage on c7_40 (matching g1_net.py inference, NOT drainage-dropped!)
+    c7_np = c7_40.detach().cpu().numpy()
+    def _d8_g1(arr):
+        if v2_ch:
+            p = G1.CTX_PAD
+            ctx = np.pad(arr, ((p, p), (p, p)), mode="reflect")
+            return G1.log_area7680_breached(ctx, crop_sz=arr.shape[0]).astype(np.float32)
+        return G1.log_area7680(arr).astype(np.float32)
+    dr_list = list(d8_pool.map(_d8_g1, [c7_np[i] for i in range(B)])) if d8_pool is not None else [_d8_g1(c7_np[i]) for i in range(B)]
+    dr_c_t = torch.from_numpy(np.stack(dr_list, axis=0)).to(dev)
+    dr_pad = F.interpolate(dr_c_t[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
+
     re_pad, rr_pad = None, None
     if v2_ch:
         re_c, rr_c = G1.compute_regional_context_100km_t(c7_40, crop_sz=40)
         re_pad = F.interpolate(re_c[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
         rr_pad = F.interpolate(rr_c[:, None], scale_factor=G1.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
     csp_pad = G1.build_cond_sp_t(
-        sk_pad, hp_pad, sc_pad, zeros, oc_pad,
-        sketch_s=0.0, amount_map=0.0, keep_hp=1.0, keep_dr=0.0, keep_amap=0.0, keep_all=1.0,
+        sk_pad, hp_pad, sc_pad, dr_pad, oc_pad,
+        sketch_s=0.0, amount_map=0.0, keep_hp=1.0, keep_dr=1.0, keep_amap=0.0, keep_all=1.0,
         lake_mask=(zeros if v2_ch else None), keep_lake=0.0, reg_elev=re_pad, reg_relf=rr_pad,
         v2_channels=v2_ch,
     )
     sl = slice(G1.PAD_MARGIN, G1.PAD_MARGIN + G1.WIN)
     csp = csp_pad[:, :, sl, sl].contiguous()
     cv = torch.zeros((B, int(g1_meta.get("cond_dim", G1.COND_DIM))), device=dev, dtype=torch.float32)
+    if fam_idx_g2 is not None:
+        for bi, fi_g2 in enumerate(fam_idx_g2):
+            fi_g2_i = int(fi_g2)
+            if 0 <= fi_g2_i < len(G.FAMILIES):
+                fname = G.FAMILIES[fi_g2_i]
+                if fname in G1.FAMILIES:
+                    g1_fi = G1.FAMILIES.index(fname)
+                    cv[bi, 2 + g1_fi] = 1.0
+                    cv[bi, 2 + len(G1.FAMILIES)] = 1.0
     z = torch.randn((B, 1, G1.WIN, G1.WIN), generator=gen).to(dev)
     s_max = torch.full((B,), N.SMAX, device=dev)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
@@ -352,7 +399,8 @@ def _synthesize_g1_c960_gpu(g1_net, g1_meta: dict, g1_scale: dict, c960_pad: tor
 
 def _sample_student_train(run_s: torch.nn.Module, y_shape: tuple, csp: torch.Tensor, cv: torch.Tensor,
                           gen: torch.Generator, dev: torch.device, amp: bool,
-                          student_steps: int, sigma_mid: float, detach_first: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                          student_steps: int, sigma_mid: float, detach_first: bool = True,
+                          return_noises: bool = False):
     bs = y_shape[0]
     z1 = torch.randn(y_shape, generator=gen).to(dev)
     s_max = torch.full((bs,), N.SMAX, device=dev)
@@ -360,7 +408,7 @@ def _sample_student_train(run_s: torch.nn.Module, y_shape: tuple, csp: torch.Ten
     if student_steps <= 1:
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp and dev.type == "cuda"):
             x_gen = N.denoise_g2(run_s, x_init, s_max, csp, cv).float()
-        return x_gen, x_init, s_max
+        return (x_gen, z1, None) if return_noises else (x_gen, x_init, s_max)
 
     z2 = torch.randn(y_shape, generator=gen).to(dev)
     s_mid = torch.full((bs,), float(sigma_mid), device=dev)
@@ -376,7 +424,7 @@ def _sample_student_train(run_s: torch.nn.Module, y_shape: tuple, csp: torch.Ten
     use_amp2 = bool(amp and dev.type == "cuda" and float(sigma_mid) >= 0.25)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp2):
         x_gen = N.denoise_g2(run_s, x_mid, s_mid, csp, cv).float()
-    return x_gen, x_mid, s_mid
+    return (x_gen, z1, z2) if return_noises else (x_gen, x_mid, s_mid)
 
 
 def distill(args):
@@ -643,7 +691,7 @@ def distill(args):
                 ev = _eval_student(
                     student_ema, dev, fixture_path, scale_meta, args.amp, student_steps=args.student_steps,
                     sheet_path=out_dir / "eval_ect.jpg", title=f"ECT {args.student_steps}-step",
-                    sigma_mid=args.sigma_mid,
+                    sigma_mid=args.sigma_mid, json_path=out_dir / "eval_ect.json",
                 )
                 with open(out_dir / "eval_distill.jsonl", "a") as f:
                     f.write(json.dumps({"phase": "ect", "step": ect_done, **ev}) + "\n")
@@ -652,7 +700,7 @@ def distill(args):
                     best_score = ev["score"]
                     _atomic_save({"ema": student_ema.state_dict(), "phase": "ect", "score": best_score, "meta": meta}, out_dir / "best.pt")
                 if sync_dir is not None:
-                    sync_async(out_dir, sync_dir, ("eval_ect.jpg",), wait=False)
+                    sync_async(out_dir, sync_dir, ("eval_ect.jpg", "eval_ect.json"), wait=False)
             save_ckpt(wait_sync=True)
 
     if stop_for_time:
@@ -664,6 +712,8 @@ def distill(args):
 
     # ==== PHASE B: 5:1 TTUR DMD2 + GroupNorm R3GAN + 2-scale log DemGrad + Crisp Physical Losses ====
     print(f"\n=== Phase B (5:1 TTUR, {args.student_steps}-step): d_warm={d_warm_done}/{args.d_warmup}, g={g_done}/{args.g_steps} (bs={args.bs_b}) ===", flush=True)
+    from concurrent.futures import ThreadPoolExecutor
+    d8_pool = ThreadPoolExecutor(max_workers=min(8, max(2, os.cpu_count() or 4))) if (g1_sync_net is not None and args.g1_sync_prob > 0.0) else None
     gen_b = torch.Generator(device="cpu").manual_seed(args.seed + 809 + g_done)
     stream_b = _make_raw_stream(ds, train_idx, args.bs_b, seed=args.seed + 907 + g_done,
                                 workers=workers, family_share=args.family_share, blur_prob=args.blur_prob)
@@ -677,20 +727,24 @@ def distill(args):
             if do_syn.any():
                 c_orig = torch.from_numpy(raw["c960_b"]).to(dev)
                 sea_orig = torch.from_numpy(raw["sea_c"]).to(dev) if "sea_c" in raw else None
+                sel_idx = np.flatnonzero(do_syn.numpy())
+                fam_sel = raw["fam_idx"][sel_idx] if "fam_idx" in raw else None
                 sel_d = do_syn.to(dev)
                 c_syn = _synthesize_g1_c960_gpu(
                     g1_sync_net, g1_sync_meta, g1_sync_scale, c_orig[sel_d], gen_b,
-                    sea_c960=(sea_orig[sel_d] if sea_orig is not None else None), amp=args.amp,
+                    sea_c960=(sea_orig[sel_d] if sea_orig is not None else None),
+                    fam_idx_g2=fam_sel, d8_pool=d8_pool, amp=args.amp,
                 )
                 c_new = c_orig.clone()
                 c_new[sel_d] = c_syn
                 c_new_np = c_new.cpu().numpy()
                 raw = dict(raw)
                 raw["c960_b"] = c_new_np
-                # Recompute D8 drainage directly on G1-synthesized c960 so dr_c matches synthesized heights!
+                # Recompute D8 drainage in parallel directly on G1-synthesized c960 so dr_c matches synthesized heights!
                 dr_new = np.array(raw["dr_c"], copy=True)
-                for bi in np.flatnonzero(do_syn.numpy()):
-                    dr_new[bi] = G.log_area960(c_new_np[bi])
+                dr_syn_list = list(d8_pool.map(G.log_area960, [c_new_np[bi] for bi in sel_idx])) if d8_pool is not None else [G.log_area960(c_new_np[bi]) for bi in sel_idx]
+                for bi, dr_arr in zip(sel_idx, dr_syn_list):
+                    dr_new[bi] = dr_arr
                 raw["dr_c"] = dr_new
                 raw["blur_s"] = np.where(do_syn.numpy(), 0.0, raw["blur_s"]).astype(np.float32)
                 is_syn = sel_d
@@ -817,9 +871,10 @@ def distill(args):
                 p.requires_grad_(False)
 
         s_max = torch.full((bs,), N.SMAX, device=dev)
-        x_gen, x_in_anc, sig_anc = _sample_student_train(
+        x_gen, z1_g, z2_g = _sample_student_train(
             run_s, y.shape, csp, cv, gen_b, dev, args.amp,
-            student_steps=(2 if use_step2 else 1), sigma_mid=args.sigma_mid, detach_first=args.detach_first,
+            student_steps=(2 if use_step2 else 1), sigma_mid=args.sigma_mid,
+            detach_first=args.detach_first, return_noises=True,
         )
 
         # 1) DMD2 weighted by decoupled JS f-distill w_JS (Split-FP32 <0.25 down to sigma=0.10)
@@ -854,49 +909,78 @@ def distill(args):
             lf_g = disc_head([f.float() for f in fg_g])
             loss_gan = loss_gan + O.r3gan_g_loss(lr_g, lf_g)
 
-        # 3) Clean EMA ECT anchor tether
-        with torch.no_grad():
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                x_anc = N.denoise_g2(run_anc, x_in_anc, sig_anc, csp, cv).float()
-        loss_anc = ((torch.sqrt((x_gen - x_anc).pow(2) + 0.03 ** 2) - 0.03) * mask).sum() / mask.sum().clamp(min=1.0)
+        # 3) Clean EMA ECT anchor tether along anchor_net's OWN frozen trajectory (same z1, z2 -> anchors BOTH Step-1 & Step-2!)
+        loss_anc = x_gen.new_zeros(())
+        if args.w_anc > 0.0:
+            with torch.no_grad():
+                with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
+                    x_anc = N.denoise_g2(run_anc, z1_g * N.SMAX, s_max, csp, cv).float()
+                if use_step2 and z2_g is not None:
+                    s_mid_a = torch.full((bs,), float(args.sigma_mid), device=dev)
+                    use_amp2_a = bool(args.amp and dev.type == "cuda" and float(args.sigma_mid) >= 0.25)
+                    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp2_a):
+                        x_anc = N.denoise_g2(run_anc, x_anc + float(args.sigma_mid) * z2_g, s_mid_a, csp, cv).float()
+            loss_anc = ((torch.sqrt((x_gen - x_anc).pow(2) + 0.03 ** 2) - 0.03) * mask).sum() / mask.sum().clamp(min=1.0)
 
-        # 4) 6-band spectral + Nyquist sharpness + lake flatness + minpool soft-sink + flat/ocean guards + overlap consistency
-        l_spec = O.spectral_6band_loss(h_gen, b["h"], b["sea"])
-        l_nyq = O.nyquist_sharpness_loss(h_gen, b["h"], b["sea"])
-        l_lake = O.lake_flatness_loss(h_gen, b["lake"], b["lake_told"])
-        l_sink = O.minpool_soft_sink_loss(h_gen, b["h"], b["sc"], b["sea"], b["is_karst"])
-        h_true = b["h"]
+        # 4) Pixel-aligned & GT-paired physical losses STRICTLY on real_mask (~is_syn) so misaligned G1 synthetic rows never conflict!
+        n_real = int(real_mask.sum())
+        l_spec = h_gen.new_zeros(())
+        l_nyq = h_gen.new_zeros(())
+        l_lake = h_gen.new_zeros(())
+        l_sink = h_gen.new_zeros(())
         l_flat = h_gen.new_zeros(())
-        if args.w_flat > 0.0:
-            gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
-            gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
-            sl_t = 0.5 * torch.hypot(gx_t, gy_t)
-            lap_p = (h_gen[:, :-2, 1:-1] + h_gen[:, 2:, 1:-1] + h_gen[:, 1:-1, :-2] + h_gen[:, 1:-1, 2:] - 4.0 * h_gen[:, 1:-1, 1:-1]).abs()
-            lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
-            land_in = (b["sea"][:, 1:-1, 1:-1] < 0.25).float()
-            flat_m = (sl_t < (G.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 4.5).float() * land_in
-            f_cnt = flat_m.sum(dim=(1, 2))
-            has_f = (f_cnt >= 16.0).float()
-            if float(has_f.sum()) > 0.0:
-                f_den = torch.nn.functional.avg_pool2d(flat_m[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=1e-4)
-                lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
-                lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
-                per_f = ((torch.log(lp7 + 0.05) - torch.log(lt7 + 0.05)).pow(2) * flat_m).sum(dim=(1, 2)) / f_cnt.clamp(min=16.0)
-                l_flat = (per_f * has_f).sum() / float(bs)
         l_ocean = h_gen.new_zeros(())
-        if args.w_ocean > 0.0:
-            oc_m = (b["sea"][:, 1:-1, 1:-1] > 0.55).float()
-            o_cnt = oc_m.sum(dim=(1, 2))
-            has_o = (o_cnt >= 16.0).float()
-            if float(has_o.sum()) > 0.0:
-                lap_p_o = h_gen[:, :-2, 1:-1] + h_gen[:, 2:, 1:-1] + h_gen[:, 1:-1, :-2] + h_gen[:, 1:-1, 2:] - 4.0 * h_gen[:, 1:-1, 1:-1]
-                lap_t_o = h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]
-                hp_p_o = (h_gen - G.gauss_t(h_gen, 1.0))[:, 1:-1, 1:-1]
-                hp_t_o = (h_true - G.gauss_t(h_true, 1.0))[:, 1:-1, 1:-1]
-                sc_oc = b["sc"][:, 1:-1, 1:-1].clamp(1.0, 10.0)
-                err_o = ((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)
-                per_o = (err_o * oc_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0)
-                l_ocean = (per_o * has_o).sum() / float(bs)
+        if n_real >= 2:
+            hg_r, ht_r, sea_r = h_gen[real_mask], b["h"][real_mask], b["sea"][real_mask]
+            l_spec = O.spectral_6band_loss(hg_r, ht_r, sea_r)
+            l_nyq = O.nyquist_sharpness_loss(hg_r, ht_r, sea_r)
+        if n_real >= 1:
+            hg_r, ht_r, sea_r, sc_r = h_gen[real_mask], b["h"][real_mask], b["sea"][real_mask], b["sc"][real_mask]
+            l_lake = O.lake_flatness_loss(hg_r, b["lake"][real_mask], b["lake_told"][real_mask])
+            l_sink = O.minpool_soft_sink_loss(hg_r, ht_r, sc_r, sea_r, b["is_karst"][real_mask])
+            if args.w_flat > 0.0:
+                gy_t = ht_r[:, 2:, 1:-1] - ht_r[:, :-2, 1:-1]
+                gx_t = ht_r[:, 1:-1, 2:] - ht_r[:, 1:-1, :-2]
+                sl_t = 0.5 * torch.hypot(gx_t, gy_t)
+                lap_p = (hg_r[:, :-2, 1:-1] + hg_r[:, 2:, 1:-1] + hg_r[:, 1:-1, :-2] + hg_r[:, 1:-1, 2:] - 4.0 * hg_r[:, 1:-1, 1:-1]).abs()
+                lap_t = (ht_r[:, :-2, 1:-1] + ht_r[:, 2:, 1:-1] + ht_r[:, 1:-1, :-2] + ht_r[:, 1:-1, 2:] - 4.0 * ht_r[:, 1:-1, 1:-1]).abs()
+                land_in = (sea_r[:, 1:-1, 1:-1] < 0.25).float()
+                flat_m = (sl_t < (G.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 4.5).float() * land_in
+                f_cnt = flat_m.sum(dim=(1, 2))
+                has_f = (f_cnt >= 16.0).float()
+                if float(has_f.sum()) > 0.0:
+                    f_den = torch.nn.functional.avg_pool2d(flat_m[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=1e-4)
+                    lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
+                    lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
+                    per_f = ((torch.log(lp7 + 0.05) - torch.log(lt7 + 0.05)).pow(2) * flat_m).sum(dim=(1, 2)) / f_cnt.clamp(min=16.0)
+                    l_flat = (per_f * has_f).sum() / float(max(n_real, 1))
+            if args.w_ocean > 0.0:
+                oc_m = (sea_r[:, 1:-1, 1:-1] > 0.55).float()
+                o_cnt = oc_m.sum(dim=(1, 2))
+                has_o = (o_cnt >= 16.0).float()
+                if float(has_o.sum()) > 0.0:
+                    lap_p_o = hg_r[:, :-2, 1:-1] + hg_r[:, 2:, 1:-1] + hg_r[:, 1:-1, :-2] + hg_r[:, 1:-1, 2:] - 4.0 * hg_r[:, 1:-1, 1:-1]
+                    lap_t_o = ht_r[:, :-2, 1:-1] + ht_r[:, 2:, 1:-1] + ht_r[:, 1:-1, :-2] + ht_r[:, 1:-1, 2:] - 4.0 * ht_r[:, 1:-1, 1:-1]
+                    hp_p_o = (hg_r - G.gauss_t(hg_r, 1.0))[:, 1:-1, 1:-1]
+                    hp_t_o = (ht_r - G.gauss_t(ht_r, 1.0))[:, 1:-1, 1:-1]
+                    sc_oc = sc_r[:, 1:-1, 1:-1].clamp(1.0, 10.0)
+                    err_o = ((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)
+                    per_o = (err_o * oc_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0)
+                    l_ocean = (per_o * has_o).sum() / float(max(n_real, 1))
+        # On synthetic G1 rows, keep deep open ocean (sea > 0.75) quiet without GT target alignment
+        n_syn = int(is_syn.sum())
+        if args.w_ocean > 0.0 and n_syn >= 1:
+            hg_s, sea_s, sc_s = h_gen[is_syn], b["sea"][is_syn], b["sc"][is_syn]
+            oc_ms = (sea_s[:, 1:-1, 1:-1] > 0.75).float()
+            o_cnts = oc_ms.sum(dim=(1, 2))
+            has_os = (o_cnts >= 16.0).float()
+            if float(has_os.sum()) > 0.0:
+                lap_s = hg_s[:, :-2, 1:-1] + hg_s[:, 2:, 1:-1] + hg_s[:, 1:-1, :-2] + hg_s[:, 1:-1, 2:] - 4.0 * hg_s[:, 1:-1, 1:-1]
+                hp_s = (hg_s - G.gauss_t(hg_s, 1.0))[:, 1:-1, 1:-1]
+                sc_os = sc_s[:, 1:-1, 1:-1].clamp(1.0, 10.0)
+                err_os = (hp_s / sc_os).pow(2) + 0.1 * (lap_s / sc_os).pow(2)
+                per_os = (err_os * oc_ms).sum(dim=(1, 2)) / o_cnts.clamp(min=16.0)
+                l_ocean = l_ocean + 0.5 * (per_os * has_os).sum() / float(max(n_syn, 1))
         l_ov = h_gen.new_zeros(())
         if g_done % 4 == 0:
             max_sh = min(28, G.PAD_MARGIN)
@@ -921,7 +1005,8 @@ def distill(args):
                 if use_step2:
                     z2b = z2_pad[:, :, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s]
                     s_mid = torch.full((bs,), float(args.sigma_mid), device=dev)
-                    xb = N.denoise_g2(run_s, xb1.detach() + float(args.sigma_mid) * z2b, s_mid, csp_b, cv).float()
+                    xb1_in = xb1.detach() if args.detach_first else xb1
+                    xb = N.denoise_g2(run_s, xb1_in + float(args.sigma_mid) * z2b, s_mid, csp_b, cv).float()
                 else:
                     xb = xb1
             hb = G.decode_target_t(xb, b["sk_pad"][:, G.PAD_MARGIN + dy_s:G.PAD_MARGIN + G.WIN + dy_s, G.PAD_MARGIN + dx_s:G.PAD_MARGIN + G.WIN + dx_s],
@@ -985,7 +1070,7 @@ def distill(args):
             ev = _eval_student(
                 student_ema, dev, fixture_path, scale_meta, args.amp, student_steps=args.student_steps,
                 sheet_path=out_dir / f"eval_g{g_done:04d}.jpg", title=f"PhaseB {args.student_steps}-step g={g_done}",
-                sigma_mid=args.sigma_mid,
+                sigma_mid=args.sigma_mid, json_path=out_dir / f"eval_g{g_done:04d}.json",
             )
             with open(out_dir / "eval_distill.jsonl", "a") as f:
                 f.write(json.dumps({"phase": "phase_b", "g_step": g_done, **ev}) + "\n")
@@ -995,11 +1080,13 @@ def distill(args):
                 _atomic_save({"ema": student_ema.state_dict(), "g_step": g_done, "score": best_score, "meta": meta}, out_dir / "best.pt")
                 print(f"  [NEW BEST] g={g_done} score={best_score}", flush=True)
             if sync_dir is not None:
-                sync_async(out_dir, sync_dir, (f"eval_g{g_done:04d}.jpg", "best.pt", "eval_distill.jsonl"), wait=False)
+                sync_async(out_dir, sync_dir, (f"eval_g{g_done:04d}.jpg", f"eval_g{g_done:04d}.json", "best.pt", "eval_distill.jsonl"), wait=False)
 
         if args.save_every > 0 and (g_done % args.save_every == 0 or g_done == args.g_steps):
             save_ckpt(wait_sync=False)
 
+    if d8_pool is not None:
+        d8_pool.shutdown(wait=False)
     save_ckpt(wait_sync=True)
     print(f"g2_distill finished in {(time.time() - t_global) / 60.0:.2f} min (ect={ect_done}, g={g_done}, best={best_score})", flush=True)
 
