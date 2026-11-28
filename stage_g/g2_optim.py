@@ -348,15 +348,19 @@ def lake_flatness_loss(h_gen: torch.Tensor, lake_mask: torch.Tensor, lake_told: 
 
 
 def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: torch.Tensor,
-                           sea_mask: torch.Tensor, is_karst: torch.Tensor | None = None) -> torch.Tensor:
+                           sea_mask: torch.Tensor, is_karst: torch.Tensor | None = None,
+                           sample_w: torch.Tensor | None = None, batch_denom: float | None = None) -> torch.Tensor:
     """Scale-normalized excess soft-sink across 2x/4x/8x macro thalweg min-pools on non-karst dry land.
     Drops k=1 so Nyquist rock peaks/karst towers/buttes are never damped, clamps sc_eff in [1, 12] so steep
-    mountains aren't over-amplified, and uses 3x3 real-sink tolerance at k=2 with exact 1x1 at k in (4, 8)."""
+    mountains aren't over-amplified, applies per-sample taper weighting (sample_w / batch_denom) so noisy
+    high-sigma samples never dominate low-sigma samples, and uses 3x3 tolerance at k=2 with exact 1x1 at k=(4,8)."""
     hg, hr = h_gen.float(), h_real.float().detach()
     sc = sc_eff.float().clamp(1.0, 12.0)
     land = (sea_mask.float() < 0.10).float()
     if is_karst is not None:
         land = land * (1.0 - is_karst.float().view(-1, 1, 1))
+    sw = sample_w.float() if sample_w is not None else None
+    denom_b = float(batch_denom) if (batch_denom is not None and batch_denom > 0.0) else float(max(hg.shape[0], 1))
     tot = hg.new_zeros(())
     for k in (2, 4, 8):
         g_k = -F.max_pool2d(-hg[:, None], kernel_size=k, stride=k)[:, 0]
@@ -377,7 +381,13 @@ def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: to
         excess = F.relu(ss_g - ss_r) / s_k
         sl = slice(1, -1)
         m = l_k[:, sl, sl]
-        tot = tot + (excess[:, sl, sl] * m).sum() / m.sum().clamp(min=16.0)
+        if sw is not None:
+            m_cnt = m.sum(dim=(1, 2))
+            has_m = (m_cnt >= 16.0).float()
+            per_b = (excess[:, sl, sl] * m).sum(dim=(1, 2)) / m_cnt.clamp(min=16.0) * has_m
+            tot = tot + (per_b * sw).sum() / denom_b
+        else:
+            tot = tot + (excess[:, sl, sl] * m).sum() / m.sum().clamp(min=16.0)
     return tot / 3.0
 
 

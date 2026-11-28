@@ -475,7 +475,8 @@ def train(args):
                     idx_s = torch.nonzero(w_sink > 0.0, as_tuple=False).squeeze(1)
                     loss_sink = O.minpool_soft_sink_loss(
                         h_pred[idx_s], h_true[idx_s], sc_norm[idx_s], batch["sea"][idx_s], batch["is_karst"][idx_s],
-                    ) * (w_sink[idx_s].sum() / float(bs))
+                        sample_w=w_sink[idx_s], batch_denom=float(bs),
+                    )
                     loss = loss + float(args.sink_w) * loss_sink
                 if args.flat_w > 0.0 and float(w_flat.sum()) > 0.0:
                     gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
