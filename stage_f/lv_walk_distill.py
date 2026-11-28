@@ -116,6 +116,7 @@ def main():
     ap.add_argument("--gan-w", type=float, default=0.02)
     ap.add_argument("--demgrad-w", type=float, default=0.02)
     ap.add_argument("--sharp-w", type=float, default=0.15, help="Asymmetric 1-pixel edge/crest sharpness weight (unpaired-safe)")
+    ap.add_argument("--syn-sharp-w", type=float, default=0.0, help="Shift-invariant symmetric (deficit_mult=1.0) spectral/sharpness weight ONLY on is_syn cascade rows")
     ap.add_argument("--anchor-w", type=float, default=0.05)
     ap.add_argument("--huber-c", type=float, default=0.03)
     ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
@@ -224,7 +225,8 @@ def main():
                 teacher_ema=a.teacher_ema, guide_ema=a.guide_ema, guide=a.guide,
                 student_steps=int(a.student_steps), mid_sigma=float(a.mid_sigma),
                 blur_prob=float(a.blur_prob), scarce_share=float(a.scarce_share),
-                gan_w=a.gan_w, demgrad_w=a.demgrad_w, anchor_w=a.anchor_w, ttur=a.ttur,
+                gan_w=a.gan_w, demgrad_w=a.demgrad_w, sharp_w=float(a.sharp_w), syn_sharp_w=float(a.syn_sharp_w),
+                anchor_w=a.anchor_w, ttur=a.ttur,
                 pass1_prob=float(a.pass1_prob),
                 lv75_onpolicy=bool(lv75_net is not None), lv75_onpolicy_prob=float(a.lv75_onpolicy_prob),
                 zero_worldclim=True)
@@ -570,7 +572,7 @@ def main():
             norm = (x_gen.detach() - d_real).abs().mean((1, 2, 3), keepdim=True).clamp(min=0.05)
             grad_dm = ((d_fake - d_real) / norm).clamp(-5.0, 5.0)
             dmd_tgt = (x_gen.detach() - grad_dm).detach()
-        syn_w_val = 0.65 if (a.demgrad_w > 0 or a.sharp_w > 0) else 1.0
+        syn_w_val = 0.65 if (a.demgrad_w > 0 or a.sharp_w > 0 or a.syn_sharp_w > 0) else 1.0
         w_syn = torch.where(is_syn, syn_w_val, 1.0).view(-1, 1, 1, 1)
         loss_dmd = 0.5 * (w_syn * ((x_gen - dmd_tgt) ** 2)).mean()
 
@@ -589,7 +591,7 @@ def main():
             loss_gan = sum(-lg.mean() for lg in lg_list) / len(lg_list)
 
         sref = (5.0 * dx_t / 30.0).clamp(min=0.04)
-        h_gen_r = _decode_rel_walk(x_gen, cond_sp, dx_t, meta) if (a.demgrad_w > 0 or a.sharp_w > 0) else None
+        h_gen_r = _decode_rel_walk(x_gen, cond_sp, dx_t, meta) if (a.demgrad_w > 0 or a.sharp_w > 0 or a.syn_sharp_w > 0) else None
         loss_dem = torch.zeros((), device=dev)
         if a.demgrad_w > 0:
             with torch.no_grad():
@@ -603,6 +605,12 @@ def main():
                 h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=sref[real_mask], deficit_mult=1.0,
             )
 
+        loss_syn_sharp = torch.zeros((), device=dev)
+        if a.syn_sharp_w > 0 and bool(is_syn.any()):
+            loss_syn_sharp = OP.pixel_sharpness_loss(
+                h_gen_r[is_syn], h_real_clean[is_syn], scale_ref=sref[is_syn], deficit_mult=1.0,
+            ) * is_syn.float().mean()
+
         loss_anc = torch.zeros((), device=dev)
         if a.anchor_w > 0:
             nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0
@@ -611,7 +619,7 @@ def main():
             da = x_gen - x_anc
             loss_anc = (w_syn * (torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c)).mean()
 
-        loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.sharp_w * loss_sharp + a.anchor_w * loss_anc
+        loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.sharp_w * loss_sharp + a.syn_sharp_w * loss_syn_sharp + a.anchor_w * loss_anc
         if not torch.isfinite(loss_g):
             nan_streak += 1
             if nan_streak >= 20:
