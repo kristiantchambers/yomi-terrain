@@ -405,12 +405,13 @@ def train(args):
                         land_in = (batch["sea"][:, 1:-1, 1:-1] < 0.25).float()
                         flat_m = (sl_t < (G1.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 15.0).float() * land_in
                         f_cnt = flat_m.sum(dim=(1, 2))
-                        has_f = (f_cnt >= 16.0).float() * w_flat
+                        w_edm_f = (w_edm[:, 0, 0, 0] / torch.exp(uw[:, 0].detach())).clamp(max=250.0) * w_flat
+                        has_f = (f_cnt >= 16.0).float() * w_edm_f
                         if float(has_f.sum()) > 0.0:
                             f_den = torch.nn.functional.avg_pool2d(flat_m[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=1e-4)
                             lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
                             lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
-                            per_f = ((torch.log(lp7 + 0.25) - torch.log(lt7 + 0.25)).abs() * flat_m).sum(dim=(1, 2)) / f_cnt.clamp(min=16.0)
+                            per_f = ((torch.log(lp7 + 0.25) - torch.log(lt7 + 0.25)).pow(2) * flat_m).sum(dim=(1, 2)) / f_cnt.clamp(min=16.0)
                             loss = loss + float(args.flat_w) * (per_f * has_f).sum() / float(bs)
                     if args.ocean_w > 0.0 and float(w_oc.sum()) > 0.0:
                         oc_m = (batch["sea"][:, 1:-1, 1:-1] > 0.55).float()
