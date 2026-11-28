@@ -653,12 +653,14 @@ class G1ShardDataset:
             deep = np.unpackbits(db[li])[: P * P].reshape(P, P).astype(np.float32)
             c0 = np.array(c7[li], dtype=np.float32)
             sc0 = np.array(sea[li], dtype=np.float32)
-            # Repair legacy g1_pack_v2 shards where offshore open ocean (>1 deg from coast) had sea_c=0:
-            # flood-fill c0 < -0.5 m strictly from existing WBM coastal ocean (sc0 > 0.25) or abyssal cells (< -450 m,
-            # deeper than Earth's lowest dry land, Dead Sea -430.5 m) so inland basins are never touched.
-            if float(c0.min()) < -1.0 and (float(sc0.max()) > 0.25 or float(c0.min()) < -450.0):
+            # Repair legacy g1_pack_v2 shards where offshore open ocean (>1 deg from coast) or shallow >55N shelf had sea_c=0:
+            # flood-fill c0 < -0.5 m from existing WBM coastal ocean (sc0 > 0.25), abyssal cells (< -450 m), or >55N shelf (< -50 m).
+            lat_i = float(self.metas[gi_int].get("lat", 0.0))
+            if float(c0.min()) < -1.0 and (float(sc0.max()) > 0.25 or float(c0.min()) < -450.0 or (lat_i > 55.0 and float(c0.min()) < -50.0)):
                 below = c0 < -0.5
                 seed = (sc0 > 0.25) | (c0 < -450.0)
+                if lat_i > 55.0:
+                    seed = seed | (c0 < -50.0)
                 if seed.any() and below.any():
                     offshore = ndimage.binary_propagation(seed, mask=below)
                     if offshore.any():
@@ -751,8 +753,8 @@ DEFAULT_G1_DROP: dict[str, float] = {
     "plan_hp": 0.20,
     "drain": 0.50,
     "lake": 0.50,
-    "amount_map": 0.40,
-    "amount": 0.40,
+    "amount_map": 0.75,
+    "amount": 0.75,
     "family": 0.15,
 }
 
@@ -930,10 +932,9 @@ def assemble_g1_batch(
 
     keep_all = _keep(dp_cfg.get("all", 0.0))
     keep_hp = _keep(dp_cfg.get("plan_hp", 0.0))
-    # Drop plan_hp 50% on rough buyer sketches (sketch_s >= 0.45) so hard Voronoi edges aren't copied from plan_hp
+    # Drop plan_hp 100% on rough buyer sketches (sketch_s >= 0.45) so hard Voronoi/contour edges NEVER copy through!
     if float(dp_cfg.get("plan_hp", 0.0)) > 0.0:
-        u_sk_hp = torch.rand(B, generator=gen).to(dev, non_blocking=True) if gen is not None else torch.rand(B, device=dev)
-        keep_hp = torch.where(sketch_s >= 0.45, keep_hp * (u_sk_hp >= 0.50).float(), keep_hp)
+        keep_hp = torch.where(sketch_s >= 0.45, torch.zeros_like(keep_hp), keep_hp)
     keep_dr = _keep(dp_cfg.get("drain", 0.0))
     keep_amap = _keep(dp_cfg.get("amount_map", 0.0))
     keep_am = _keep(dp_cfg.get("amount", 0.0))

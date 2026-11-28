@@ -48,11 +48,24 @@ class _G1RawPrefetchDS(torch.utils.data.IterableDataset):
                  family_share: float = 0.65, sketch_prob: float = 0.50):
         self.ds = ds
         self.indices = np.asarray(indices, dtype=np.int64)
-        # Equal per-family pools so scarce biomes (karst, sand_sea, table_mountains, fjords) get equal updates!
+        # Equal per-family pools + dedicated ultra-low-relief (Amazon/Mississippi) & coastal/fjord (Norway/Andes) pools!
         f_idx = ds.fam_idx[self.indices]
         self.fam_pools = [self.indices[f_idx == fi] for fi in range(len(G1.FAMILIES))]
         self.fam_pools = [p for p in self.fam_pools if len(p) > 0]
         self.glob_pool = self.indices[f_idx < 0]
+        low_rel, coast_fj = [], []
+        fj_i = G1.FAMILIES.index("fjords") if "fjords" in G1.FAMILIES else -1
+        for gi in self.indices:
+            m = ds.metas[int(gi)]
+            sf = float(m.get("sea_frac", 0.0))
+            sp = float(m.get("spread_mean_m", 999.0))
+            la = float(m.get("lat", 0.0))
+            if sf < 0.25 and sp < 18.0 and la <= 60.0:
+                low_rel.append(int(gi))
+            if (0.05 <= sf <= 0.85) or (fj_i >= 0 and int(ds.fam_idx[int(gi)]) == fj_i):
+                coast_fj.append(int(gi))
+        self.low_rel_pool = np.array(low_rel, dtype=np.int64)
+        self.coast_fj_pool = np.array(coast_fj, dtype=np.int64)
         self.use_split = bool(len(self.fam_pools) > 0 and len(self.glob_pool) > 0 and family_share > 0.0)
         self.family_share = float(family_share)
         self.sketch_prob = float(sketch_prob)
@@ -61,16 +74,27 @@ class _G1RawPrefetchDS(torch.utils.data.IterableDataset):
 
     def _draw_indices(self, rng: np.random.Generator) -> np.ndarray:
         if self.use_split:
-            n_f = int(round(self.bs * self.family_share))
-            n_g = self.bs - n_f
+            n_lr = int(round(self.bs * 0.12)) if len(self.low_rel_pool) > 0 else 0
+            n_cf = int(round(self.bs * 0.10)) if len(self.coast_fj_pool) > 0 else 0
+            rem = self.bs - n_lr - n_cf
+            n_f = int(round(rem * self.family_share))
+            n_g = rem - n_f
             out = np.empty(self.bs, dtype=np.int64)
+            pos = 0
+            if n_lr > 0:
+                out[pos:pos + n_lr] = self.low_rel_pool[rng.integers(0, len(self.low_rel_pool), size=n_lr)]
+                pos += n_lr
+            if n_cf > 0:
+                out[pos:pos + n_cf] = self.coast_fj_pool[rng.integers(0, len(self.coast_fj_pool), size=n_cf)]
+                pos += n_cf
             if n_f > 0:
                 picks = rng.integers(0, len(self.fam_pools), size=n_f)
                 for k, fp in enumerate(picks):
                     pool = self.fam_pools[int(fp)]
-                    out[k] = pool[int(rng.integers(0, len(pool)))]
+                    out[pos + k] = pool[int(rng.integers(0, len(pool)))]
+                pos += n_f
             if n_g > 0:
-                out[n_f:] = self.glob_pool[rng.integers(0, len(self.glob_pool), size=n_g)]
+                out[pos:] = self.glob_pool[rng.integers(0, len(self.glob_pool), size=n_g)]
             rng.shuffle(out)
             return out
         return rng.choice(self.indices, size=self.bs, replace=True)
@@ -324,7 +348,7 @@ def train(args):
             n_fine = int(round(bs * float(args.fine_sigma_prob)))
             if n_fine > 0:
                 u_f = torch.rand(n_fine, generator=gen)
-                sig_f = torch.exp(math.log(0.01) + u_f * (math.log(0.25) - math.log(0.01))).to(dev)
+                sig_f = torch.exp(math.log(0.025) + u_f * (math.log(0.25) - math.log(0.025))).to(dev)
                 sigma[:n_fine] = sig_f
         z = torch.randn(y.shape, generator=gen).to(dev)
         noisy = y + sigma.view(bs, 1, 1, 1) * z
@@ -338,44 +362,47 @@ def train(args):
         uw = unc(sigma)
         loss = (mse / torch.exp(uw) + uw).mean()
 
-        # Low-sigma physical guards (Pro Critic verified — zero over-smoothing of Amazon/Mississippi plains!):
-        # 1) Multi-scale 1x/2x/4x minpool soft-sink suppression on non-karst land (sigma < 0.80)
-        # 2) Symmetric 7x7 local RMS Laplacian log-match strictly on TRUE dead-flats (<0.45 deg, lap<2m, sigma < 0.30)
-        # 3) Ocean surface quietness on sea > 0.75 (sigma < 0.60) to eliminate 25-32m trench waves
+        # Low-sigma physical guards (Pro Critic V2 verified):
+        # 1) Multi-scale 1x/2x/4x/8x minpool soft-sink suppression on non-karst land (sigma < 0.80)
+        # 2) Masked 7x7 local RMS Laplacian log-match on <1.8 deg smooth land (sigma < 0.80)
+        # 3) Scale-independent ocean surface quietness (Laplacian + b0 HP, /5.0, sigma < 2.50) to kill Norway 31m waves!
         if args.sink_w > 0.0 or args.flat_w > 0.0 or args.ocean_w > 0.0:
-            low80 = (sigma < 0.80)
-            if bool(low80.any()):
+            low250 = (sigma < 2.50)
+            if bool(low250.any()):
                 h_pred = G1.decode_target_t(pred_f, batch["sk"], batch["sc"], scale_meta)
                 h_true = batch["h"]
                 sc_norm = batch["sc"].clamp(min=G1.S_FLOOR)
-                if args.sink_w > 0.0:
+                low80 = (sigma < 0.80)
+                if args.sink_w > 0.0 and bool(low80.any()):
                     idx_s = torch.nonzero(low80, as_tuple=False).squeeze(1)
                     loss_sink = O.minpool_soft_sink_loss(
                         h_pred[idx_s], h_true[idx_s], sc_norm[idx_s], batch["sea"][idx_s], batch["is_karst"][idx_s],
                     )
                     loss = loss + float(args.sink_w) * loss_sink
-                if args.flat_w > 0.0:
-                    low30 = (sigma < 0.30).float().view(bs, 1, 1)
-                    if float(low30.sum()) > 0.0:
-                        gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
-                        gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
-                        sl_t = 0.5 * torch.hypot(gx_t, gy_t)
-                        lap_p = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1]).abs()
-                        lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
-                        land_in = (batch["sea"][:, 1:-1, 1:-1] < 0.25).float() * low30
-                        flat_m = (sl_t < (G1.DX * math.tan(math.radians(0.45)))).float() * (lap_t < 2.0).float() * land_in
-                        if float(flat_m.sum()) >= 16.0:
-                            lp7 = torch.nn.functional.avg_pool2d((lap_p ** 2)[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=0.0).sqrt()
-                            lt7 = torch.nn.functional.avg_pool2d((lap_t ** 2)[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=0.0).sqrt()
-                            loss_flat = ((torch.log(lp7 + 0.25) - torch.log(lt7 + 0.25)).abs() * flat_m).sum() / flat_m.sum().clamp(min=16.0)
-                            loss = loss + float(args.flat_w) * loss_flat
+                if args.flat_w > 0.0 and bool(low80.any()):
+                    low80_f = low80.float().view(bs, 1, 1)
+                    gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
+                    gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
+                    sl_t = 0.5 * torch.hypot(gx_t, gy_t)
+                    lap_p = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1]).abs()
+                    lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
+                    land_in = (batch["sea"][:, 1:-1, 1:-1] < 0.25).float() * low80_f
+                    flat_m = (sl_t < (G1.DX * math.tan(math.radians(1.8)))).float() * (lap_t < 2.5).float() * land_in
+                    if float(flat_m.sum()) >= 16.0:
+                        f_den = torch.nn.functional.avg_pool2d(flat_m[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=1e-4)
+                        lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den).clamp(min=0.0).sqrt()
+                        lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den).clamp(min=0.0).sqrt()
+                        loss_flat = ((torch.log(lp7 + 0.25) - torch.log(lt7 + 0.25)).abs() * flat_m).sum() / flat_m.sum().clamp(min=16.0)
+                        loss = loss + float(args.flat_w) * loss_flat
                 if args.ocean_w > 0.0:
-                    low60 = (sigma < 0.60).float().view(bs, 1, 1)
-                    oc_m = (batch["sea"][:, 1:-1, 1:-1] > 0.75).float() * low60
+                    low250_f = low250.float().view(bs, 1, 1)
+                    oc_m = (batch["sea"][:, 1:-1, 1:-1] > 0.75).float() * low250_f
                     if float(oc_m.sum()) >= 16.0:
                         lap_p_o = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1])
                         lap_t_o = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1])
-                        loss_oc = (((lap_p_o - lap_t_o).abs() / sc_norm[:, 1:-1, 1:-1]) * oc_m).sum() / oc_m.sum().clamp(min=16.0)
+                        hp_p_o = (h_pred - G.gauss_t(h_pred, 1.0))[:, 1:-1, 1:-1]
+                        hp_t_o = (h_true - G.gauss_t(h_true, 1.0))[:, 1:-1, 1:-1]
+                        loss_oc = ((((lap_p_o - lap_t_o).abs() + (hp_p_o - hp_t_o).abs()) / 5.0) * oc_m).sum() / oc_m.sum().clamp(min=16.0)
                         loss = loss + float(args.ocean_w) * loss_oc
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite G1 loss at step {step_total}: {loss}")

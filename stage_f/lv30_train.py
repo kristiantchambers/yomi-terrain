@@ -507,7 +507,7 @@ def main():
         u_w = unc(sigma)
         loss = (mse / torch.exp(u_w) + u_w).mean()
         if a.struct_w > 0.0:
-            w_sig = ((1.0 - sigma / 0.15).clamp(min=0.0) * keep_all_u).view(B, 1, 1, 1)
+            w_sig = ((1.0 - sigma / 0.03).clamp(min=0.0) * keep_all_u).view(B, 1, 1, 1)
             if float(w_sig.sum()) > 0.0:
                 sc_e = sc_w_u.float().clamp(min=0.05) * float(meta["y_scale"])
                 hp_d = pred_f * sc_e
@@ -516,11 +516,7 @@ def main():
                 lp_y = hp_y[:, :, :-2, 1:-1] + hp_y[:, :, 2:, 1:-1] + hp_y[:, :, 1:-1, :-2] + hp_y[:, :, 1:-1, 2:] - 4.0 * hp_y[:, :, 1:-1, 1:-1]
                 gx_d, gy_d = hp_d[:, :, 1:-1, 2:] - hp_d[:, :, 1:-1, :-2], hp_d[:, :, 2:, 1:-1] - hp_d[:, :, :-2, 1:-1]
                 gx_y, gy_y = hp_y[:, :, 1:-1, 2:] - hp_y[:, :, 1:-1, :-2], hp_y[:, :, 2:, 1:-1] - hp_y[:, :, :-2, 1:-1]
-                gd_d = torch.sqrt(gx_d * gx_d + gy_d * gy_d + 1e-6)
-                gd_y = torch.sqrt(gx_y * gx_y + gy_y * gy_y + 1e-6)
-                st_err = (0.5 * (lp_d - lp_y).abs() + 0.5 * (lp_d.abs() - lp_y.abs()).abs()
-                          + 0.25 * ((gx_d - gx_y).abs() + (gy_d - gy_y).abs())
-                          + 0.25 * (gd_d - gd_y).abs()) / sc_e[:, :, 1:-1, 1:-1]
+                st_err = (0.5 * (lp_d - lp_y).abs() + 0.25 * ((gx_d - gx_y).abs() + (gy_d - gy_y).abs())) / sc_e[:, :, 1:-1, 1:-1]
                 loss = loss + float(a.struct_w) * (st_err * w_sig).sum() / (B * st_err.shape[-2] * st_err.shape[-1])
 
         if not torch.isfinite(loss):

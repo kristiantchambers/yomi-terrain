@@ -467,18 +467,20 @@ def train(args):
                     )
                     loss = loss + float(args.sink_w) * loss_sink
                 if args.flat_w > 0.0:
-                    low25 = (sigma < 0.25).float().view(bs, 1, 1)
-                    if float(low25.sum()) > 0.0:
+                    low40 = (sigma < 0.40).float().view(bs, 1, 1)
+                    if float(low40.sum()) > 0.0:
                         gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
                         gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
                         sl_t = 0.5 * torch.hypot(gx_t, gy_t)
                         lap_p = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1]).abs()
                         lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
-                        land_in = (batch["sea"][:, 1:-1, 1:-1] < 0.25).float() * low25
-                        flat_m = (sl_t < (G.DX * math.tan(math.radians(0.45)))).float() * (lap_t < 1.5).float() * land_in
+                        land_in = (batch["sea"][:, 1:-1, 1:-1] < 0.25).float() * low40
+                        # Match exam240 ownflat (<2 deg, lap_t < 1.5m) with strictly MASKED 7x7 RMS so mesa cliffs NEVER bleed into flats!
+                        flat_m = (sl_t < (G.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 1.5).float() * land_in
                         if float(flat_m.sum()) >= 16.0:
-                            lp7 = torch.nn.functional.avg_pool2d((lap_p ** 2)[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=0.0).sqrt()
-                            lt7 = torch.nn.functional.avg_pool2d((lap_t ** 2)[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=0.0).sqrt()
+                            f_den = torch.nn.functional.avg_pool2d(flat_m[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=1e-4)
+                            lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den).clamp(min=0.0).sqrt()
+                            lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den).clamp(min=0.0).sqrt()
                             loss_flat = ((torch.log(lp7 + 0.25) - torch.log(lt7 + 0.25)).abs() * flat_m).sum() / flat_m.sum().clamp(min=16.0)
                             loss = loss + float(args.flat_w) * loss_flat
 
