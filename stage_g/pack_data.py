@@ -525,7 +525,7 @@ class G2ShardDataset:
         self._paired_cop_pool = tr[p_tr & (self.source_is_lidar[tr] <= 0.5)]
         non_p = tr[~p_tr] if (len(self._paired_lid_pool) > 0 and len(self._paired_cop_pool) > 0) else tr
         f_tr = self.fam_idx[non_p]
-        hard_fams = {G.FAMILIES.index(fn) for fn in ("table_mountains", "karst", "karst_plateau", "granite_domes", "volcanic_highlands") if fn in G.FAMILIES}
+        boost_fams = {G.FAMILIES.index(fn) for fn in ("table_mountains",) if fn in G.FAMILIES}
         relief_filtered_fams = {G.FAMILIES.index(fn) for fn in ("karst", "table_mountains") if fn in G.FAMILIES}
         fam_pools = []
         fam_weights = []
@@ -535,13 +535,13 @@ class G2ShardDataset:
                 if fi in relief_filtered_fams and len(self.metas) == self.n:
                     keep = np.array([
                         float(self.metas[int(gi)].get("sea_frac", 0.0)) < 0.15
-                        and float(self.metas[int(gi)].get("spread_mean_m", 0.0)) >= 12.0
+                        and float(self.metas[int(gi)].get("spread_mean_m", 0.0)) >= 8.0
                         for gi in pool
                     ], dtype=bool)
                     if int(keep.sum()) >= 32:
                         pool = pool[keep]
                 fam_pools.append(pool)
-                w_f = 2.0 if fi in hard_fams else 1.0
+                w_f = 1.5 if fi in boost_fams else 1.0
                 fam_weights.append(w_f)
         self._fam_probs = np.array(fam_weights, dtype=np.float64)
         if len(self._fam_probs) > 0:
@@ -673,7 +673,7 @@ DEFAULT_DROP: dict[str, float] = {
     "drain": 0.25,
     "source": 0.15,
     "lake": 0.50,
-    "family": 0.15,
+    "family": 0.25,
 }
 
 
