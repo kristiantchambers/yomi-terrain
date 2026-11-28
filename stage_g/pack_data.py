@@ -526,13 +526,22 @@ class G2ShardDataset:
         non_p = tr[~p_tr] if (len(self._paired_lid_pool) > 0 and len(self._paired_cop_pool) > 0) else tr
         f_tr = self.fam_idx[non_p]
         hard_fams = {G.FAMILIES.index(fn) for fn in ("table_mountains", "karst", "karst_plateau", "granite_domes", "volcanic_highlands") if fn in G.FAMILIES}
+        relief_filtered_fams = {G.FAMILIES.index(fn) for fn in ("karst", "table_mountains") if fn in G.FAMILIES}
         fam_pools = []
         fam_weights = []
         for fi in range(len(G.FAMILIES)):
             pool = non_p[f_tr == fi]
             if len(pool) > 0:
+                if fi in relief_filtered_fams and len(self.metas) == self.n:
+                    keep = np.array([
+                        float(self.metas[int(gi)].get("sea_frac", 0.0)) < 0.15
+                        and float(self.metas[int(gi)].get("spread_mean_m", 0.0)) >= 12.0
+                        for gi in pool
+                    ], dtype=bool)
+                    if int(keep.sum()) >= 32:
+                        pool = pool[keep]
                 fam_pools.append(pool)
-                w_f = 3.0 if fi in hard_fams else 1.0
+                w_f = 2.0 if fi in hard_fams else 1.0
                 fam_weights.append(w_f)
         self._fam_probs = np.array(fam_weights, dtype=np.float64)
         if len(self._fam_probs) > 0:

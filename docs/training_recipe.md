@@ -64,7 +64,7 @@ Run all 6 checks before starting a fresh teacher run:
 | Stage | Module | Margin (`PAD_MARGIN` / `I0`) | `HP_CELLS` (`4σ`) | `BAND_CELLS` (`4σ`) | Reach Check (`<= Margin`) | Special Invariants |
 |---|---|---:|---:|---:|---|---|
 | **World Builder (1 km)** | `stage_g/g1_geometry.py` | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32`; `AMAP=8.0` (`4σ=32 <= 32`) | `S_FLOOR=0.35 m` + floodplain-inclusive `fit_scale_g1` (`hs>0.5 & rr>0.45`), coarse-`c7` `sea_c`-separated `sc_eff` (26× less trench/cliff bleed), wide `4.0/4.0` Voronoi scale floor (`sketch_s > 0`), `keep_hp=0` if `sketch_s>=0.45`, `amap * (1 - oc64)`, `>55N` shelf sea-mask repair |
-| **Mid-Scale (240 m)** | `stage_g/g2_train.py` CLI (`--hp-cells 2.0 --band-cells 2.5`) | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32` | `3×` boost on `table_mountains`/`karst`/`karst_plateau`/`granite_domes`/`volcanic_highlands`, macro `(2,4,8)` sink guard (`sink_w=0.08`, `clamp[1,12]`), `<2°` masked flat RMS (`0.025`) |
+| **Mid-Scale (240 m)** | `stage_g/g2_train.py` CLI (`--hp-cells 2.0 --band-cells 2.5`) | `32` px | `2.0` (`8`) | `2.5` (`10`) | `8 + 10 = 18 <= 32` | `2×` boost on `table_mountains`/`karst`/`karst_plateau`/`granite_domes`/`volcanic_highlands` with dry high-relief filter (`sea_frac < 0.15 & spread_mean_m >= 12 m`) on `karst`/`table_mountains` pools, `--family-share 0.65 --paired-share 0.25`, macro `(2,4,8)` sink guard (`sink_w=0.08`, `clamp[1,12]`), `<2°` masked flat RMS (`0.025`) |
 | **30 m Terrain** | `stage_f/lv30_inputs.py` | `128` px | `8.0` (`32`) | `7.0` (`28`) | `32 + 28 = 60 <= 128` | `220` held-out boxes (`boxes` + `half_km`), two-sided `s240` coarse degradation (`60%` soft / `40%` chatter), `blur_plane = 0`, 15% scarce karst/pillar pool |
 | **7.5 m Terrain** | `stage_f/level_inputs.py` | `64` px (`MARGIN7`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | Direct `tgt = res`, `fit()` `(sv>0.05)&(rv>0.015)`, feathered bare-earth margin, `beds()` `cnt>=16`, `coarse_deg_prob=0.45` (soft `0.20–0.75`, atten `0.60–0.88`), `stride=192` + `tent(256)` draw, normalized `label`, `rim_w=1.0`, `amount_mean` preserved |
 | **Walkable Detail (2/1/0.5 m)** | `stage_f/lv_walk_inputs.py` | `64` px (`I0`) | `6.0` (`24`) | `5.0` (`20`) | `24 + 20 = 44 <= 64` | `256×256` strata beds via 512-bin GPU 1D LUT (`max_err < 0.001`), two-sided Pass-1 degradation on `33%` of `dx < 0.75` (`15%` on 1m/2m; chatter `alpha 0.07–0.20, eps 0.025–0.08`), `BLUR_BUCKETS <= 0.35`, `--drop-amount 0.55`, `--scarce-share 0.20` (`canyon`/`table_mountains`/`karst_plateau`/`fjords`), `cop0` DC-centered in both train & exam |
@@ -104,7 +104,7 @@ python3 -u stage_g/g2_train.py \
   --sync-dir gdrive:yomi-terrain/g2/v3_fresh/teacher \
   --steps-256 100000 --bs-256 64 --adam-lr 0.0002 --warmup 2000 --lr-ref 20000 \
   --guide-steps 20000,45000,55000,75000 \
-  --family-share 0.75 --paired-share 0.20 \
+  --family-share 0.65 --paired-share 0.25 \
   --hp-cells 2.0 --band-cells 2.5 --blur-prob 0.30 \
   --fine-sigma-prob 0.20 --sink-w 0.08 --flat-w 0.025 \
   --log-every 100 --val-every 2500 --save-every 2500 \
