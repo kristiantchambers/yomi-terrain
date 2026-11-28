@@ -472,10 +472,11 @@ def main():
     ap.add_argument("--share-1m", type=float, default=0.25)
     ap.add_argument("--share-05m", type=float, default=0.40)
     ap.add_argument("--family-balance", type=float, default=0.65, help="Fraction of each scale pool drawn equally across terrain families")
-    ap.add_argument("--fine-sigma-prob", type=float, default=0.25, help="Fraction of batch drawn from low-sigma [0.02, 0.50] for 1-px rock sharpness")
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.35, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
+    ap.add_argument("--struct-w", type=float, default=0.08, help="Low-sigma (<=0.15) symmetric 1-px Laplacian+gradient structural match weight")
     ap.add_argument("--blur-prob", type=float, default=0.20)
     ap.add_argument("--exam-every", type=int, default=20000)
-    ap.add_argument("--exam-steps", type=int, default=20)
+    ap.add_argument("--exam-steps", type=int, default=36)
     ap.add_argument("--exam-quick", action="store_true")
     ap.add_argument("--milestone-every", type=int, default=20000)
     ap.add_argument("--log-every", type=int, default=200)
@@ -608,17 +609,33 @@ def main():
                 use_fine = torch.rand(B, generator=gen) < float(a.fine_sigma_prob)
                 if use_fine.any():
                     u_f = torch.rand(int(use_fine.sum()), generator=gen)
-                    sigma[use_fine] = torch.exp(math.log(0.02) + u_f * (math.log(0.50) - math.log(0.02)))
+                    sigma[use_fine] = torch.exp(math.log(LN.SMIN) + u_f * (math.log(0.50) - math.log(LN.SMIN)))
             sigma = sigma.to(dev, non_blocking=True)
             noise = torch.randn(y.shape, generator=gen).to(dev, non_blocking=True)
             x_t = y + sigma.view(-1, 1, 1, 1) * noise
 
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=a.amp and dev.type in ("cuda", "cpu")):
                 pred = LN.denoise(run, x_t, sigma, cond_sp, cond_vec)
+            pred_f = pred.float()
             w_edm = ((sigma ** 2 + 1.0) / (sigma ** 2)).view(-1, 1, 1, 1)
-            mse = (w_edm * ((pred.float() - y) ** 2)).mean((1, 2, 3))
+            mse = (w_edm * ((pred_f - y) ** 2)).mean((1, 2, 3))
             u_w = unc(sigma)
             loss = (mse / torch.exp(u_w) + u_w).mean()
+
+            # Low-sigma (<=0.15) symmetric 1-px Laplacian + gradient magnitude L1 match:
+            # sharpens fine 0.5m/1m/2m rock grit & cliff crests AND eliminates flat-ground micro-sandpaper!
+            if a.struct_w > 0.0:
+                low_m = (sigma <= 0.15).float().view(B, 1, 1, 1)
+                if float(low_m.sum()) > 0.0:
+                    sc_e = torch.exp(cond_sp[:, 2:3].float() * 3.0).clamp(min=1e-4) * float(meta["y_scale"])
+                    hp_d = pred_f * sc_e
+                    hp_y = y.float() * sc_e
+                    lp_d = (hp_d[:, :, :-2, 1:-1] + hp_d[:, :, 2:, 1:-1] + hp_d[:, :, 1:-1, :-2] + hp_d[:, :, 1:-1, 2:] - 4.0 * hp_d[:, :, 1:-1, 1:-1]).abs()
+                    lp_y = (hp_y[:, :, :-2, 1:-1] + hp_y[:, :, 2:, 1:-1] + hp_y[:, :, 1:-1, :-2] + hp_y[:, :, 1:-1, 2:] - 4.0 * hp_y[:, :, 1:-1, 1:-1]).abs()
+                    gd_d = torch.sqrt((hp_d[:, :, 1:-1, 2:] - hp_d[:, :, 1:-1, :-2]).pow(2) + (hp_d[:, :, 2:, 1:-1] - hp_d[:, :, :-2, 1:-1]).pow(2) + 1e-6)
+                    gd_y = torch.sqrt((hp_y[:, :, 1:-1, 2:] - hp_y[:, :, 1:-1, :-2]).pow(2) + (hp_y[:, :, 2:, 1:-1] - hp_y[:, :, :-2, 1:-1]).pow(2) + 1e-6)
+                    st_err = ((lp_d - lp_y).abs() + 0.5 * (gd_d - gd_y).abs()) / sc_e[:, :, 1:-1, 1:-1]
+                    loss = loss + float(a.struct_w) * (st_err * low_m).sum() / (low_m.sum() * st_err.shape[-2] * st_err.shape[-1]).clamp(min=1.0)
 
             if not torch.isfinite(loss):
                 ok_step = False
