@@ -241,7 +241,13 @@ def main():
             d_warmed = False
             dmd_done = 0
             best_score = float("inf")
-        print(f"resumed lv-walk: ect={ect_done}/{a.ect_steps} dmd={dmd_done}/{a.dmd_steps} d_warmed={d_warmed} best={best_score}", flush=True)
+        for pg in opt_g.param_groups:
+            pg["lr"] = a.lr
+        for pg in opt_fake.param_groups:
+            pg["lr"] = a.fake_lr
+        for pg in opt_disc.param_groups:
+            pg["lr"] = a.disc_lr
+        print(f"resumed lv-walk: ect={ect_done}/{a.ect_steps} dmd={dmd_done}/{a.dmd_steps} d_warmed={d_warmed} best={best_score} lrs=({a.lr:.1e},{a.fake_lr:.1e},{a.disc_lr:.1e})", flush=True)
 
     student, run_s = cuda_speed(student, a.speed)
     teacher, run_t = cuda_speed(teacher, a.speed)
@@ -521,7 +527,7 @@ def main():
             norm = (x_gen.detach() - d_real).abs().mean((1, 2, 3), keepdim=True).clamp(min=0.05)
             grad_dm = ((d_fake - d_real) / norm).clamp(-5.0, 5.0)
             dmd_tgt = (x_gen.detach() - grad_dm).detach()
-        w_syn = torch.where(is_syn, 0.50, 1.0).view(-1, 1, 1, 1)
+        w_syn = torch.where(is_syn, 0.65, 1.0).view(-1, 1, 1, 1)
         loss_dmd = 0.5 * (w_syn * ((x_gen - dmd_tgt) ** 2)).mean()
 
         loss_gan = torch.zeros((), device=dev)
@@ -548,15 +554,10 @@ def main():
             loss_dem = OP.r3gan_g_loss(lr_dem, lf_dem)
 
         loss_sharp = torch.zeros((), device=dev)
-        if a.sharp_w > 0:
-            if int(real_mask.sum()) >= 2:
-                loss_sharp = loss_sharp + OP.pixel_sharpness_loss(
-                    h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=sref[real_mask], deficit_mult=1.35,
-                )
-            if int(is_syn.sum()) >= 2:
-                loss_sharp = loss_sharp + 0.35 * OP.pixel_sharpness_loss(
-                    h_gen_r[is_syn], h_real_clean[is_syn], scale_ref=sref[is_syn], deficit_mult=1.35,
-                )
+        if a.sharp_w > 0 and int(real_mask.sum()) >= 2:
+            loss_sharp = OP.pixel_sharpness_loss(
+                h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=sref[real_mask], deficit_mult=1.0,
+            )
 
         nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0
         with torch.no_grad():
