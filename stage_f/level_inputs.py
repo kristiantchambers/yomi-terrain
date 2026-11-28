@@ -16,13 +16,13 @@ import numpy as np
 from scipy import ndimage as nd
 
 DX = 7.5
-BAND = 24.0             # cells: the target's high-pass (180 m sigma; keeps 93.6% of 120-240 m, fits in 256x256)
-HP = 8.0                # cells: Copernicus's own high-pass for s (60 m)
-S_FLOOR = 0.05          # m: least s (a dead-flat plain still has a finite scale)
+BAND = 10.0             # cells: local scale envelope (75 m sigma, 4σ=40 cells; HP+BAND reach 24+40=64 == MARGIN7, ZERO mirror overflow!)
+HP = 6.0                # cells: coarse high-pass for s (45 m sigma, 4σ=24 cells; matches lv_walk_inputs 4x upsampling parity)
+S_FLOOR = 0.0375        # m: least s (= 0.005 * 7.5 m, matching lv_walk_inputs S_FLOOR_SLOPE=0.005)
 STEEP = np.tan(np.radians(50.0))     # a cliff, as the exam counts it
-BED_DZ = 15.0
+BED_DZ = 5.0            # m: fine elevation bin capturing narrow canyon strata ledges
 BED_SCALE = 0.5         # 50% steep fraction -> 1.0 (matches [0, 1] StrataData rock resistance range)
-MARGIN7 = 64            # 16 cells at 30 m = 64 cells at 7.5 m of real Copernicus padding on each side
+MARGIN7 = 64            # 16 cells at 30 m = 64 cells at 7.5 m of real coarse padding on each side
 
 # Precomputed 4x cubic B-spline weights & grid-mirror indices for 96x96 -> 384x384 (1.0 ms, 1.7e-13 vs map_coordinates)
 _U384 = (np.arange(384) + 0.5) * 0.25 - 0.5
@@ -62,7 +62,8 @@ def up30_pad(c30):
 
 
 def target(res):
-    return res - gauss(res, BAND)
+    # Direct bare-earth residual (res = h75 - up30(c30_bare)): zero unpadded BAND mirror error, exact match to draw()!
+    return np.asarray(res, np.float64)
 
 
 def cop_size(cop7):
@@ -101,14 +102,18 @@ def beds_from_window(res, c30, z_jitter_m=0.0):
 
 
 def fit(pairs):
-    """A0 and BETA from (cop_pad_384, res_256) windows: line through log target size against log s, by 240 m patch."""
+    """A0 and BETA from (cop_pad_384, res_256) windows: line through log target size against log s (filtering S_FLOOR flats)."""
     xs, ys = [], []
     for cop7, res in pairs:
         s = cop_size(cop7)[MARGIN7:-MARGIN7, MARGIN7:-MARGIN7] if cop7.shape[0] == res.shape[0] + 2 * MARGIN7 else cop_size(cop7)
         r = real_size(target(res))
-        m = slice(24, -24, 32)
-        xs.append(np.log(s[m, m]).ravel())
-        ys.append(np.log(np.maximum(r[m, m], 1e-3)).ravel())
+        m = slice(24, -24, 16)
+        sv = s[m, m].ravel()
+        rv = r[m, m].ravel()
+        ok = (sv > 0.15) & (rv > 0.05)
+        if ok.any():
+            xs.append(np.log(sv[ok]))
+            ys.append(np.log(rv[ok]))
     x, y = np.concatenate(xs), np.concatenate(ys)
     beta, la0 = np.polyfit(x, y, 1)
     left = y - (la0 + beta * x)
@@ -159,7 +164,7 @@ def up30_t(c30, n=384, first=0):
     return sum(w[a].view(1, 1, -1) * rows[:, :, idx[a]] for a in range(4))
 
 
-def gpu_planes(res, c30, area30, a0, beta, y_scale):
+def gpu_planes(res, c30, area30, a0, beta, y_scale, amount_mean=0.0, tgt_override=None):
     """Vectorized GPU plane builder from batch (res [B,256,256], c30 [B,96,96], area30 [B,96,96]). Zero syncs.
     Clamps BEFORE sqrt so cuDNN FFT/TF32 negative ringing (~-1e-6 on flat ground) can never produce NaN!"""
     import torch
@@ -171,12 +176,12 @@ def gpu_planes(res, c30, area30, a0, beta, y_scale):
     cop7 = cop_pad[:, sl, sl]
     cop_hp = (hp_pad[:, sl, sl] / 20.0).clamp(-30.0, 30.0)
     sc = a0 * s_pad[:, sl, sl] ** beta
-    tgt = res - gauss_t(res, BAND)
-    y = torch.nan_to_num(tgt / (sc * y_scale), nan=0.0, posinf=0.0, neginf=0.0).clamp(-25.0, 25.0)
-    # De-leaked per-tile regional roughness scalar (one float per 256x256 tile, interior 224x224)
+    tgt = tgt_override if tgt_override is not None else res
+    y = torch.nan_to_num(tgt / (sc * y_scale), nan=0.0, posinf=0.0, neginf=0.0).clamp(-12.0, 12.0)
+    # De-leaked per-tile regional roughness scalar centered on dataset median amount_mean
     r_rms = torch.sqrt((tgt[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
     n_rms = torch.sqrt((sc[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
-    amount = torch.log(r_rms / n_rms).clamp(-2.5, 2.5)
+    amount = (torch.log(r_rms / n_rms) - float(amount_mean)).clamp(-2.5, 2.5)
     drain = (F.interpolate(area30[:, None, 16:-16, 16:-16], size=(256, 256), mode="bilinear", align_corners=False)[:, 0] / 10.0).clamp(0.0, 2.0)
     return {"y": y, "cop7": cop7, "cop_hp": cop_hp, "log_scale": (torch.log(sc) / 3.0).clamp(-4.0, 4.0), "drain": drain, "amount": amount}
 

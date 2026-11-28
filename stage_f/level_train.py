@@ -76,21 +76,38 @@ def _dihedral(a, q):
     return a
 
 
+def _feather_bare_margin(c_full: np.ndarray, c_in: np.ndarray, off: int) -> np.ndarray:
+    """Replace c_full[off:off+m, off:off+m] with bare-earth c_in and smoothly extrapolate the per-edge
+    canopy/datum offset into the outer ring so there is ZERO discontinuity seam at the perimeter."""
+    m = c_in.shape[0]
+    H, W = c_full.shape
+    c_old = c_full[off:off + m, off:off + m]
+    diff_in = c_in - c_old
+    med_off = float(np.median(np.concatenate([diff_in[0, :], diff_in[-1, :], diff_in[1:-1, 0], diff_in[1:-1, -1]])))
+    # Build smooth 2D offset field: exact diff_in on the perimeter of [off:off+m], decaying smoothly to med_off outward
+    yy = np.arange(H)[:, None]
+    xx = np.arange(W)[None, :]
+    cy = np.clip(yy - off, 0, m - 1)
+    cx = np.clip(xx - off, 0, m - 1)
+    dy = np.maximum(0, np.maximum(off - yy, yy - (off + m - 1)))
+    dx = np.maximum(0, np.maximum(off - xx, xx - (off + m - 1)))
+    dist = np.hypot(dy, dx)
+    edge_diff = diff_in[cy, cx]
+    # Smooth along edge to avoid single-pixel spikes projecting outward, then exponential decay over 6 cells
+    edge_diff = LI.gauss(edge_diff, 1.5)
+    w_decay = np.exp(-dist / 6.0)
+    shift = med_off + w_decay * (edge_diff - med_off)
+    c_bare = c_full + shift
+    c_bare[off:off + m, off:off + m] = c_in
+    return c_bare
+
+
 def _rederive_bare_earth_c30(r: np.ndarray, c: np.ndarray, blur_s: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
-    """Blueprint v3.2 Phase 4 fix: derive bare-earth c30 = avg_4x4(lidar7.5) inside the 64x64 interior
-    and rim-align the 16-cell outer margin seamlessly so c30 is free of Copernicus canopy bias and
-    res_bare = fine - up30(c30_bare) matches C++ runtime.cpp:1630-1665. Optional mild blur_s (0.15-0.40)
-    keeps lv75 equally sharp on both bare-earth lv30 v3 outputs and slightly softer cop30 exam inputs."""
+    """Derive bare-earth c30 = avg_4x4(lidar7.5) inside the 64x64 interior with zero-step feathered outer ring."""
     cop_pad = LI.up30_pad(c)
     h75 = cop_pad[LI.MARGIN7:LI.MARGIN7 + 256, LI.MARGIN7:LI.MARGIN7 + 256] + r.astype(np.float64)
     c30_in = h75.reshape(64, 4, 64, 4).mean(axis=(1, 3))
-    c_old_in = c[16:80, 16:80]
-    # Rim offset between bare-earth lidar30 and legacy cop30 at the 64x64 perimeter -> smooth shift on outer ring
-    rim_old = np.concatenate([c_old_in[0, :], c_old_in[-1, :], c_old_in[1:-1, 0], c_old_in[1:-1, -1]])
-    rim_new = np.concatenate([c30_in[0, :], c30_in[-1, :], c30_in[1:-1, 0], c30_in[1:-1, -1]])
-    off = float(np.median(rim_new - rim_old))
-    c_bare = (c + off).astype(np.float64)
-    c_bare[16:80, 16:80] = c30_in
+    c_bare = _feather_bare_margin(c.astype(np.float64), c30_in, 16)
     if blur_s > 0.0:
         c_bare = LI.gauss(c_bare, blur_s)
     cop_bare_pad = LI.up30_pad(c_bare)
@@ -183,8 +200,8 @@ class Packs:
             c = np.nan_to_num(self.base[i] + np.array(self.cop[pi][wi], dtype=np.float64) * 0.125, nan=0.0, posinf=0.0, neginf=0.0)
             ar = np.nan_to_num(np.array(self.area[pi][wi], dtype=np.float32), nan=3.0, posinf=12.0, neginf=2.95)
             if self.bare_earth_c30:
-                bs_aug = float(rng.uniform(0.15, 0.40)) if rng.random() < 0.25 else 0.0
-                r, c = _rederive_bare_earth_c30(r, c, blur_s=bs_aug)
+                # Keep c_bare clean on CPU; realistic two-sided lv30 degradation runs vectorized on GPU against clean h75!
+                r, c = _rederive_bare_earth_c30(r, c, blur_s=0.0)
             zj = float(rng.normal(0.0, beds_jitter)) if beds_jitter > 0 else 0.0
             bd = np.nan_to_num(LI.beds_from_window(r, c, z_jitter_m=zj), nan=0.0, posinf=1.0, neginf=0.0)
             q = int(rng.integers(0, 8))
@@ -228,18 +245,64 @@ def fit_scale(packs, rng, n=1500):
         pairs.append((cop_pad, res))
     f = LI.fit(pairs)
     sl = slice(LI.MARGIN7, LI.MARGIN7 + 256)
+    ams = []
     for cop_pad, res in pairs[:500]:
         sc = LI.scale(cop_pad, f["a0"], f["beta"])[sl, sl]
-        ys.append((LI.target(res) / sc)[16:-16, 16:-16].ravel()[::7])
+        tgt = LI.target(res)
+        ys.append((tgt / sc)[16:-16, 16:-16].ravel()[::7])
+        r_rms = math.sqrt(max(float(np.mean(tgt[16:-16, 16:-16] ** 2)), 1e-6))
+        s_rms = math.sqrt(max(float(np.mean(sc[16:-16, 16:-16] ** 2)), 1e-6))
+        ams.append(math.log(r_rms / s_rms))
     f["y_scale"] = float(np.sqrt(np.mean(np.concatenate(ys) ** 2)))
+    f["amount_mean"] = round(float(np.median(ams)), 4) if ams else 0.0
     return f
 
 
-def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount_noise, gen, return_sc=False):
-    """Fully vectorized GPU assembly (zero Python loops, zero CUDA syncs) -> (y, cond_sp, cond_vec)."""
+def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount_noise, gen,
+                       return_sc=False, coarse_deg_prob=0.30):
+    """Fully vectorized GPU assembly with two-sided lv30 coarse degradation (soft + chattery) against clean h75."""
     dev = res.device
     B = res.shape[0]
-    p = LI.gpu_planes(res, c30, area, meta["a0"], meta["beta"], meta["y_scale"])
+    sl = slice(LI.MARGIN7, LI.MARGIN7 + 256)
+    tgt_ov = None
+    c_in = c30
+    if coarse_deg_prob > 0.0:
+        u_deg = torch.rand(B, generator=gen).to(dev, non_blocking=True)
+        do_deg = u_deg < float(coarse_deg_prob)
+        if do_deg.any():
+            # Reconstruct exact clean h75 before degrading c30 so target stays true bare-earth LiDAR!
+            h75_clean = LI.up30_t(c30, n=384, first=0)[:, sl, sl] + res
+            c_in = c30.clone()
+            u_mode = torch.rand(B, generator=gen).to(dev, non_blocking=True)
+            do_soft = do_deg & (u_mode < 0.60)
+            do_chat = do_deg & (u_mode >= 0.60)
+            if do_soft.any():
+                u_k = torch.rand(B, generator=gen).to(dev, non_blocking=True)
+                do_bl = do_soft & (u_k < 0.55)
+                do_at = do_soft & (u_k >= 0.55)
+                if do_bl.any():
+                    buckets = (0.15, 0.25, 0.35, 0.45)
+                    b_idx = torch.randint(0, len(buckets), (B,), generator=gen).to(dev, non_blocking=True)
+                    for bi, sig in enumerate(buckets):
+                        sel = do_bl & (b_idx == bi)
+                        if sel.any():
+                            c_in[sel] = LI.gauss_t(c30[sel], sig)
+                if do_at.any():
+                    c_low = LI.gauss_t(c30[do_at], 1.2)
+                    g = 0.75 + 0.18 * torch.rand((int(do_at.sum()), 1, 1), generator=gen).to(dev, non_blocking=True)
+                    c_in[do_at] = c_low + g * (c30[do_at] - c_low)
+            if do_chat.any():
+                n_ch = int(do_chat.sum())
+                c_sub = c30[do_chat]
+                hp_c = c_sub - LI.gauss_t(c_sub, 0.8)
+                rms_c = torch.sqrt((hp_c ** 2).mean((-2, -1), keepdim=True).clamp(min=0.01))
+                alpha = 0.06 + 0.12 * torch.rand((n_ch, 1, 1), generator=gen).to(dev, non_blocking=True)
+                eps = 0.02 + 0.05 * torch.rand((n_ch, 1, 1), generator=gen).to(dev, non_blocking=True)
+                c_in[do_chat] = c_sub + alpha * hp_c + eps * rms_c * torch.randn(c_sub.shape, generator=gen).to(dev, non_blocking=True)
+            cop_deg = LI.up30_t(c_in, n=384, first=0)[:, sl, sl]
+            tgt_ov = torch.where(do_deg.view(B, 1, 1), h75_clean - cop_deg, res)
+    p = LI.gpu_planes(res, c_in, area, meta["a0"], meta["beta"], meta["y_scale"],
+                      amount_mean=meta.get("amount_mean", 0.0), tgt_override=tgt_ov)
 
     # Optional center/random crop (when crop < 256 for fast Mac CPU smoke tests)
     if crop < 256:
@@ -298,7 +361,7 @@ def draw(net, meta, g30, label, clim, n, steps, dev, seed=11, i0=64, tile=256,
     g30_mean = float(g30_f.mean())
     c30 = torch.from_numpy((g30_f - g30_mean).astype(np.float32))[None].to(dev)
     cop7 = LI.up30_t(c30, n=4 * m, first=0)
-    hp = cop7 - LI.gauss_t(cop7, LI.HP)
+    hp = cop7 - LI.gauss_t(cop7, meta.get("hp_cells", LI.HP))
     scale = meta["a0"] * torch.sqrt(LI.gauss_t(hp ** 2, meta["band_cells"]).clamp(min=meta["s_floor"] ** 2)) ** meta["beta"]
     area = torch.from_numpy(np.log10(LD.area_m2(g30_f)).astype(np.float32))[None, None].to(dev)
     drain = F.interpolate(area, size=(4 * m, 4 * m), mode="bilinear", align_corners=False)[:, 0] / 10.0
@@ -345,13 +408,7 @@ def _bare_c30_win(w):
     m = r7.shape[0] // 4
     c_in = r7.reshape(m, 4, m, 4).mean(axis=(1, 3))
     off = (g30.shape[0] - m) // 2
-    # Rim-align outer Copernicus margin to bare-earth c_in (matches _rederive_bare_earth_c30 — zero border cliff!)
-    c_old = g30[off:off + m, off:off + m]
-    rim_old = np.concatenate([c_old[0, :], c_old[-1, :], c_old[1:-1, 0], c_old[1:-1, -1]])
-    rim_new = np.concatenate([c_in[0, :], c_in[-1, :], c_in[1:-1, 0], c_in[1:-1, -1]])
-    g30 = g30 + float(np.median(rim_new - rim_old))
-    g30[off:off + m, off:off + m] = c_in
-    return g30.astype(np.float32)
+    return _feather_bare_margin(g30, c_in, off).astype(np.float32)
 
 
 def sit_exam(net, meta, dev, steps, tile=256, quick=False, amp=False, guide=1.0, guide_net=None):
@@ -471,10 +528,10 @@ def main():
     ap.add_argument("--warmup", type=int, default=4000)
     ap.add_argument("--lr-ref", type=int, default=20000)
     ap.add_argument("--land-share", type=float, default=0.6)
-    ap.add_argument("--family-balance", type=float, default=0.65, help="Fraction of batch drawn equally across all terrain families")
-    ap.add_argument("--fine-sigma-prob", type=float, default=0.35, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
-    ap.add_argument("--struct-w", type=float, default=0.08, help="Low-sigma (<=0.15) symmetric Laplacian+gradient structural match weight")
-    ap.add_argument("--drop", default="amount:0.25,beds:0.30,drain:0.2,cop_hp:0.10,climate:0.15,family:0.2,all:0.1")
+    ap.add_argument("--family-balance", type=float, default=0.80, help="Fraction of batch drawn equally across all terrain families")
+    ap.add_argument("--fine-sigma-prob", type=float, default=0.15, help="Fraction of batch drawn from low-sigma [0.002, 0.50] covering full Karras tail")
+    ap.add_argument("--struct-w", type=float, default=0.0, help="Optional strictly signed-only low-sigma (<=0.03) Laplacian+gradient match weight (0.0 = pure Tweedie MSE)")
+    ap.add_argument("--drop", default="amount:0.45,beds:0.30,drain:0.20,cop_hp:0.10,climate:1.0,family:0.20,all:0.10")
     ap.add_argument("--amount-noise", type=float, default=0.12)
     ap.add_argument("--beds-jitter", type=float, default=4.0)
     ap.add_argument("--amp", action="store_true")
@@ -569,7 +626,7 @@ def main():
     ).to(dev)
     unc = Uncertainty().to(dev)
     emas = {s: PowerEma(net, s) for s in EMAS}
-    opt = torch.optim.AdamW(list(net.parameters()) + list(unc.parameters()), lr=a.lr, weight_decay=1e-4, betas=(0.9, 0.99), fused=(dev.type == "cuda"))
+    opt = torch.optim.AdamW(list(net.parameters()) + list(unc.parameters()), lr=a.lr, weight_decay=0.0, betas=(0.9, 0.99), fused=(dev.type == "cuda"))
     step = 0
     if state:
         net.load_state_dict(state["net"])
@@ -591,12 +648,7 @@ def main():
     print(json.dumps({"parameters": sum(p.numel() for p in net.parameters()), "from_step": step, "crop": meta["crop"], "batch": a.batch}), flush=True)
 
     H = meta["crop"]
-    rim_w = torch.full((1, 1, H, H), 0.35, device=dev)
-    if H > 48:
-        rim_w[:, :, 16:-16, 16:-16] = 1.0
-    else:
-        rim_w.fill_(1.0)
-    rim_w = rim_w / rim_w.mean()
+    rim_w = torch.ones((1, 1, H, H), device=dev)  # uniform 1.0 (exact Tweedie score identity matching lv30 & lv_walk!)
 
     stream = batch_stream(
         lambda rng: packs.make_raw_batch(rng, a.batch, a.beds_jitter, family_balance=a.family_balance),
@@ -641,10 +693,9 @@ def main():
         mse = (((d_f - y) ** 2) * rim_w).mean((1, 2, 3))
         u = unc(sigma)
         loss = ((sigma ** 2 + 1.0) / (sigma ** 2) * mse / torch.exp(u) + u).mean()
-        # Low-sigma (<=0.15) tapered signed+unsigned 1-px Laplacian + gradient match
-        # using un-dropped lsc_u and steady B*rim_w normalization (zero phase jitter):
+        # Optional strictly signed-only low-sigma (<=0.03) Laplacian + gradient match (ZERO unsigned .abs() terms!):
         if a.struct_w > 0.0:
-            w_sig = ((1.0 - sigma / 0.15).clamp(min=0.0) * keep_all_u).view(B, 1, 1, 1)
+            w_sig = ((1.0 - sigma / 0.03).clamp(min=0.0) * keep_all_u).view(B, 1, 1, 1)
             if float(w_sig.sum()) > 0.0:
                 sc_e = torch.exp(lsc_u.float() * 3.0).clamp(min=0.05) * float(meta["y_scale"])
                 hp_d = d_f * sc_e
@@ -653,11 +704,7 @@ def main():
                 lp_y = hp_y[:, :, :-2, 1:-1] + hp_y[:, :, 2:, 1:-1] + hp_y[:, :, 1:-1, :-2] + hp_y[:, :, 1:-1, 2:] - 4.0 * hp_y[:, :, 1:-1, 1:-1]
                 gx_d, gy_d = hp_d[:, :, 1:-1, 2:] - hp_d[:, :, 1:-1, :-2], hp_d[:, :, 2:, 1:-1] - hp_d[:, :, :-2, 1:-1]
                 gx_y, gy_y = hp_y[:, :, 1:-1, 2:] - hp_y[:, :, 1:-1, :-2], hp_y[:, :, 2:, 1:-1] - hp_y[:, :, :-2, 1:-1]
-                gd_d = torch.sqrt(gx_d * gx_d + gy_d * gy_d + 1e-6)
-                gd_y = torch.sqrt(gx_y * gx_y + gy_y * gy_y + 1e-6)
-                st_err = (0.5 * (lp_d - lp_y).abs() + 0.5 * (lp_d.abs() - lp_y.abs()).abs()
-                          + 0.25 * ((gx_d - gx_y).abs() + (gy_d - gy_y).abs())
-                          + 0.25 * (gd_d - gd_y).abs()) / sc_e[:, :, 1:-1, 1:-1]
+                st_err = (0.5 * (lp_d - lp_y).abs() + 0.25 * ((gx_d - gx_y).abs() + (gy_d - gy_y).abs())) / sc_e[:, :, 1:-1, 1:-1]
                 w_st = w_sig * rim_w[:, :, 1:-1, 1:-1]
                 loss = loss + float(a.struct_w) * (st_err * w_st).sum() / (B * rim_w[:, :, 1:-1, 1:-1].sum())
 
