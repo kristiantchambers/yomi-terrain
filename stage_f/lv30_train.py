@@ -321,9 +321,12 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
                 eps = (0.01 + 0.02 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
                 s240_b[sel_ch] = s_sub + alpha * hp_s + eps * rms_s * torch.randn_like(s_sub)
 
+    hp_c = float(meta.get("hp_cells", I.HP_CELLS))
+    band_c = float(meta.get("band_cells", I.BAND_CELLS))
+    s_fl = float(meta.get("s_floor", I.S_FLOOR))
     sk512 = I.up240_t(s240_b)
-    hp512 = sk512 - I.gauss_t(sk512, I.HP_CELLS)
-    sc512 = meta["a0"] * torch.sqrt(I.gauss_t(hp512 ** 2, I.BAND_CELLS).clamp(min=I.S_FLOOR ** 2)) ** meta["beta"]
+    hp512 = sk512 - I.gauss_t(sk512, hp_c)
+    sc512 = meta["a0"] * torch.sqrt(I.gauss_t(hp512 ** 2, band_c).clamp(min=s_fl ** 2)) ** meta["beta"]
 
     sk_w = sk512[:, sl, sl]
     hp_w = hp512[:, sl, sl]
@@ -337,10 +340,10 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
     wc = I.water_coast_mask_t(s240_b + s_mean)
 
     # Clean intrinsic per-tile amount from UNBLURRED (r0, sc_sharp_w) centered by (is_lidar) — never leaks blur inflation!
-    hp_sharp_512 = sk_sharp_512 - I.gauss_t(sk_sharp_512, I.HP_CELLS)
-    sc_sharp_w = meta["a0"] * torch.sqrt(I.gauss_t(hp_sharp_512 ** 2, I.BAND_CELLS).clamp(min=I.S_FLOOR ** 2))[:, sl, sl] ** meta["beta"]
-    r_tile = torch.sqrt((r0 ** 2).mean((-2, -1)).clamp(min=I.S_FLOOR ** 2))
-    s_tile = torch.sqrt((sc_sharp_w ** 2).mean((-2, -1)).clamp(min=I.S_FLOOR ** 2))
+    hp_sharp_512 = sk_sharp_512 - I.gauss_t(sk_sharp_512, hp_c)
+    sc_sharp_w = meta["a0"] * torch.sqrt(I.gauss_t(hp_sharp_512 ** 2, band_c).clamp(min=s_fl ** 2))[:, sl, sl] ** meta["beta"]
+    r_tile = torch.sqrt((r0 ** 2).mean((-2, -1)).clamp(min=s_fl ** 2))
+    s_tile = torch.sqrt((sc_sharp_w ** 2).mean((-2, -1)).clamp(min=s_fl ** 2))
     am_center = torch.where(is_lid > 0.5, float(meta["amount_mean_lid"]), float(meta["amount_mean_cop"]))
     am_raw = torch.log(r_tile / s_tile) - am_center
 
