@@ -330,9 +330,41 @@ def train(args):
         workers=workers, family_share=args.family_share, sketch_prob=args.sketch_prob,
     )
 
-    loss_acc, rms_acc, dt_acc = [], [], []
+    dt_acc = []
+    loss_acc_t = torch.zeros((), device=dev)
+    loss_acc_n = 0
+    all_params = list(net.parameters()) + list(unc.parameters())
     stop_for_time = False
     print(f"\n=== Training G1 (7.68km->960m 1ch): {step_total} -> {args.steps_256} (bs={args.bs_256}x{ga}={args.bs_256 * ga}, sketch_prob={args.sketch_prob}) ===", flush=True)
+
+    def _slice_loss(pred_s, y_s, sigma_s, w_edm_s, uw_s, mse_w_s, h_s, sk_s, sc_s, sea_s, karst_s, full_bs, do_flat):
+        m_sum_s = mse_w_s.sum(dim=(2, 3)).clamp(min=1.0)
+        mse_s = ((pred_s - y_s).pow(2) * w_edm_s * mse_w_s).sum(dim=(2, 3)) / m_sum_s
+        loss_s = (mse_s / torch.exp(uw_s) + uw_s).sum() / float(full_bs)
+        if args.sink_w > 0.0 or (do_flat and args.flat_w > 0.0) or args.ocean_w > 0.0:
+            w_sink_s = (1.0 - sigma_s / 0.50).clamp(min=0.0)
+            w_oc_s = (1.0 - sigma_s / 0.50).clamp(min=0.0)
+            h_pred_s = G1.decode_target_t(pred_s, sk_s, sc_s, scale_meta)
+            sc_norm_s = sc_s.clamp(min=G1.S_FLOOR)
+            if args.sink_w > 0.0:
+                loss_s = loss_s + float(args.sink_w) * O.minpool_soft_sink_loss(
+                    h_pred_s, h_s, sc_norm_s, sea_s, karst_s,
+                    sample_w=w_sink_s, batch_denom=float(full_bs),
+                )
+            if do_flat and args.flat_w > 0.0:
+                w_flat_s = (1.0 - sigma_s / 0.08).clamp(min=0.0)
+                w_edm_f_s = (w_edm_s[:, 0, 0, 0] / torch.exp(uw_s[:, 0].detach())).clamp(max=20.0) * w_flat_s
+                loss_s = loss_s + float(args.flat_w) * O.two_bucket_flat_rms_loss(
+                    h_pred_s, h_s, sea_s, G1.DX, eps=0.05,
+                    sample_w=w_edm_f_s, batch_denom=float(full_bs),
+                )
+            if args.ocean_w > 0.0:
+                w_edm_oc_s = (w_edm_s[:, 0, 0, 0] / torch.exp(uw_s[:, 0].detach())).clamp(max=100.0) * w_oc_s
+                loss_s = loss_s + float(args.ocean_w) * O.ocean_excess_roughness_loss(
+                    h_pred_s, h_s, sea_s, sc_norm_s, flat_weight=0.15,
+                    sample_w=w_edm_oc_s, batch_denom=float(full_bs),
+                )
+        return loss_s
 
     while step_total < args.steps_256:
         if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
@@ -346,35 +378,6 @@ def train(args):
         t0 = time.perf_counter()
         opt.zero_grad(set_to_none=True)
         loss_t = torch.zeros((), device=dev)
-
-        def _slice_loss(pred_s, y_s, sigma_s, w_edm_s, uw_s, mse_w_s, h_s, sk_s, sc_s, sea_s, karst_s, full_bs, do_flat):
-            m_sum_s = mse_w_s.sum(dim=(2, 3)).clamp(min=1.0)
-            mse_s = ((pred_s - y_s).pow(2) * w_edm_s * mse_w_s).sum(dim=(2, 3)) / m_sum_s
-            loss_s = (mse_s / torch.exp(uw_s) + uw_s).sum() / float(full_bs)
-            if args.sink_w > 0.0 or (do_flat and args.flat_w > 0.0) or args.ocean_w > 0.0:
-                w_sink_s = (1.0 - sigma_s / 0.50).clamp(min=0.0)
-                w_oc_s = (1.0 - sigma_s / 0.50).clamp(min=0.0)
-                h_pred_s = G1.decode_target_t(pred_s, sk_s, sc_s, scale_meta)
-                sc_norm_s = sc_s.clamp(min=G1.S_FLOOR)
-                if args.sink_w > 0.0:
-                    loss_s = loss_s + float(args.sink_w) * O.minpool_soft_sink_loss(
-                        h_pred_s, h_s, sc_norm_s, sea_s, karst_s,
-                        sample_w=w_sink_s, batch_denom=float(full_bs),
-                    )
-                if do_flat and args.flat_w > 0.0:
-                    w_flat_s = (1.0 - sigma_s / 0.08).clamp(min=0.0)
-                    w_edm_f_s = (w_edm_s[:, 0, 0, 0] / torch.exp(uw_s[:, 0].detach())).clamp(max=20.0) * w_flat_s
-                    loss_s = loss_s + float(args.flat_w) * O.two_bucket_flat_rms_loss(
-                        h_pred_s, h_s, sea_s, G1.DX, eps=0.05,
-                        sample_w=w_edm_f_s, batch_denom=float(full_bs),
-                    )
-                if args.ocean_w > 0.0:
-                    w_edm_oc_s = (w_edm_s[:, 0, 0, 0] / torch.exp(uw_s[:, 0].detach())).clamp(max=100.0) * w_oc_s
-                    loss_s = loss_s + float(args.ocean_w) * O.ocean_excess_roughness_loss(
-                        h_pred_s, h_s, sea_s, sc_norm_s, flat_weight=0.15,
-                        sample_w=w_edm_oc_s, batch_denom=float(full_bs),
-                    )
-            return loss_s
 
         for _ga in range(ga):
             raw = next(stream)
@@ -428,15 +431,11 @@ def train(args):
                 (loss / float(ga)).backward()
                 loss_t = loss_t + loss.detach() / float(ga)
 
-        loss_sum = float(loss_t)
-        if not math.isfinite(loss_sum):
+        gn_t = torch.nn.utils.clip_grad_norm_(all_params, 1.0)
+        ok = bool((torch.isfinite(loss_t) & torch.isfinite(gn_t)).item())
+        if not ok:
             opt.zero_grad(set_to_none=True)
-            print(f"NAN_GUARD G1 step {step_total + 1} non-finite loss={loss_sum} skipping opt.step", flush=True)
-            continue
-        gn = float(torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(unc.parameters()), 1.0))
-        if not math.isfinite(gn):
-            opt.zero_grad(set_to_none=True)
-            print(f"NAN_GUARD G1 step {step_total + 1} loss={loss_sum} gn={gn} skipping opt.step", flush=True)
+            print(f"NAN_GUARD G1 step {step_total + 1} loss={float(loss_t)} gn={float(gn_t)} skipping opt.step", flush=True)
             continue
         opt.step()
 
@@ -444,8 +443,8 @@ def train(args):
         ema05.update(net, step_total)
         ema10.update(net, step_total)
 
-        loss_acc.append(loss_sum)
-        rms_acc.append(0.0)
+        loss_acc_t.add_(loss_t)
+        loss_acc_n += 1
         dt_acc.append((time.perf_counter() - t0) * 1e3)
 
         for gs in guide_steps_list:
@@ -463,8 +462,8 @@ def train(args):
         if step_total % args.log_every == 0 or step_total == args.steps_256 or step_total <= 2:
             vram = round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev.type == "cuda" else 0.0
             rec = {
-                "step": step_total, "loss_edm": round(float(np.mean(loss_acc)), 4),
-                "h_mid_rms": round(float(np.mean(rms_acc)), 2), "lr": round(cur_lr, 6),
+                "step": step_total, "loss_edm": round(float(loss_acc_t) / max(loss_acc_n, 1), 4),
+                "h_mid_rms": 0.0, "lr": round(cur_lr, 6),
                 "ms_step": round(float(np.median(dt_acc)), 1),
                 "img_s": round((bs * ga) / max(float(np.median(dt_acc)) / 1000.0, 1e-6), 1),
                 "vram_gb": vram, "elapsed_min": round((time.time() - t_global) / 60.0, 2),
@@ -472,7 +471,9 @@ def train(args):
             with open(out_dir / "train.jsonl", "a") as f:
                 f.write(json.dumps(rec) + "\n")
             print(json.dumps(rec), flush=True)
-            loss_acc.clear(); rms_acc.clear(); dt_acc.clear()
+            loss_acc_t.zero_()
+            loss_acc_n = 0
+            dt_acc.clear()
 
         if args.val_every > 0 and (step_total % args.val_every == 0 or step_total == args.steps_256):
             v05 = _eval_val_edm(ema05.net, val_batches, dev, args.amp, args.p_mean_256, args.p_std)
