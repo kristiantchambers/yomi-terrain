@@ -73,9 +73,12 @@ def exam30_score(rec: dict) -> float:
     kid = max(0.0, float(rec.get("kid", 1.0)))
     o35 = float(rec.get("over35_drawn", 0.0))
     o35_t = max(float(rec.get("over35_truth", 1.0)), 1.0)
+    bands = rec.get("bands_median") or [0.5]
+    b0 = float(bands[0]) if len(bands) else 0.5
     return round(
-        2.0 * abs(am - 1.0) + 1.5 * abs(fl - 1.0) + 1.0 * abs(sm - 1.0)
-        + 1.0 * abs(rg - 1.0) + 0.5 * kid + 0.5 * abs(o35 - o35_t) / o35_t,
+        2.0 * abs(am - 1.0) + 1.5 * abs(fl - 1.0) + 1.5 * abs(b0 - 1.0)
+        + 1.0 * abs(sm - 1.0) + 1.0 * abs(rg - 1.0)
+        + 0.5 * kid + 0.5 * abs(o35 - o35_t) / o35_t,
         5,
     )
 
@@ -104,7 +107,10 @@ def main():
     ap.add_argument("--disc-lr", type=float, default=2e-4)
     ap.add_argument("--gan-w", type=float, default=0.02)
     ap.add_argument("--demgrad-w", type=float, default=0.02)
-    ap.add_argument("--sharp-w", type=float, default=0.12, help="Asymmetric 1-pixel edge/crest sharpness weight (unpaired-safe)")
+    ap.add_argument("--sharp-w", type=float, default=0.12, help="Asymmetric 1-pixel edge/crest sharpness weight on real paired LiDAR")
+    ap.add_argument("--syn-sharp-w", type=float, default=0.0, help="Shift-invariant symmetric (deficit_mult=1.0) 1-px sharpness weight strictly on on-policy synthetic G2 LiDAR rows")
+    ap.add_argument("--blur-prob", type=float, default=0.12, help="Coarse s240 degradation probability on real rows (overrides stale teacher meta blur_prob)")
+    ap.add_argument("--scarce-share", type=float, default=0.15, help="Equal sub-family scarce cliffs/karst share (sandstone_pillars/karst_plateau/karst)")
     ap.add_argument("--anchor-w", type=float, default=0.05)
     ap.add_argument("--huber-c", type=float, default=0.03)
     ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
@@ -201,7 +207,9 @@ def main():
     meta = dict(tmeta, distilled=True, distill_method="ect+dmd2_ttur5_msgan_demgrad_onpolicy",
                 teacher_ema=a.teacher_ema, guide_ema=a.guide_ema, guide=a.guide,
                 student_steps=int(a.student_steps), mid_sigma=float(a.mid_sigma),
-                gan_w=a.gan_w, demgrad_w=a.demgrad_w, anchor_w=a.anchor_w, ttur=a.ttur,
+                gan_w=a.gan_w, demgrad_w=a.demgrad_w, sharp_w=a.sharp_w, syn_sharp_w=a.syn_sharp_w,
+                anchor_w=a.anchor_w, ttur=a.ttur,
+                blur_prob=float(a.blur_prob), scarce_share=float(a.scarce_share),
                 g2_onpolicy=bool(g2_net is not None), onpolicy_prob=float(a.onpolicy_prob),
                 g2_steps=int(a.g2_steps), g2_guide=float(a.g2_guide),
                 zero_worldclim=True)
@@ -564,9 +572,10 @@ def main():
             lg_list = disc_head([f.float() for f in feats_g])
             loss_gan = sum(-lg.mean() for lg in lg_list) / len(lg_list)
 
-        # 2c) Unpaired 3-scale log DemGrad on LiDAR + gentle symmetric-safe 1-px sharpness strictly on REAL paired LiDAR (~is_syn)
+        # 2c) Unpaired 3-scale log DemGrad on LiDAR + 1-px sharpness on real paired LiDAR (~is_syn) + optional symmetric on synthetic G2 rows (is_syn)
         loss_dem = torch.zeros((), device=dev)
         loss_sharp = torch.zeros((), device=dev)
+        loss_syn_sharp = torch.zeros((), device=dev)
         lid_any = (is_lid > 0.5)
         if int(lid_any.sum()) >= 2 and a.demgrad_w > 0:
             h_gen_l = _decode_rel_h30(x_gen[lid_any], cond_sp[lid_any], meta)
@@ -577,6 +586,11 @@ def main():
         if int(lid_paired.sum()) >= 2 and a.sharp_w > 0:
             h_gen_p = _decode_rel_h30(x_gen[lid_paired], cond_sp[lid_paired], meta)
             loss_sharp = OP.pixel_sharpness_loss(h_gen_p, h_real_clean[lid_paired], scale_ref=5.0, deficit_mult=1.15)
+        lid_syn = (is_lid > 0.5) & is_syn
+        if int(lid_syn.sum()) >= 2 and a.syn_sharp_w > 0:
+            h_gen_s = _decode_rel_h30(x_gen[lid_syn], cond_sp[lid_syn], meta)
+            syn_frac = lid_syn.float().mean()
+            loss_syn_sharp = syn_frac * OP.pixel_sharpness_loss(h_gen_s, h_real_clean[lid_syn], scale_ref=5.0, deficit_mult=1.0)
 
         # 2d) Matched-step anchor against Phase A geometry
         nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0
@@ -585,7 +599,10 @@ def main():
         da = x_gen - x_anc
         loss_anc = (torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c).mean()
 
-        loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.sharp_w * loss_sharp + a.anchor_w * loss_anc
+        loss_g = (
+            loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem
+            + a.sharp_w * loss_sharp + a.syn_sharp_w * loss_syn_sharp + a.anchor_w * loss_anc
+        )
         if not torch.isfinite(loss_g):
             nan_streak += 1
             if nan_streak >= 20:
