@@ -178,7 +178,7 @@ def main():
     if a.g2_onpolicy_ckpt and Path(a.g2_onpolicy_ckpt).is_file() and a.onpolicy_prob > 0.0:
         g2_net, g2_meta, g2_scale = OP.load_frozen_g2(
             a.g2_onpolicy_ckpt, dev, guide_ckpt=a.g2_guide_ckpt or None,
-            compile_for_multistep=(int(a.g2_steps) > 2),
+            compile_for_multistep=(a.speed.startswith("compile") and int(a.g2_steps) > 2),
         )
         print(f"Loaded frozen G2 on-policy synthesizer: {a.g2_onpolicy_ckpt} (prob={a.onpolicy_prob}, steps={a.g2_steps}, guide={a.g2_guide})", flush=True)
 
@@ -320,25 +320,21 @@ def main():
         ar_in = ar
         r0_in = r0
         if allow_onpolicy and g2_net is not None and a.onpolicy_prob > 0.0:
-            do_syn_c = torch.rand(B, generator=gen) < float(a.onpolicy_prob)
-            if bool(do_syn_c.any()):
-                idx_syn_g = torch.nonzero(do_syn_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
+            # Whole-batch on-policy draw (same expected fraction a.onpolicy_prob, ZERO tiny unbatched B=5 G2 calls or dynamic-shape stalls!)
+            if float(torch.rand((), generator=gen)) < float(a.onpolicy_prob):
                 s24_syn = OP.synthesize_g2_s240_gpu(
-                    g2_net, g2_meta, g2_scale, s24[idx_syn_g], gen, amp=a.amp,
+                    g2_net, g2_meta, g2_scale, s24, gen, amp=a.amp,
                     steps=int(a.g2_steps), guide=float(a.g2_guide),
                 )
-                s24_in = s24.clone()
-                s24_in[idx_syn_g] = s24_syn
-                # Recompute D8 drainage on synthesized s240 (NEVER leak GT coarse drainage!) & consistent residual
+                s24_in = s24_syn
                 s_np = s24_syn.detach().cpu().numpy()
-                ar_syn = np.stack([np.log10(I.area240_m2(s_np[j])).astype(np.float32) for j in range(len(s_np))], axis=0)
-                ar_in = ar.clone()
-                ar_in[idx_syn_g] = torch.from_numpy(ar_syn).to(dev, non_blocking=True)
+                ar_syn = np.stack([np.log10(I.area240_m2(s_np[j])).astype(np.float32) for j in range(B)], axis=0)
+                ar_in = torch.from_numpy(ar_syn).to(dev, non_blocking=True)
                 sm_syn = s24_syn.mean((-2, -1), keepdim=True)
                 sk_syn = I.up240_t(s24_syn - sm_syn)[:, I.I0:I.I0 + I.WIN, I.I0:I.I0 + I.WIN]
-                r0_in = r0.clone()
-                r0_in[idx_syn_g] = h_real_clean[idx_syn_g] - sk_syn
-                is_syn = do_syn_c.to(dev, non_blocking=True)
+                r0_in = h_real_clean - sk_syn
+                do_syn_c = torch.ones(B, dtype=torch.bool)
+                is_syn = torch.ones(B, device=dev, dtype=torch.bool)
 
         # Skip coarse blur ONLY on synthetic rows via per-row mask (keep full robustness on real rows!)
         y, cond_sp, cond_vec = T30.assemble_gpu_batch_30(
