@@ -486,8 +486,9 @@ def two_bucket_flat_rms_loss(
     slope_mid_deg: float = 0.5, slope_max_deg: float = 2.0,
     mid_over_mult: float = 1.6, mid_weight: float = 0.85, min_cnt: float = 64.0,
     sample_w: torch.Tensor | None = None, batch_denom: float | None = None,
+    patch_k: int = 7, min_den: float = 0.5, slope_sigma: float = 3.0,
 ) -> torch.Tensor:
-    """Masked 7x7 local patch flat-floor 1-px Laplacian RMS matching across two gentle macro-slope bands
+    """Masked local patch flat-floor 1-px Laplacian RMS matching across two gentle macro-slope bands
     (ZERO pixel-aligned lap_t selection bias!):
     - [0, slope_mid_deg): symmetric log-RMS matching (lifts under-textured plains without noise).
     - [slope_mid_deg, slope_max_deg): 1.6x overshoot emphasis on local coastal benches/mesa tops.
@@ -499,7 +500,7 @@ def two_bucket_flat_rms_loss(
         raise ValueError(f"sample_w length {sw.shape[0]} != batch {bs}")
     denom_b = float(batch_denom) if (batch_denom is not None and batch_denom > 0.0) else float(max(bs, 1))
     with torch.no_grad():
-        h_sm = G.gauss_t(ht, 3.0)
+        h_sm = ht if float(slope_sigma) <= 0.0 else G.gauss_t(ht, float(slope_sigma))
         gy_t = h_sm[:, 2:, 1:-1] - h_sm[:, :-2, 1:-1]
         gx_t = h_sm[:, 1:-1, 2:] - h_sm[:, 1:-1, :-2]
         sl_t = 0.5 * torch.hypot(gx_t, gy_t)
@@ -512,16 +513,20 @@ def two_bucket_flat_rms_loss(
     lap_t = (ht[:, :-2, 1:-1] + ht[:, 2:, 1:-1] + ht[:, 1:-1, :-2] + ht[:, 1:-1, 2:] - 4.0 * ht[:, 1:-1, 1:-1])[:, 15:-15, 15:-15]
     lap_p2 = lap_p.pow(2)
     lap_t2 = lap_t.pow(2)
+    pk = int(patch_k)
+    pad = pk // 2
+    md = float(min_den)
+    den_min = max(md, 1e-4)
 
     def _bucket_err(m: torch.Tensor, over_mult: float) -> torch.Tensor:
-        den = F.avg_pool2d(m[:, None], kernel_size=7, stride=1, padding=3)[:, 0]
-        valid = (den >= 0.5).float()
+        den = F.avg_pool2d(m[:, None], kernel_size=pk, stride=1, padding=pad)[:, 0]
+        valid = ((m > 0.5).float() * (den >= md).float()) if md < 0.5 else (den >= md).float()
         v_cnt = valid.sum(dim=(1, 2))
         has = (v_cnt >= float(min_cnt)).float()
         w = has * sw if sw is not None else has
-        den_c = den.clamp(min=0.5)
-        rms_p = torch.sqrt(F.avg_pool2d((lap_p2 * m)[:, None], kernel_size=7, stride=1, padding=3)[:, 0] / den_c + 1e-8)
-        rms_t = torch.sqrt(F.avg_pool2d((lap_t2 * m)[:, None], kernel_size=7, stride=1, padding=3)[:, 0] / den_c + 1e-8)
+        den_c = den.clamp(min=den_min)
+        rms_p = torch.sqrt(F.avg_pool2d((lap_p2 * m)[:, None], kernel_size=pk, stride=1, padding=pad)[:, 0] / den_c + 1e-8)
+        rms_t = torch.sqrt(F.avg_pool2d((lap_t2 * m)[:, None], kernel_size=pk, stride=1, padding=pad)[:, 0] / den_c + 1e-8)
         diff = torch.log(rms_p + float(eps)) - torch.log(rms_t + float(eps))
         err_map = torch.where(diff > 0.0, float(over_mult) * diff, -diff)
         per = (err_map * valid).sum(dim=(1, 2)) / v_cnt.clamp(min=float(min_cnt))
