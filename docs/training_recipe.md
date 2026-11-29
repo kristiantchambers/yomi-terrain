@@ -50,7 +50,7 @@ Run all 6 checks before starting a fresh teacher run:
   - **Stage F:** Pure Tweedie MSE (`--struct-w 0.0`). Never enable unsigned `|lap|`/`|grad|` penalties (they hallucinate flat-ground grain) or L1 losses (they dull peaks).
   - **Stage G:** Pure EDM2 MSE + strictly tapered physical guards (normalized per-sample over `bs`, `+ 1e-8` inside `sqrt()`):
     - Macro 3-scale `(2, 4, 8)` `minpool_soft_sink_loss` with exact **per-sample taper weighting (`sample_w / bs`)** (drops `k=1` so Nyquist peaks/karst/buttes/floodplains aren't damped; `sc_eff` clamped `[3, 12]` on 1 km / `[1, 12]` on 240 m, 3×3 tolerance at `k=2`, exact `1×1` at `k in (4, 8)`, tapered below `sigma < 0.50`): `--sink-w 0.06` (1 km) / `0.08` (240 m).
-    - Strictly `<2°` masked 3×3 flat RMS Laplacian: `--flat-w 0.025` (`O.two_bucket_flat_rms_loss` with `eps=0.25, patch_k=3, min_den=0.20, min_cnt=16.0, slope_sigma=1.5, under_mult=0.0, excess_margin=0.05, excess_power=2.0` one-sided C1-smooth squared excess respecting Law of Total Variance on `E[x_0 | x_t]`, `0.5°–2.0°` `1.6×` overshoot emphasis, zero `(lap_t < 15.0)` pixel selection bias, tapered `< 0.08`, EDM-parity `w_edm/exp(uw)<=60`) on 1 km / `--flat-w 0.025` (240 m: `lap_t < 4.5`, tapered `< 0.08`, `+ 0.05` floor).
+    - Strictly `<2°` masked 3×3 flat RMS Laplacian: `--flat-w 0.015` (`O.two_bucket_flat_rms_loss` with `eps=0.25, patch_k=3, min_den=0.20, min_cnt=16.0, slope_sigma=0.0, under_mult=0.0, excess_margin=0.0, excess_power=2.0` one-sided C1-smooth squared excess respecting Law of Total Variance on `E[x_0 | x_t]`, `0.5°–2.0°` `1.6×` overshoot emphasis, zero `(lap_t < 15.0)` pixel selection bias, tapered `< 0.08`, EDM-parity `w_edm/exp(uw)<=250`) on 1 km / `--flat-w 0.025` (240 m: `lap_t < 4.5`, tapered `< 0.08`, `+ 0.05` floor).
     - World Builder 1 km EDM-parity ocean quietness (`O.ocean_excess_roughness_loss` across ALL `sea > 0.55` + `flat_weight=0.15`, `sc_min=5.0`, tapered `< 0.50`, EDM-parity `w_edm/exp(uw)<=150`, plus `0.35×` ocean MSE downweight on `sea > 0.55`): `--ocean-w 0.03`, `--sketch-prob 0.55`.
 - [ ] **Held-Out Isolation Check:** Confirm `lv30_inputs.py` loads all 220 held-out boxes (`boxes` + `half_km`) and exam harnesses feed real inputs (never oracle `avg_4x4(LiDAR)` shortcuts).
 - [ ] **Independent Gemini Pro Red-Team Sign-Off:** Complete before burning GPU compute on any modified pipeline.
@@ -87,7 +87,7 @@ python3 -u stage_g/g1_train.py \
   --g1-arch v2 \
   --steps-256 100000 --bs-256 64 --warmup 2000 --lr-ref 20000 \
   --family-share 0.65 --sketch-prob 0.55 \
-  --fine-sigma-prob 0.20 --sink-w 0.06 --flat-w 0.025 --ocean-w 0.03 \
+  --fine-sigma-prob 0.20 --sink-w 0.06 --flat-w 0.015 --ocean-w 0.03 \
   --guide-steps 15000,30000,50000,75000 \
   --exam-every 10000 --exam-steps 20 --save-every 2500 --max-minutes 300.0 \
   --speed compile --amp

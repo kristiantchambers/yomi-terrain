@@ -353,11 +353,11 @@ def train(args):
                 )
             if do_flat and args.flat_w > 0.0:
                 w_flat_s = (1.0 - sigma_s / 0.08).clamp(min=0.0)
-                w_edm_f_s = (w_edm_s[:, 0, 0, 0] / torch.exp(uw_s[:, 0].detach())).clamp(max=60.0) * w_flat_s
+                w_edm_f_s = (w_edm_s[:, 0, 0, 0] / torch.exp(uw_s[:, 0].detach())).clamp(max=250.0) * w_flat_s
                 loss_s = loss_s + float(args.flat_w) * O.two_bucket_flat_rms_loss(
                     h_pred_s, h_s, sea_s, G1.DX, eps=0.25,
-                    patch_k=3, min_den=0.20, min_cnt=16.0, slope_sigma=1.5,
-                    under_mult=0.0, excess_margin=0.05, excess_power=2.0,
+                    patch_k=3, min_den=0.20, min_cnt=16.0, slope_sigma=0.0,
+                    under_mult=0.0, excess_margin=0.0, excess_power=2.0,
                     sample_w=w_edm_f_s, batch_denom=float(full_bs),
                 )
             if args.ocean_w > 0.0:
@@ -540,7 +540,7 @@ def main():
     ap.add_argument("--sketch-prob", type=float, default=0.55)
     ap.add_argument("--fine-sigma-prob", type=float, default=0.20, help="Fraction of batch drawn from low sigma [0.01, 0.25) in strict FP32")
     ap.add_argument("--sink-w", type=float, default=0.06, help="Mid-low-sigma (<0.50) per-sample tapered macro 2x/4x/8x minpool soft-sink weight (sc>=3.0)")
-    ap.add_argument("--flat-w", type=float, default=0.025, help="Low-sigma (<0.08) masked 3x3 one-sided squared excess flat RMS Laplacian loss (eps=0.25, min_den=0.20, slope_sigma=1.5, under_mult=0, excess_margin=0.05, excess_power=2, w_edm/exp(uw)<=60)")
+    ap.add_argument("--flat-w", type=float, default=0.015, help="Low-sigma (<0.08) masked 3x3 one-sided squared excess flat RMS Laplacian loss (eps=0.25, min_den=0.20, slope_sigma=0.0, under_mult=0, excess_margin=0.0, excess_power=2, w_edm/exp(uw)<=250)")
     ap.add_argument("--ocean-w", type=float, default=0.03, help="EDM-parity low-sigma (<0.50) ReLU ocean excess-roughness + flat_weight=0.15 weight (w_edm/exp(uw)<=150)")
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--val-every", type=int, default=2500)
