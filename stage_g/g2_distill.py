@@ -951,17 +951,17 @@ def distill(args):
                     gy_t = h_sm[:, 2:, 1:-1] - h_sm[:, :-2, 1:-1]
                     gx_t = h_sm[:, 1:-1, 2:] - h_sm[:, 1:-1, :-2]
                     sl_t = 0.5 * torch.hypot(gx_t, gy_t)
-                    lap_t = (ht_r[:, :-2, 1:-1] + ht_r[:, 2:, 1:-1] + ht_r[:, 1:-1, :-2] + ht_r[:, 1:-1, 2:] - 4.0 * ht_r[:, 1:-1, 1:-1]).abs()
                     land_in = (sea_r[:, 1:-1, 1:-1] < 0.25).float()
-                    flat_m = (sl_t < (G.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 4.5).float() * land_in
+                    flat_m = ((sl_t < (G.DX * math.tan(math.radians(1.0)))).float() * land_in)[:, 15:-15, 15:-15]
                     f_cnt = flat_m.sum(dim=(1, 2))
-                    has_f = (f_cnt >= 16.0).float()
+                    has_f = (f_cnt >= 64.0).float()
                 if float(has_f.sum()) > 0.0:
-                    lap_p = (hg_r[:, :-2, 1:-1] + hg_r[:, 2:, 1:-1] + hg_r[:, 1:-1, :-2] + hg_r[:, 1:-1, 2:] - 4.0 * hg_r[:, 1:-1, 1:-1]).abs()
-                    f_den = torch.nn.functional.avg_pool2d(flat_m[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=1e-4)
-                    lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
-                    lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
-                    per_f = ((torch.log(lp7 + 0.05) - torch.log(lt7 + 0.05)).pow(2) * flat_m).sum(dim=(1, 2)) / f_cnt.clamp(min=16.0)
+                    lap_p = (hg_r[:, :-2, 1:-1] + hg_r[:, 2:, 1:-1] + hg_r[:, 1:-1, :-2] + hg_r[:, 1:-1, 2:] - 4.0 * hg_r[:, 1:-1, 1:-1])[:, 15:-15, 15:-15]
+                    lap_t = (ht_r[:, :-2, 1:-1] + ht_r[:, 2:, 1:-1] + ht_r[:, 1:-1, :-2] + ht_r[:, 1:-1, 2:] - 4.0 * ht_r[:, 1:-1, 1:-1])[:, 15:-15, 15:-15]
+                    denom_f = f_cnt.clamp(min=64.0)
+                    rms_p = torch.sqrt((lap_p.pow(2) * flat_m).sum(dim=(1, 2)) / denom_f + 1e-8)
+                    rms_t = torch.sqrt((lap_t.pow(2) * flat_m).sum(dim=(1, 2)) / denom_f + 1e-8)
+                    per_f = (torch.log(rms_p + 0.05) - torch.log(rms_t + 0.05)).abs()
                     l_flat = (per_f * has_f).sum() / float(max(n_real, 1))
             if args.w_ocean > 0.0:
                 oc_m = (sea_r[:, 1:-1, 1:-1] > 0.55).float()
