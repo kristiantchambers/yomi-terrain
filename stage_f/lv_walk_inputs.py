@@ -281,10 +281,13 @@ def build_cond_vec_np(dx, amount=0.0, amount_told=False, clim_row=None, climate_
     return cv
 
 
-def scale_rel_t(hp_pad, dx_b, a0, beta, alpha_dx=0.0, blur_s=None, blur_c1=0.0, blur_c2=0.0):
+def scale_rel_t(hp_pad, dx_b, a0, beta, alpha_dx=0.0, blur_s=None, blur_c1=0.0, blur_c2=0.0,
+                band_cells=None, s_floor_slope=None):
     """Dimensionless local scale relative to dx: scale_m = dx * scale_rel.
     hp_pad: [B, 384, 384] in metres; dx_b: [B, 1, 1] in metres."""
-    s_norm = torch.sqrt(gauss_t((hp_pad / dx_b) ** 2, BAND_CELLS).clamp(min=S_FLOOR_SLOPE ** 2))
+    band_c = BAND_CELLS if band_cells is None else float(band_cells)
+    sf_sl = S_FLOOR_SLOPE if s_floor_slope is None else float(s_floor_slope)
+    s_norm = torch.sqrt(gauss_t((hp_pad / dx_b) ** 2, band_c).clamp(min=sf_sl ** 2))
     dx_log = torch.log2(dx_b / REF_DX)
     sc = a0 * (2.0 ** (alpha_dx * dx_log)) * (s_norm ** beta)
     if blur_s is not None and (blur_c1 != 0.0 or blur_c2 != 0.0):

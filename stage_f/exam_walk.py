@@ -210,9 +210,13 @@ def _build_eval_tensors(coarse, area, beds, dx, fam, clim, meta, dev, amount=0.0
     c_mean = c_t.mean((-2, -1), keepdim=True)
     c_c = c_t - c_mean
     up4 = I.up4_t(c_c)
-    hp_pad = up4 - I.gauss_t(up4, I.HP_CELLS)
+    hp_c = float(meta.get("hp_cells", I.HP_CELLS))
+    band_c = float(meta.get("band_cells", I.BAND_CELLS))
+    sf_sl = float(meta.get("s_floor_slope", I.S_FLOOR_SLOPE))
+    hp_pad = up4 - I.gauss_t(up4, hp_c)
     dx_b = torch.tensor([[[float(dx)]]], device=dev, dtype=torch.float32)
-    sc_rel = I.scale_rel_t(hp_pad, dx_b, meta["a0"], meta["beta"], meta.get("alpha_dx", 0.0))
+    sc_rel = I.scale_rel_t(hp_pad, dx_b, meta["a0"], meta["beta"], meta.get("alpha_dx", 0.0),
+                           band_cells=band_c, s_floor_slope=sf_sl)
     sc_m = sc_rel * float(dx)
     sl = slice(I.I0, I.I0 + I.WIN)
     up4_c = up4[:, sl, sl]

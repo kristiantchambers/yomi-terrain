@@ -333,9 +333,13 @@ def synthesize_pass1_coarse_gpu(pass1_net, c96_c, meta, dev, gen, amp=True, fam_
     c8_pad = x_pad[:, 0]                                       # [B, 96, 96] @ 8m
     c8_pad = c8_pad - c8_pad.mean((-2, -1), keepdim=True)
     u4_p1 = I.up4_t(c8_pad)                                    # [B, 384, 384] @ 2m
-    hp_p1 = u4_p1 - I.gauss_t(u4_p1, I.HP_CELLS)
+    hp_c = float(meta.get("hp_cells", I.HP_CELLS))
+    band_c = float(meta.get("band_cells", I.BAND_CELLS))
+    sf_sl = float(meta.get("s_floor_slope", I.S_FLOOR_SLOPE))
+    hp_p1 = u4_p1 - I.gauss_t(u4_p1, hp_c)
     dxb2 = torch.full((B, 1, 1), 2.0, device=dev, dtype=torch.float32)
-    sc_rel = I.scale_rel_t(hp_p1, dxb2, meta["a0"], meta["beta"], meta.get("alpha_dx", 0.0))
+    sc_rel = I.scale_rel_t(hp_p1, dxb2, meta["a0"], meta["beta"], meta.get("alpha_dx", 0.0),
+                           band_cells=band_c, s_floor_slope=sf_sl)
     sc_m = dxb2 * sc_rel
     sl = slice(I.I0, I.I0 + I.WIN)
     u4_w, hp_w = u4_p1[:, sl, sl], hp_p1[:, sl, sl]
@@ -445,8 +449,12 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
                 c_b[sel_ch] = c_sub + alpha * hp_c + eps * rms_c * torch.randn_like(c_sub)
 
     u4_pad = I.up4_t(c_b)
-    hp_pad = u4_pad - I.gauss_t(u4_pad, I.HP_CELLS)
-    sc_rel = I.scale_rel_t(hp_pad, dxb, meta["a0"], meta["beta"], meta.get("alpha_dx", 0.0))
+    hp_c = float(meta.get("hp_cells", I.HP_CELLS))
+    band_c = float(meta.get("band_cells", I.BAND_CELLS))
+    sf_sl = float(meta.get("s_floor_slope", I.S_FLOOR_SLOPE))
+    hp_pad = u4_pad - I.gauss_t(u4_pad, hp_c)
+    sc_rel = I.scale_rel_t(hp_pad, dxb, meta["a0"], meta["beta"], meta.get("alpha_dx", 0.0),
+                           band_cells=band_c, s_floor_slope=sf_sl)
     sc_m = dxb * sc_rel
 
     sl = slice(I.I0, I.I0 + I.WIN)
@@ -461,8 +469,9 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     dr = ((F.interpolate(a_core, size=(I.WIN, I.WIN), mode="bilinear", align_corners=False)[:, 0] + dr_jit) / I.DRAIN_DIV).clamp(0.0, 1.5)
 
     # Clean intrinsic per-tile roughness scalar from UNBLURRED (r0, sc_m_sharp) — never leaks Pass-1/blur inflation!
-    hp_sharp_pad = u4_sharp_pad - I.gauss_t(u4_sharp_pad, I.HP_CELLS)
-    sc_m_sharp = dxb * I.scale_rel_t(hp_sharp_pad, dxb, meta["a0"], meta["beta"], meta.get("alpha_dx", 0.0))
+    hp_sharp_pad = u4_sharp_pad - I.gauss_t(u4_sharp_pad, hp_c)
+    sc_m_sharp = dxb * I.scale_rel_t(hp_sharp_pad, dxb, meta["a0"], meta["beta"], meta.get("alpha_dx", 0.0),
+                                     band_cells=band_c, s_floor_slope=sf_sl)
     r_tile = torch.sqrt((r0[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
     s_tile = torch.sqrt((sc_m_sharp[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
     am_c = torch.where(dx_t >= 1.5, float(meta.get("amount_mean_2m", 0.0)),

@@ -6,7 +6,7 @@
       * Fixed-normalizer DMD2 (`|x_gen - d_real|.mean().clamp(0.05)`) + Guidance Interval `[0.4, 25.0]`
       * Detached MultiScaleDiscHead on real bare-earth LiDAR (`~is_syn`)
       * Unpaired 2-scale log DemGrad R3GAN on ALL samples (including on-policy `lv30 v3` synthetic `c30`!)
-      * Optional `--bare-earth-c30` (default True) + `--lv30-onpolicy-ckpt` (`--onpolicy-prob 0.35`)
+      * Real honest `cop30` inputs (`--bare-earth-c30` default False) + `--lv30-onpolicy-ckpt` (`--onpolicy-prob 0.35`) + symmetric pixel sharpness + `<3°` flat quietness
       * Auto `best.pt` checkpointing on `exam.py` composite score + commercial-clean zero WorldClim.
 """
 import argparse
@@ -75,7 +75,7 @@ def draw_fewstep(net, meta, g30, label, clim, n, nsteps, mid_sigma, dev, seed=11
     g30_mean = float(g30_f.mean())
     c30 = torch.from_numpy((g30_f - g30_mean).astype(np.float32))[None].to(dev)
     cop7 = LI.up30_t(c30, n=4 * m, first=0)
-    hp = cop7 - LI.gauss_t(cop7, LI.HP)
+    hp = cop7 - LI.gauss_t(cop7, float(meta.get("hp_cells", LI.HP)))
     scale = meta["a0"] * torch.sqrt(LI.gauss_t(hp ** 2, meta["band_cells"]).clamp(min=meta["s_floor"] ** 2)) ** meta["beta"]
     area = torch.from_numpy(np.log10(LD.area_m2(g30_f)).astype(np.float32))[None, None].to(dev)
     drain = F.interpolate(area, size=(4 * m, 4 * m), mode="bilinear", align_corners=False)[:, 0] / 10.0
@@ -124,15 +124,6 @@ def draw_fewstep(net, meta, g30, label, clim, n, nsteps, mid_sigma, dev, seed=11
     return ground
 
 
-def _bare_c30(w):
-    r7 = np.asarray(w["real7"], np.float64)
-    g30 = np.asarray(w["g30"], np.float64).copy()
-    m = r7.shape[0] // 4
-    c_in = r7.reshape(m, 4, m, 4).mean(axis=(1, 3))
-    off = (g30.shape[0] - m) // 2
-    return LT._feather_bare_margin(g30, c_in, off).astype(np.float32)
-
-
 def _lap_crest_ratios(grounds: dict, sel: list) -> dict:
     from scipy.ndimage import laplace
     laps, crests = [], []
@@ -155,11 +146,9 @@ def _lap_crest_ratios(grounds: dict, sel: list) -> dict:
 def sit_exam_fewstep(net, meta, dev, nsteps, mid_sigma, tile=256, quick=False, amp=False):
     wins, canyon = E.fixture()
     sel = wins[:2] if quick else wins
-    use_bare = bool(meta.get("bare_earth_c30", False))
     grounds = {}
     for w in sel:
-        g30_in = _bare_c30(w) if use_bare else w["g30"]
-        grounds[w["key"]] = draw_fewstep(net, meta, g30_in, w["label"], w["climate_T_sigma_P"], 640, nsteps, mid_sigma, dev, tile=tile, amp=amp)[E.SQ, E.SQ].astype(np.float32)
+        grounds[w["key"]] = draw_fewstep(net, meta, w["g30"], w["label"], w["climate_T_sigma_P"], 640, nsteps, mid_sigma, dev, tile=tile, amp=amp)[E.SQ, E.SQ].astype(np.float32)
     if not quick:
         g = draw_fewstep(net, meta, canyon["cop30"], canyon["label"], canyon["climate_T_sigma_P"], 1728, nsteps, mid_sigma, dev, tile=tile, amp=amp)
         grounds["canyon"] = g[64:1792, 64:1792][E.BOX, E.BOX].astype(np.float32)
@@ -170,8 +159,7 @@ def sit_exam_fewstep(net, meta, dev, nsteps, mid_sigma, tile=256, quick=False, a
     for av in (-0.5, 0.0, 0.5):
         ams = []
         for w in probe_wins:
-            g30_in = _bare_c30(w) if use_bare else w["g30"]
-            dg = draw_fewstep(net, meta, g30_in, w["label"], w["climate_T_sigma_P"], 640, nsteps, mid_sigma, dev, tile=tile, amount_val=av, amp=amp)[E.SQ, E.SQ]
+            dg = draw_fewstep(net, meta, w["g30"], w["label"], w["climate_T_sigma_P"], 640, nsteps, mid_sigma, dev, tile=tile, amount_val=av, amp=amp)[E.SQ, E.SQ]
             ams.append(E.window_scores(dg, w["real7"])["amount"])
         dial[f"{av:+.1f}"] = round(float(np.median(ams)), 3)
     rec["dial_probe"] = dial
@@ -237,14 +225,16 @@ def main():
     ap.add_argument("--fake-lr", type=float, default=2e-4)
     ap.add_argument("--disc-lr", type=float, default=2e-4)
     ap.add_argument("--gan-w", type=float, default=0.02)
-    ap.add_argument("--demgrad-w", type=float, default=0.02)
-    ap.add_argument("--sharp-w", type=float, default=0.12, help="Asymmetric 1-pixel edge/crest sharpness weight (unpaired-safe)")
+    ap.add_argument("--demgrad-w", type=float, default=0.0)
+    ap.add_argument("--sharp-w", type=float, default=0.08, help="Symmetric 1-pixel edge/crest sharpness weight on real LiDAR rows")
+    ap.add_argument("--syn-sharp-w", type=float, default=0.05, help="Symmetric 1-pixel edge/crest sharpness weight on synthetic G30 on-policy rows")
+    ap.add_argument("--flat-w", type=float, default=0.06, help="Strictly <3 deg flat quietness weight (OP.flat_quietness_loss, zero cliff dulling)")
     ap.add_argument("--anchor-w", type=float, default=0.05)
     ap.add_argument("--huber-c", type=float, default=0.03)
     ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
     ap.add_argument("--mid-sigma", type=float, default=1.8)
     ap.add_argument("--also-eval-2step", action="store_true", help="Also run & save 2-step exam alongside 1-step")
-    ap.add_argument("--bare-earth-c30", action="store_true", default=True)
+    ap.add_argument("--bare-earth-c30", action="store_true", default=False)
     ap.add_argument("--no-bare-earth-c30", dest="bare_earth_c30", action="store_false")
     ap.add_argument("--lv30-onpolicy-ckpt", default="", help="Optional frozen lv30 v3 1-step student for unpaired Phase B")
     ap.add_argument("--lv30-onpolicy-meta", default="", help="Optional meta.json path for lv30 student")
@@ -335,7 +325,8 @@ def main():
         **tmeta, "distilled": True, "distill_method": "ect+dmd2_ttur5_msgan_demgrad_onpolicy",
         "teacher_ema": a.teacher_ema, "guide_ema": a.guide_ema, "guide": a.guide,
         "student_steps": int(a.student_steps), "mid_sigma": float(a.mid_sigma),
-        "gan_w": a.gan_w, "demgrad_w": a.demgrad_w, "anchor_w": a.anchor_w, "ttur": a.ttur,
+        "gan_w": a.gan_w, "demgrad_w": a.demgrad_w, "sharp_w": a.sharp_w, "syn_sharp_w": a.syn_sharp_w,
+        "flat_w": a.flat_w, "anchor_w": a.anchor_w, "ttur": a.ttur,
         "huber_c": a.huber_c, "bare_earth_c30": bool(a.bare_earth_c30),
         "lv30_onpolicy": bool(lv30_net is not None), "onpolicy_prob": float(a.onpolicy_prob),
         "zero_worldclim": True,
@@ -688,7 +679,8 @@ def main():
             lg_list = disc_head([f.float() for f in feats_g])
             loss_gan = sum(-lg.mean() for lg in lg_list) / len(lg_list)
 
-        h_gen_r = _decode_rel_h75(x_gen, cond_sp, meta) if (a.demgrad_w > 0 or a.sharp_w > 0) else None
+        need_dem = (a.demgrad_w > 0 or a.sharp_w > 0 or a.syn_sharp_w > 0 or a.flat_w > 0)
+        h_gen_r = _decode_rel_h75(x_gen, cond_sp, meta) if need_dem else None
         loss_dem = torch.zeros((), device=dev)
         if a.demgrad_w > 0:
             with torch.no_grad():
@@ -699,7 +691,20 @@ def main():
         loss_sharp = torch.zeros((), device=dev)
         if a.sharp_w > 0 and int(real_mask.sum()) >= 2:
             loss_sharp = OP.pixel_sharpness_loss(
-                h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=1.5, deficit_mult=1.15,
+                h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=0.10, deficit_mult=1.0,
+            )
+
+        loss_syn_sharp = torch.zeros((), device=dev)
+        syn_mask = is_syn
+        if a.syn_sharp_w > 0 and int(syn_mask.sum()) >= 2:
+            loss_syn_sharp = OP.pixel_sharpness_loss(
+                h_gen_r[syn_mask], h_real_clean[syn_mask], scale_ref=0.10, deficit_mult=1.0,
+            ) * syn_mask.float().mean()
+
+        loss_flat = torch.zeros((), device=dev)
+        if a.flat_w > 0 and int(real_mask.sum()) >= 2:
+            loss_flat = OP.flat_quietness_loss(
+                h_gen_r[real_mask], h_real_clean[real_mask], dx=7.5, max_deg=3.0, eps=0.02,
             )
 
         nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0
@@ -708,7 +713,9 @@ def main():
         da = x_gen - x_anc
         loss_anc = ((torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c) * rim_w).mean()
 
-        loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.sharp_w * loss_sharp + a.anchor_w * loss_anc
+        loss_g = (loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem
+                  + a.sharp_w * loss_sharp + a.syn_sharp_w * loss_syn_sharp
+                  + a.flat_w * loss_flat + a.anchor_w * loss_anc)
         if not torch.isfinite(loss_g):
             nan_streak += 1
             if nan_streak >= 20:

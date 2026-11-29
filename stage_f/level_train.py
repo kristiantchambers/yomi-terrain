@@ -275,11 +275,14 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
     dev = res.device
     B = res.shape[0]
     sl = slice(LI.MARGIN7, LI.MARGIN7 + 256)
+    hp_c = float(meta.get("hp_cells", LI.HP))
+    band_c = float(meta.get("band_cells", LI.BAND))
+    sf = float(meta.get("s_floor", LI.S_FLOOR))
     # Always compute clean unblurred intrinsic am_clean strictly from (res, sc_sharp) so blur never leaks into amount!
     cop_sharp_pad = LI.up30_t(c30, n=384, first=0)
-    hp_sharp_pad = cop_sharp_pad - LI.gauss_t(cop_sharp_pad, LI.HP)
+    hp_sharp_pad = cop_sharp_pad - LI.gauss_t(cop_sharp_pad, hp_c)
     sc_sharp = meta["a0"] * torch.sqrt(
-        LI.gauss_t(hp_sharp_pad ** 2, LI.BAND).clamp(min=LI.S_FLOOR ** 2)
+        LI.gauss_t(hp_sharp_pad ** 2, band_c).clamp(min=sf ** 2)
     )[:, sl, sl] ** meta["beta"]
     r_rms_c = torch.sqrt((res[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
     n_rms_c = torch.sqrt((sc_sharp[:, 16:-16, 16:-16] ** 2).mean((-2, -1)).clamp(min=1e-6))
@@ -330,7 +333,8 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
             cop_deg = LI.up30_t(c_in, n=384, first=0)[:, sl, sl]
             tgt_ov = torch.where(do_deg_c.to(dev, non_blocking=True).view(B, 1, 1), h75_clean - cop_deg, res)
     p = LI.gpu_planes(res, c_in, area, meta["a0"], meta["beta"], meta["y_scale"],
-                      amount_mean=meta.get("amount_mean", 0.0), tgt_override=tgt_ov, am_override=am_clean)
+                      amount_mean=meta.get("amount_mean", 0.0), tgt_override=tgt_ov, am_override=am_clean,
+                      hp_cells=hp_c, band_cells=band_c, s_floor=sf)
 
     # Optional center/random crop (when crop < 256 for fast Mac CPU smoke tests)
     if crop < 256:

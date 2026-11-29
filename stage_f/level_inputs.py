@@ -165,14 +165,18 @@ def up30_t(c30, n=384, first=0):
     return sum(w[a].view(1, 1, -1) * rows[:, :, idx[a]] for a in range(4))
 
 
-def gpu_planes(res, c30, area30, a0, beta, y_scale, amount_mean=0.0, tgt_override=None, am_override=None):
+def gpu_planes(res, c30, area30, a0, beta, y_scale, amount_mean=0.0, tgt_override=None, am_override=None,
+               hp_cells=None, band_cells=None, s_floor=None):
     """Vectorized GPU plane builder from batch (res [B,256,256], c30 [B,96,96], area30 [B,96,96]). Zero syncs.
     Clamps BEFORE sqrt so cuDNN FFT/TF32 negative ringing (~-1e-6 on flat ground) can never produce NaN!"""
     import torch
     import torch.nn.functional as F
+    hp_c = HP if hp_cells is None else float(hp_cells)
+    band_c = BAND if band_cells is None else float(band_cells)
+    sf = S_FLOOR if s_floor is None else float(s_floor)
     cop_pad = up30_t(c30, n=384, first=0)
-    hp_pad = cop_pad - gauss_t(cop_pad, HP)
-    s_pad = torch.sqrt(gauss_t(hp_pad ** 2, BAND).clamp(min=S_FLOOR ** 2))
+    hp_pad = cop_pad - gauss_t(cop_pad, hp_c)
+    s_pad = torch.sqrt(gauss_t(hp_pad ** 2, band_c).clamp(min=sf ** 2))
     sl = slice(MARGIN7, MARGIN7 + 256)
     cop7 = cop_pad[:, sl, sl]
     cop_hp = (hp_pad[:, sl, sl] / 20.0).clamp(-30.0, 30.0)
