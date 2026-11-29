@@ -797,7 +797,7 @@ def distill(args):
         with torch.no_grad():
             h_gen_det = G.decode_target_t(x_gen_det, b["sk"], b["sc"], scale_meta)
             land_m = (1.0 - b["sea"][:, None]).clamp(0.0, 1.0)
-            ref_m = O.dem_ref_from_sc(b["sc"], b["sea"], float(args.dem_ref_m), mult=0.25, lo=1.0, hi=15.0)
+            ref_m = O.dem_ref_from_sc(b["sc"], b["sea"], float(args.dem_ref_m), mult=0.25, lo=0.6, hi=15.0)
             dg_r = dem_disc.dem_features(b["h"], b["sea"], ref_m=ref_m).detach()
             dg_f = dem_disc.dem_features(h_gen_det, b["sea"], ref_m=ref_m).detach()
 
@@ -899,7 +899,7 @@ def distill(args):
 
         # 2) Land-masked GroupNorm R3GAN on REAL rows (~is_syn) + unpaired 3-scale Stride-1 log-compressed DEM derivatives
         land_m = (1.0 - b["sea"][:, None]).clamp(0.0, 1.0)
-        ref_m = O.dem_ref_from_sc(b["sc"], b["sea"], float(args.dem_ref_m), mult=0.25, lo=1.0, hi=15.0)
+        ref_m = O.dem_ref_from_sc(b["sc"], b["sea"], float(args.dem_ref_m), mult=0.25, lo=0.6, hi=15.0)
         with torch.no_grad():
             lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(b["h"], b["sea"], ref_m=ref_m))]
         h_gen = G.decode_target_t(x_gen, b["sk"], b["sc"], scale_meta)
@@ -954,11 +954,11 @@ def distill(args):
             if args.w_flat > 0.0:
                 l_flat = O.two_bucket_flat_rms_loss(
                     hg_r, ht_r, sea_r, dx_m=G.DX, eps=0.05,
-                    slope_mid_deg=0.5, slope_max_deg=2.0, mid_over_mult=1.5, mid_weight=0.85,
+                    slope_mid_deg=0.5, slope_max_deg=2.0, mid_over_mult=1.6, mid_weight=0.85,
                 )
             if args.w_ocean > 0.0:
                 l_ocean = O.ocean_excess_roughness_loss(
-                    hg_r, ht_r, sea_r, sc_r, hp_thresh=4.0, lap_thresh=6.0, sc_min=2.0, err_cap=4.0,
+                    hg_r, ht_r, sea_r, sc_r, hp_thresh=4.0, lap_thresh=6.0, sc_min=2.0, err_cap=4.0, flat_weight=0.15,
                 )
         # On synthetic G1 rows, keep deep open ocean (sea > 0.75) quiet without GT target alignment
         n_syn = int(is_syn.sum())

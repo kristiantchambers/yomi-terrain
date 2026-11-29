@@ -428,11 +428,11 @@ def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: to
                            sea_mask: torch.Tensor, is_karst: torch.Tensor | None = None,
                            sample_w: torch.Tensor | None = None, batch_denom: float | None = None) -> torch.Tensor:
     """Scale-normalized excess soft-sink across 2x/4x/8x macro thalweg min-pools on non-karst dry land.
-    Drops k=1 so Nyquist rock peaks/karst towers/buttes are never damped, clamps sc_eff in [1, 12] so steep
-    mountains aren't over-amplified, applies per-sample taper weighting (sample_w / batch_denom) so noisy
+    Drops k=1 so Nyquist rock peaks/karst towers/buttes are never damped, clamps sc_eff in [3, 12] so 1-2 m
+    floodplains (Amazon/Mississippi) aren't flattened by 1/sc, applies per-sample taper weighting (sample_w / batch_denom) so noisy
     high-sigma samples never dominate low-sigma samples, and uses 3x3 tolerance at k=2 with exact 1x1 at k=(4,8)."""
     hg, hr = h_gen.float(), h_real.float().detach()
-    sc = sc_eff.float().clamp(1.0, 12.0)
+    sc = sc_eff.float().clamp(3.0, 12.0)
     land = (sea_mask.float() < 0.10).float()
     if is_karst is not None:
         land = land * (1.0 - is_karst.float().view(-1, 1, 1))
@@ -443,7 +443,7 @@ def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: to
         g_k = -F.max_pool2d(-hg[:, None], kernel_size=k, stride=k)[:, 0]
         r_k = -F.max_pool2d(-hr[:, None], kernel_size=k, stride=k)[:, 0]
         l_k = -F.max_pool2d(-land[:, None], kernel_size=k, stride=k)[:, 0]
-        s_k = F.avg_pool2d(sc[:, None], kernel_size=k, stride=k)[:, 0].clamp(1.0, 12.0)
+        s_k = F.avg_pool2d(sc[:, None], kernel_size=k, stride=k)[:, 0].clamp(3.0, 12.0)
         # 8-neighbor minimum via 3x3 min-pool with center masked out
         def _ss(x):
             p = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
@@ -469,7 +469,7 @@ def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: to
 
 
 def dem_ref_from_sc(sc: torch.Tensor, sea: torch.Tensor, fixed_ref_m: float = 0.0,
-                    mult: float = 0.25, lo: float = 1.5, hi: float = 20.0) -> float | torch.Tensor:
+                    mult: float = 0.25, lo: float = 0.6, hi: float = 20.0) -> float | torch.Tensor:
     """Per-tile land-mean relief scale `ref_m` for DemGrad so low-relief basins and steep canyons both get 1-px supervision."""
     if float(fixed_ref_m) > 0.0:
         return float(fixed_ref_m)
@@ -480,13 +480,14 @@ def dem_ref_from_sc(sc: torch.Tensor, sea: torch.Tensor, fixed_ref_m: float = 0.
 
 def two_bucket_flat_rms_loss(
     h_gen: torch.Tensor, h_true: torch.Tensor, sea_mask: torch.Tensor,
-    dx_m: float, eps: float = 0.10,
+    dx_m: float, eps: float = 0.05,
     slope_mid_deg: float = 0.5, slope_max_deg: float = 2.0,
-    mid_over_mult: float = 1.5, mid_weight: float = 0.85, min_cnt: float = 64.0,
+    mid_over_mult: float = 1.6, mid_weight: float = 0.85, min_cnt: float = 64.0,
 ) -> torch.Tensor:
-    """Shift-invariant whole-bucket flat-floor 1-px Laplacian RMS matching across two gentle macro-slope bands:
+    """Masked 7x7 local patch flat-floor 1-px Laplacian RMS matching across two gentle macro-slope bands
+    (ZERO pixel-aligned lap_t selection bias!):
     - [0, slope_mid_deg): symmetric log-RMS matching (lifts under-textured plains without noise).
-    - [slope_mid_deg, slope_max_deg): asymmetric overshoot emphasis on benches/mesa tops (ZERO pixel-aligned lap_t bias).
+    - [slope_mid_deg, slope_max_deg): 1.6x overshoot emphasis on local coastal benches/mesa tops.
     """
     hg, ht = h_gen.float(), h_true.float().detach()
     bs = hg.shape[0]
@@ -506,16 +507,19 @@ def two_bucket_flat_rms_loss(
     lap_t2 = lap_t.pow(2)
 
     def _bucket_err(m: torch.Tensor, over_mult: float) -> torch.Tensor:
-        cnt = m.sum(dim=(1, 2))
-        has = (cnt >= float(min_cnt)).float()
+        den = F.avg_pool2d(m[:, None], kernel_size=7, stride=1, padding=3)[:, 0]
+        valid = (den >= 0.5).float()
+        v_cnt = valid.sum(dim=(1, 2))
+        has = (v_cnt >= float(min_cnt)).float()
         if float(has.sum()) == 0.0:
             return hg.new_zeros(())
-        denom = cnt.clamp(min=float(min_cnt))
-        rms_p = torch.sqrt((lap_p2 * m).sum(dim=(1, 2)) / denom + 1e-8)
-        rms_t = torch.sqrt((lap_t2 * m).sum(dim=(1, 2)) / denom + 1e-8)
+        den_c = den.clamp(min=0.5)
+        rms_p = torch.sqrt(F.avg_pool2d((lap_p2 * m)[:, None], kernel_size=7, stride=1, padding=3)[:, 0] / den_c + 1e-8)
+        rms_t = torch.sqrt(F.avg_pool2d((lap_t2 * m)[:, None], kernel_size=7, stride=1, padding=3)[:, 0] / den_c + 1e-8)
         diff = torch.log(rms_p + float(eps)) - torch.log(rms_t + float(eps))
-        err = torch.where(diff > 0.0, float(over_mult) * diff, -diff)
-        return (err * has).sum() / float(max(bs, 1))
+        err_map = torch.where(diff > 0.0, float(over_mult) * diff, -diff)
+        per = (err_map * valid).sum(dim=(1, 2)) / v_cnt.clamp(min=float(min_cnt))
+        return (per * has).sum() / float(max(bs, 1))
 
     return _bucket_err(m05, 1.0) + float(mid_weight) * _bucket_err(m20, mid_over_mult)
 
@@ -523,9 +527,10 @@ def two_bucket_flat_rms_loss(
 def ocean_excess_roughness_loss(
     h_gen: torch.Tensor, h_true: torch.Tensor, sea_mask: torch.Tensor, sc_eff: torch.Tensor,
     hp_thresh: float = 8.0, lap_thresh: float = 12.0, sc_min: float = 5.0, err_cap: float = 4.0,
+    flat_weight: float = 0.15,
 ) -> torch.Tensor:
-    """ReLU excess-roughness across ALL sea > 0.55 + 0.5x flat-shelf matching.
-    Forbids sharpening bathymetry ship-track scars anywhere in the sea without penalizing real smooth trenches."""
+    """ReLU excess-roughness across ALL sea > 0.55 + flat_weight * flat-shelf matching.
+    Forbids sharpening bathymetry ship-track scars anywhere in the sea without over-damping smooth bathymetry."""
     hg, ht = h_gen.float(), h_true.float().detach()
     bs = hg.shape[0]
     sea_m = (sea_mask[:, 1:-1, 1:-1] > 0.55).float()
@@ -547,11 +552,11 @@ def ocean_excess_roughness_loss(
     flat_oc = sea_m * (hp_t_o.abs() < float(hp_thresh)).float() * (lap_t_o.abs() < float(lap_thresh)).float()
     fo_cnt = flat_oc.sum(dim=(1, 2))
     has_fo = (fo_cnt >= 16.0).float()
-    if float(has_fo.sum()) == 0.0:
+    if float(has_fo.sum()) == 0.0 or float(flat_weight) <= 0.0:
         return l_oc_ex
     err_fl = (((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)).clamp(max=float(err_cap))
     l_oc_fl = ((err_fl * flat_oc).sum(dim=(1, 2)) / fo_cnt.clamp(min=16.0) * has_fo).sum() / float(max(bs, 1))
-    return l_oc_ex + 0.5 * l_oc_fl
+    return l_oc_ex + float(flat_weight) * l_oc_fl
 
 
 def sample_split_sigma(
