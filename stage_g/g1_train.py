@@ -345,25 +345,72 @@ def train(args):
 
         t0 = time.perf_counter()
         opt.zero_grad(set_to_none=True)
-        loss_sum, rms_sum, ok_step = 0.0, 0.0, True
+        loss_t = torch.zeros((), device=dev)
+
+        def _slice_loss(pred_s, y_s, sigma_s, w_edm_s, uw_s, mse_w_s, h_s, sk_s, sc_s, sea_s, karst_s, full_bs, do_flat):
+            m_sum_s = mse_w_s.sum(dim=(2, 3)).clamp(min=1.0)
+            mse_s = ((pred_s - y_s).pow(2) * w_edm_s * mse_w_s).sum(dim=(2, 3)) / m_sum_s
+            loss_s = (mse_s / torch.exp(uw_s) + uw_s).sum() / float(full_bs)
+            if args.sink_w > 0.0 or (do_flat and args.flat_w > 0.0) or args.ocean_w > 0.0:
+                w_sink_s = (1.0 - sigma_s / 0.50).clamp(min=0.0)
+                w_oc_s = (1.0 - sigma_s / 0.50).clamp(min=0.0)
+                h_pred_s = G1.decode_target_t(pred_s, sk_s, sc_s, scale_meta)
+                sc_norm_s = sc_s.clamp(min=G1.S_FLOOR)
+                if args.sink_w > 0.0:
+                    loss_s = loss_s + float(args.sink_w) * O.minpool_soft_sink_loss(
+                        h_pred_s, h_s, sc_norm_s, sea_s, karst_s,
+                        sample_w=w_sink_s, batch_denom=float(full_bs),
+                    )
+                if do_flat and args.flat_w > 0.0:
+                    w_flat_s = (1.0 - sigma_s / 0.08).clamp(min=0.0)
+                    w_edm_f_s = (w_edm_s[:, 0, 0, 0] / torch.exp(uw_s[:, 0].detach())).clamp(max=20.0) * w_flat_s
+                    loss_s = loss_s + float(args.flat_w) * O.two_bucket_flat_rms_loss(
+                        h_pred_s, h_s, sea_s, G1.DX, eps=0.05,
+                        sample_w=w_edm_f_s, batch_denom=float(full_bs),
+                    )
+                if args.ocean_w > 0.0:
+                    w_edm_oc_s = (w_edm_s[:, 0, 0, 0] / torch.exp(uw_s[:, 0].detach())).clamp(max=100.0) * w_oc_s
+                    loss_s = loss_s + float(args.ocean_w) * O.ocean_excess_roughness_loss(
+                        h_pred_s, h_s, sea_s, sc_norm_s, flat_weight=0.15,
+                        sample_w=w_edm_oc_s, batch_denom=float(full_bs),
+                    )
+            return loss_s
+
         for _ga in range(ga):
             raw = next(stream)
-            batch = P1.assemble_g1_batch(raw, dev, scale_meta=scale_meta, drop=P1.DEFAULT_G1_DROP, amount_noise=0.12, gen=gen, v2_channels=v2_ch)
+            batch = P1.assemble_g1_batch(raw, dev, scale_meta=scale_meta, drop=P1.DEFAULT_G1_DROP, amount_noise=0.12, gen=gpu_gen, v2_channels=v2_ch)
             y, csp, cv, mask = batch["y"], batch["cond_sp"], batch["cond_vec"], batch["mask"]
             bs = y.shape[0]
-
+            sea_w = (1.0 - 0.65 * (batch["sea"] > 0.55).float()).unsqueeze(1)
+            mse_w = mask * sea_w
             n_fine = int(round(bs * float(args.fine_sigma_prob))) if args.fine_sigma_prob > 0.0 else 0
             if args.amp and dev.type == "cuda" and 0 < n_fine < bs:
-                # Exact train/inference parity: FP32 for sigma in [0.01, 0.25), exact truncated EDM lognormal bf16 for [0.25, SMAX]
+                # Exact train/inference parity: sequential FP32 [0:n_fine] + bf16 [n_fine:] frees FP32 graph before bf16 forward!
                 sigma = O.sample_split_sigma(bs, n_fine, args.p_mean_256, args.p_std, 0.01, N.SMAX, 0.25, dev, gpu_gen)
                 z = torch.randn(y.shape, device=dev, generator=gpu_gen)
                 noisy = y + sigma.view(bs, 1, 1, 1) * z
+                w_edm = ((sigma ** 2 + 1.0) / (sigma ** 2)).view(bs, 1, 1, 1)
+
+                sig_lo = sigma[:n_fine]
                 with torch.autocast(dev.type, enabled=False):
-                    pred_lo, feats_lo = N.denoise_g2(run_net, noisy[:n_fine], sigma[:n_fine], csp[:n_fine], cv[:n_fine], return_feats=True)
+                    pred_lo = N.denoise_g2(run_net, noisy[:n_fine], sig_lo, csp[:n_fine], cv[:n_fine], return_feats=False)
+                loss_lo = _slice_loss(
+                    pred_lo.float(), y[:n_fine], sig_lo, w_edm[:n_fine], unc(sig_lo), mse_w[:n_fine],
+                    batch["h"][:n_fine], batch["sk"][:n_fine], batch["sc"][:n_fine],
+                    batch["sea"][:n_fine], batch["is_karst"][:n_fine], bs, do_flat=True,
+                )
+                (loss_lo / float(ga)).backward()
+
+                sig_hi = sigma[n_fine:]
                 with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=True):
-                    pred_hi, feats_hi = N.denoise_g2(run_net, noisy[n_fine:], sigma[n_fine:], csp[n_fine:], cv[n_fine:], return_feats=True)
-                pred_f = torch.cat([pred_lo.float(), pred_hi.float()], dim=0)
-                feats = [torch.cat([a.float(), b.float()], dim=0) for a, b in zip(feats_lo, feats_hi)]
+                    pred_hi = N.denoise_g2(run_net, noisy[n_fine:], sig_hi, csp[n_fine:], cv[n_fine:], return_feats=False)
+                loss_hi = _slice_loss(
+                    pred_hi.float(), y[n_fine:], sig_hi, w_edm[n_fine:], unc(sig_hi), mse_w[n_fine:],
+                    batch["h"][n_fine:], batch["sk"][n_fine:], batch["sc"][n_fine:],
+                    batch["sea"][n_fine:], batch["is_karst"][n_fine:], bs, do_flat=False,
+                )
+                (loss_hi / float(ga)).backward()
+                loss_t = loss_t + (loss_lo.detach() + loss_hi.detach()) / float(ga)
             else:
                 sigma = torch.exp(torch.randn(bs, device=dev, generator=gpu_gen) * args.p_std + args.p_mean_256).clamp(N.SMIN, N.SMAX)
                 if n_fine > 0:
@@ -371,61 +418,20 @@ def train(args):
                     sigma[:n_fine] = torch.exp(math.log(0.01) + u_f * (math.log(0.25) - math.log(0.01)))
                 z = torch.randn(y.shape, device=dev, generator=gpu_gen)
                 noisy = y + sigma.view(bs, 1, 1, 1) * z
+                w_edm = ((sigma ** 2 + 1.0) / (sigma ** 2)).view(bs, 1, 1, 1)
                 with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
-                    pred, feats = N.denoise_g2(run_net, noisy, sigma, csp, cv, return_feats=True)
-                pred_f = pred.float()
-            w_edm = ((sigma ** 2 + 1.0) / (sigma ** 2)).view(bs, 1, 1, 1)
-            sea_w = (1.0 - 0.65 * (batch["sea"] > 0.55).float()).unsqueeze(1)
-            mse_w = mask * sea_w
-            m_sum = mse_w.sum(dim=(2, 3)).clamp(min=1.0)
-            mse = ((pred_f - y).pow(2) * w_edm * mse_w).sum(dim=(2, 3)) / m_sum
-            uw = unc(sigma)
-            loss = (mse / torch.exp(uw) + uw).mean()
+                    pred = N.denoise_g2(run_net, noisy, sigma, csp, cv, return_feats=False)
+                loss = _slice_loss(
+                    pred.float(), y, sigma, w_edm, unc(sigma), mse_w,
+                    batch["h"], batch["sk"], batch["sc"], batch["sea"], batch["is_karst"], bs, do_flat=True,
+                )
+                (loss / float(ga)).backward()
+                loss_t = loss_t + loss.detach() / float(ga)
 
-            # Strictly tapered physical guards normalized per-sample over bs:
-            if args.sink_w > 0.0 or args.flat_w > 0.0 or args.ocean_w > 0.0:
-                w_sink = (1.0 - sigma / 0.50).clamp(min=0.0)
-                w_flat = (1.0 - sigma / 0.08).clamp(min=0.0)
-                w_oc = (1.0 - sigma / 0.50).clamp(min=0.0)
-                if float(w_sink.sum()) > 0.0 or float(w_flat.sum()) > 0.0 or float(w_oc.sum()) > 0.0:
-                    h_pred = G1.decode_target_t(pred_f, batch["sk"], batch["sc"], scale_meta)
-                    h_true = batch["h"]
-                    sc_norm = batch["sc"].clamp(min=G1.S_FLOOR)
-                    if args.sink_w > 0.0 and float(w_sink.sum()) > 0.0:
-                        idx_s = torch.nonzero(w_sink > 0.0, as_tuple=False).squeeze(1)
-                        loss_sink = O.minpool_soft_sink_loss(
-                            h_pred[idx_s], h_true[idx_s], sc_norm[idx_s], batch["sea"][idx_s], batch["is_karst"][idx_s],
-                            sample_w=w_sink[idx_s], batch_denom=float(bs),
-                        )
-                        loss = loss + float(args.sink_w) * loss_sink
-                    if args.flat_w > 0.0 and float(w_flat.sum()) > 0.0:
-                        idx_f = torch.nonzero(w_flat > 0.0, as_tuple=False).squeeze(1)
-                        w_edm_f = (w_edm[idx_f, 0, 0, 0] / torch.exp(uw[idx_f, 0].detach())).clamp(max=20.0) * w_flat[idx_f]
-                        loss_flat = O.two_bucket_flat_rms_loss(
-                            h_pred[idx_f], h_true[idx_f], batch["sea"][idx_f], G1.DX, eps=0.05,
-                            sample_w=w_edm_f, batch_denom=float(bs),
-                        )
-                        loss = loss + float(args.flat_w) * loss_flat
-                    if args.ocean_w > 0.0 and float(w_oc.sum()) > 0.0:
-                        idx_o = torch.nonzero(w_oc > 0.0, as_tuple=False).squeeze(1)
-                        w_edm_oc = (w_edm[idx_o, 0, 0, 0] / torch.exp(uw[idx_o, 0].detach())).clamp(max=100.0) * w_oc[idx_o]
-                        loss_oc = O.ocean_excess_roughness_loss(
-                            h_pred[idx_o], h_true[idx_o], batch["sea"][idx_o], sc_norm[idx_o],
-                            flat_weight=0.15, sample_w=w_edm_oc, batch_denom=float(bs),
-                        )
-                        loss = loss + float(args.ocean_w) * loss_oc
-
-            loss_v = float(loss.detach())
-            if not math.isfinite(loss_v):
-                ok_step = False
-                break
-            (loss / float(ga)).backward()
-            loss_sum += loss_v / float(ga)
-            rms_sum += float(feats[-1].detach().float().pow(2).mean().sqrt()) / float(ga)
-
-        if not ok_step:
+        loss_sum = float(loss_t)
+        if not math.isfinite(loss_sum):
             opt.zero_grad(set_to_none=True)
-            print(f"NAN_GUARD G1 step {step_total + 1} non-finite microbatch loss skipping opt.step", flush=True)
+            print(f"NAN_GUARD G1 step {step_total + 1} non-finite loss={loss_sum} skipping opt.step", flush=True)
             continue
         gn = float(torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(unc.parameters()), 1.0))
         if not math.isfinite(gn):
@@ -439,7 +445,7 @@ def train(args):
         ema10.update(net, step_total)
 
         loss_acc.append(loss_sum)
-        rms_acc.append(rms_sum)
+        rms_acc.append(0.0)
         dt_acc.append((time.perf_counter() - t0) * 1e3)
 
         for gs in guide_steps_list:

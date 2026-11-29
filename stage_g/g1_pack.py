@@ -911,13 +911,28 @@ def assemble_g1_batch(
     sc_pad, hp_pad = G1.compute_scale_t(sk_pad, sm, sketch_s=sketch_s, c7680=c7_deg, sea_c=sea_c, ocean_mask=oc_pad)
     y_pad = G1.encode_target_t(h_pad, sk_pad, sc_pad, sm)
 
+    def _rand(shape):
+        if gen is None:
+            return torch.rand(shape, device=dev)
+        t = torch.rand(shape, device=gen.device, generator=gen)
+        if t.device == dev or (t.device.type == dev.type and dev.index is None):
+            return t
+        return t.to(dev, non_blocking=(gen.device.type == "cpu"))
+
+    def _randn(shape):
+        if gen is None:
+            return torch.randn(shape, device=dev)
+        t = torch.randn(shape, device=gen.device, generator=gen)
+        if t.device == dev or (t.device.type == dev.type and dev.index is None):
+            return t
+        return t.to(dev, non_blocking=(gen.device.type == "cpu"))
+
     tgt_pad = h_pad - sk_pad
     r_loc = torch.sqrt(G.gauss_t(tgt_pad * tgt_pad, G1.AMOUNT_MAP_SIGMA).clamp(min=G1.S_FLOOR ** 2))
     s_loc = torch.sqrt(G.gauss_t(sc_pad * sc_pad, G1.AMOUNT_MAP_SIGMA).clamp(min=G1.S_FLOOR ** 2))
     amap_pad = (torch.log(r_loc / s_loc) - float(sm.get("amount_mean", 0.0)))
     if amount_noise > 0.0:
-        n_c = (torch.randn((B, 10, 10), generator=gen).to(dev, non_blocking=True) if gen is not None
-               else torch.randn((B, 10, 10), device=dev)) * float(amount_noise)
+        n_c = _randn((B, 10, 10)) * float(amount_noise)
         amap_pad = amap_pad + F.interpolate(n_c[:, None], size=amap_pad.shape[-2:], mode="bilinear", align_corners=False)[:, 0]
     amap_pad = amap_pad.clamp(-2.5, 2.5) * (1.0 - oc_pad)
 
@@ -945,8 +960,7 @@ def assemble_g1_batch(
             return torch.ones(B, device=dev, dtype=torch.float32)
         if p >= 1.0:
             return torch.zeros(B, device=dev, dtype=torch.float32)
-        u = torch.rand(B, generator=gen).to(dev, non_blocking=True) if gen is not None else torch.rand(B, device=dev)
-        return (u >= float(p)).float()
+        return (_rand(B) >= float(p)).float()
 
     keep_all = _keep(dp_cfg.get("all", 0.0))
     keep_hp = _keep(dp_cfg.get("plan_hp", 0.0))
@@ -985,7 +999,7 @@ def assemble_g1_batch(
     csp = csp_pad[:, :, sl, sl].contiguous()
 
     if amount_noise > 0.0:
-        am_n = (torch.randn(B, generator=gen).to(dev, non_blocking=True) if gen is not None else torch.randn(B, device=dev)) * float(amount_noise)
+        am_n = _randn(B) * float(amount_noise)
     else:
         am_n = 0.0
     cv = torch.zeros((B, G1.COND_DIM), device=dev, dtype=torch.float32)
@@ -993,9 +1007,8 @@ def assemble_g1_batch(
     cv[:, 1] = keep_am
     valid_fm = (fam_idx >= 0) & (fam_idx < len(G1.FAMILIES))
     fm_active = valid_fm.float() * keep_fm
-    if valid_fm.any():
-        vi = torch.nonzero(valid_fm, as_tuple=False).squeeze(1)
-        cv[vi, 2 + fam_idx[vi]] = fm_active[vi]
+    safe_idx = (2 + fam_idx.clamp(0, len(G1.FAMILIES) - 1)).unsqueeze(1)
+    cv.scatter_(1, safe_idx, fm_active.unsqueeze(1))
     cv[:, 2 + len(G1.FAMILIES)] = fm_active
     cv = cv * keep_all[:, None]
 

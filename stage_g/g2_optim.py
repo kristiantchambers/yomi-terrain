@@ -519,8 +519,6 @@ def two_bucket_flat_rms_loss(
         v_cnt = valid.sum(dim=(1, 2))
         has = (v_cnt >= float(min_cnt)).float()
         w = has * sw if sw is not None else has
-        if float(w.sum()) == 0.0:
-            return hg.new_zeros(())
         den_c = den.clamp(min=0.5)
         rms_p = torch.sqrt(F.avg_pool2d((lap_p2 * m)[:, None], kernel_size=7, stride=1, padding=3)[:, 0] / den_c + 1e-8)
         rms_t = torch.sqrt(F.avg_pool2d((lap_t2 * m)[:, None], kernel_size=7, stride=1, padding=3)[:, 0] / den_c + 1e-8)
@@ -549,8 +547,6 @@ def ocean_excess_roughness_loss(
     o_cnt = sea_m.sum(dim=(1, 2))
     has_o = (o_cnt >= 16.0).float()
     w_o = has_o * sw if sw is not None else has_o
-    if float(w_o.sum()) == 0.0:
-        return hg.new_zeros(())
     lap_p_o = hg[:, :-2, 1:-1] + hg[:, 2:, 1:-1] + hg[:, 1:-1, :-2] + hg[:, 1:-1, 2:] - 4.0 * hg[:, 1:-1, 1:-1]
     lap_t_o = ht[:, :-2, 1:-1] + ht[:, 2:, 1:-1] + ht[:, 1:-1, :-2] + ht[:, 1:-1, 2:] - 4.0 * ht[:, 1:-1, 1:-1]
     hp_p_o = (hg - G.gauss_t(hg, 1.0))[:, 1:-1, 1:-1]
@@ -562,12 +558,12 @@ def ocean_excess_roughness_loss(
     err_ex = (ex_hp.pow(2) + 0.15 * ex_lap.pow(2)).clamp(max=float(err_cap))
     l_oc_ex = ((err_ex * sea_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0) * w_o).sum() / denom_b
 
+    if float(flat_weight) <= 0.0:
+        return l_oc_ex
     flat_oc = sea_m * (hp_t_o.abs() < float(hp_thresh)).float() * (lap_t_o.abs() < float(lap_thresh)).float()
     fo_cnt = flat_oc.sum(dim=(1, 2))
     has_fo = (fo_cnt >= 16.0).float()
     w_fo = has_fo * sw if sw is not None else has_fo
-    if float(w_fo.sum()) == 0.0 or float(flat_weight) <= 0.0:
-        return l_oc_ex
     err_fl = (((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)).clamp(max=float(err_cap))
     l_oc_fl = ((err_fl * flat_oc).sum(dim=(1, 2)) / fo_cnt.clamp(min=16.0) * w_fo).sum() / denom_b
     return l_oc_ex + float(flat_weight) * l_oc_fl
