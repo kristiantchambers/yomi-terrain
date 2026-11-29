@@ -141,10 +141,19 @@ class MultiScaleDiscHead(nn.Module):
 
 
 class DemGradDiscHead(nn.Module):
-    """2-scale spectral-normed patch discriminator on log-compressed DEM derivatives."""
+    """3-scale spectral-normed patch discriminator on log-compressed DEM derivatives.
+    Includes full-resolution stride-1 pixel head (`head_px`) so 1-pixel canyon rims,
+    incised gorges, and sharp cliff edges are directly supervised instead of blurred by 4x striding."""
 
     def __init__(self, hidden: int = 64):
         super().__init__()
+        self.px_stem = nn.Sequential(
+            spectral_norm(nn.Conv2d(6, hidden, 3, stride=1, padding=1, padding_mode="replicate")),
+            nn.LeakyReLU(0.2, inplace=True),
+            spectral_norm(nn.Conv2d(hidden, hidden, 3, stride=1, padding=1, padding_mode="replicate")),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+        self.head_px = spectral_norm(nn.Conv2d(hidden, 1, 3, padding=1, padding_mode="replicate"))
         self.stem = nn.Sequential(
             spectral_norm(nn.Conv2d(6, hidden, 3, stride=2, padding=1, padding_mode="replicate")),
             nn.LeakyReLU(0.2, inplace=True),
@@ -185,9 +194,11 @@ class DemGradDiscHead(nn.Module):
         return feats
 
     def forward(self, feats_6ch: torch.Tensor) -> list[torch.Tensor]:
-        h_fine = self.stem(feats_6ch.float())
+        x = feats_6ch.float()
+        h_px = self.px_stem(x)
+        h_fine = self.stem(x)
         h_coarse = self.down(h_fine)
-        return [self.head_fine(h_fine), self.head_coarse(h_coarse)]
+        return [self.head_px(h_px), self.head_fine(h_fine), self.head_coarse(h_coarse)]
 
 
 class FDistillBCEHead(nn.Module):
@@ -310,6 +321,45 @@ def nyquist_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: 
     ldiff = torch.log(_lap_rms(hg) + 0.25) - torch.log(_lap_rms(hr) + 0.25)
     loss_lap = torch.where(ldiff < 0.0, 1.6 * (-ldiff), ldiff).mean()
     return 0.60 * loss_fft + 0.40 * loss_lap
+
+
+def crest_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sea_mask: torch.Tensor,
+                         eps: float = 0.25, deficit_mult: float = 1.0) -> torch.Tensor:
+    """Land-masked 1-pixel edge, fine-octave, and L4 sharp cliff-crest peak matching (unpaired-safe!).
+    Directly sharpens incised canyon rims, alpine ridges, and mesa walls without roughening flat basins."""
+    hg = h_gen.float()
+    hr = h_real.float().detach()
+    B = hg.shape[0]
+    sl = slice(16, -16)
+    land = (sea_mask[:, sl, sl] < 0.25).float()
+    cnt = land.sum(dim=(1, 2))
+    valid = (cnt >= 64.0).float()
+    if float(valid.sum()) == 0.0:
+        return hg.new_zeros(())
+    denom = cnt.clamp(min=64.0)
+
+    f1_g = (hg - G.gauss_t(hg, 1.0))[:, sl, sl]
+    f1_r = (hr - G.gauss_t(hr, 1.0))[:, sl, sl]
+    s1_g = torch.sqrt((f1_g.pow(2) * land).sum(dim=(1, 2)) / denom + 1e-8)
+    s1_r = torch.sqrt((f1_r.pow(2) * land).sum(dim=(1, 2)) / denom + 1e-8)
+
+    def _lap(x: torch.Tensor) -> torch.Tensor:
+        p = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+        return (p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2] + p[:, 1:-1, 2:] - 4.0 * x)[:, sl, sl]
+
+    lg = _lap(hg)
+    lr = _lap(hr)
+    sl_g = torch.sqrt((lg.pow(2) * land).sum(dim=(1, 2)) / denom + 1e-8)
+    sl_r = torch.sqrt((lr.pow(2) * land).sum(dim=(1, 2)) / denom + 1e-8)
+    c4_g = ((lg.abs().pow(4) * land).sum(dim=(1, 2)) / denom + 1e-10).pow(0.25)
+    c4_r = ((lr.abs().pow(4) * land).sum(dim=(1, 2)) / denom + 1e-10).pow(0.25)
+
+    def _log_err(gv, rv):
+        d = torch.log(gv + float(eps)) - torch.log(rv + float(eps))
+        e = torch.where(d < 0.0, float(deficit_mult) * (-d), d)
+        return (e * valid).sum() / float(B)
+
+    return 0.30 * _log_err(s1_g, s1_r) + 0.30 * _log_err(sl_g, sl_r) + 0.40 * _log_err(c4_g, c4_r)
 
 
 def overlap_consistency_loss(h_a: torch.Tensor, h_b: torch.Tensor, dy: int, dx: int, halo: int = G.HALO) -> torch.Tensor:

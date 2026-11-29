@@ -423,10 +423,14 @@ def train(args):
                             lap_t_o = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1])
                             hp_p_o = (h_pred - G.gauss_t(h_pred, 1.0))[:, 1:-1, 1:-1]
                             hp_t_o = (h_true - G.gauss_t(h_true, 1.0))[:, 1:-1, 1:-1]
-                            sc_oc = sc_norm[:, 1:-1, 1:-1].clamp(1.0, 10.0)
-                            err_o = ((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)
-                            per_o = (err_o * oc_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0)
-                            loss = loss + float(args.ocean_w) * (per_o * has_o).sum() / float(bs)
+                            flat_oc = oc_m * (hp_t_o.abs() < 8.0).float() * (lap_t_o.abs() < 12.0).float()
+                            fo_cnt = flat_oc.sum(dim=(1, 2))
+                            has_fo = (fo_cnt >= 16.0).float() * w_edm_oc
+                            if float(has_fo.sum()) > 0.0:
+                                sc_oc = sc_norm[:, 1:-1, 1:-1].clamp(min=5.0)
+                                err_o = (((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)).clamp(max=4.0)
+                                per_o = (err_o * flat_oc).sum(dim=(1, 2)) / fo_cnt.clamp(min=16.0)
+                                loss = loss + float(args.ocean_w) * (per_o * has_fo).sum() / float(bs)
 
             loss_v = float(loss.detach())
             if not math.isfinite(loss_v):
