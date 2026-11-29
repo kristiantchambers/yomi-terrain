@@ -487,11 +487,14 @@ def two_bucket_flat_rms_loss(
     mid_over_mult: float = 1.6, mid_weight: float = 0.85, min_cnt: float = 64.0,
     sample_w: torch.Tensor | None = None, batch_denom: float | None = None,
     patch_k: int = 7, min_den: float = 0.5, slope_sigma: float = 3.0,
+    under_mult: float = 1.0, excess_margin: float = 0.0, excess_power: float = 1.0,
 ) -> torch.Tensor:
     """Masked local patch flat-floor 1-px Laplacian RMS matching across two gentle macro-slope bands
     (ZERO pixel-aligned lap_t selection bias!):
-    - [0, slope_mid_deg): symmetric log-RMS matching (lifts under-textured plains without noise).
-    - [slope_mid_deg, slope_max_deg): 1.6x overshoot emphasis on local coastal benches/mesa tops.
+    - [0, slope_mid_deg): flat-floor protection (lifts under-textured plains when under_mult > 0).
+    - [slope_mid_deg, slope_max_deg): `mid_over_mult` overshoot emphasis on local coastal benches/mesa tops.
+    - Diffusion teachers pass `under_mult=0.0, excess_margin=0.05, excess_power=2.0` (one-sided C1-smooth
+      squared excess respecting Law of Total Variance on `E[x_0 | x_t]`), while GAN students keep `(1.0, 0.0, 1.0)`.
     """
     hg, ht = h_gen.float(), h_true.float().detach()
     bs = hg.shape[0]
@@ -528,7 +531,12 @@ def two_bucket_flat_rms_loss(
         rms_p = torch.sqrt(F.avg_pool2d((lap_p2 * m)[:, None], kernel_size=pk, stride=1, padding=pad)[:, 0] / den_c + 1e-8)
         rms_t = torch.sqrt(F.avg_pool2d((lap_t2 * m)[:, None], kernel_size=pk, stride=1, padding=pad)[:, 0] / den_c + 1e-8)
         diff = torch.log(rms_p + float(eps)) - torch.log(rms_t + float(eps))
-        err_map = torch.where(diff > 0.0, float(over_mult) * diff, -diff)
+        ex = F.relu(diff - float(excess_margin))
+        err_over = float(over_mult) * (ex.pow(2) if float(excess_power) == 2.0 else ex)
+        if float(under_mult) > 0.0:
+            err_map = err_over + float(under_mult) * F.relu(-diff)
+        else:
+            err_map = err_over
         per = (err_map * valid).sum(dim=(1, 2)) / v_cnt.clamp(min=float(min_cnt))
         return (per * w).sum() / denom_b
 
