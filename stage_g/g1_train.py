@@ -375,8 +375,10 @@ def train(args):
                     pred, feats = N.denoise_g2(run_net, noisy, sigma, csp, cv, return_feats=True)
                 pred_f = pred.float()
             w_edm = ((sigma ** 2 + 1.0) / (sigma ** 2)).view(bs, 1, 1, 1)
-            m_sum = mask.sum(dim=(2, 3)).clamp(min=1.0)
-            mse = ((pred_f - y).pow(2) * w_edm * mask).sum(dim=(2, 3)) / m_sum
+            sea_w = (1.0 - 0.65 * (batch["sea"] > 0.55).float()).unsqueeze(1)
+            mse_w = mask * sea_w
+            m_sum = mse_w.sum(dim=(2, 3)).clamp(min=1.0)
+            mse = ((pred_f - y).pow(2) * w_edm * mse_w).sum(dim=(2, 3)) / m_sum
             uw = unc(sigma)
             loss = (mse / torch.exp(uw) + uw).mean()
 
@@ -397,40 +399,21 @@ def train(args):
                         )
                         loss = loss + float(args.sink_w) * loss_sink
                     if args.flat_w > 0.0 and float(w_flat.sum()) > 0.0:
-                        gy_t = h_true[:, 2:, 1:-1] - h_true[:, :-2, 1:-1]
-                        gx_t = h_true[:, 1:-1, 2:] - h_true[:, 1:-1, :-2]
-                        sl_t = 0.5 * torch.hypot(gx_t, gy_t)
-                        lap_p = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1]).abs()
-                        lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]).abs()
-                        land_in = (batch["sea"][:, 1:-1, 1:-1] < 0.25).float()
-                        flat_m = (sl_t < (G1.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 15.0).float() * land_in
-                        f_cnt = flat_m.sum(dim=(1, 2))
-                        w_edm_f = (w_edm[:, 0, 0, 0] / torch.exp(uw[:, 0].detach())).clamp(max=250.0) * w_flat
-                        has_f = (f_cnt >= 16.0).float() * w_edm_f
-                        if float(has_f.sum()) > 0.0:
-                            f_den = torch.nn.functional.avg_pool2d(flat_m[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=1e-4)
-                            lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
-                            lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
-                            per_f = ((torch.log(lp7 + 0.25) - torch.log(lt7 + 0.25)).pow(2) * flat_m).sum(dim=(1, 2)) / f_cnt.clamp(min=16.0)
-                            loss = loss + float(args.flat_w) * (per_f * has_f).sum() / float(bs)
+                        idx_f = torch.nonzero(w_flat > 0.0, as_tuple=False).squeeze(1)
+                        w_edm_f = (w_edm[idx_f, 0, 0, 0] / torch.exp(uw[idx_f, 0].detach())).clamp(max=20.0) * w_flat[idx_f]
+                        loss_flat = O.two_bucket_flat_rms_loss(
+                            h_pred[idx_f], h_true[idx_f], batch["sea"][idx_f], G1.DX, eps=0.05,
+                            sample_w=w_edm_f, batch_denom=float(bs),
+                        )
+                        loss = loss + float(args.flat_w) * loss_flat
                     if args.ocean_w > 0.0 and float(w_oc.sum()) > 0.0:
-                        oc_m = (batch["sea"][:, 1:-1, 1:-1] > 0.55).float()
-                        o_cnt = oc_m.sum(dim=(1, 2))
-                        w_edm_oc = (w_edm[:, 0, 0, 0] / torch.exp(uw[:, 0].detach())).clamp(max=250.0) * w_oc
-                        has_o = (o_cnt >= 16.0).float() * w_edm_oc
-                        if float(has_o.sum()) > 0.0:
-                            lap_p_o = (h_pred[:, :-2, 1:-1] + h_pred[:, 2:, 1:-1] + h_pred[:, 1:-1, :-2] + h_pred[:, 1:-1, 2:] - 4.0 * h_pred[:, 1:-1, 1:-1])
-                            lap_t_o = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1])
-                            hp_p_o = (h_pred - G.gauss_t(h_pred, 1.0))[:, 1:-1, 1:-1]
-                            hp_t_o = (h_true - G.gauss_t(h_true, 1.0))[:, 1:-1, 1:-1]
-                            flat_oc = oc_m * (hp_t_o.abs() < 8.0).float() * (lap_t_o.abs() < 12.0).float()
-                            fo_cnt = flat_oc.sum(dim=(1, 2))
-                            has_fo = (fo_cnt >= 16.0).float() * w_edm_oc
-                            if float(has_fo.sum()) > 0.0:
-                                sc_oc = sc_norm[:, 1:-1, 1:-1].clamp(min=5.0)
-                                err_o = (((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)).clamp(max=4.0)
-                                per_o = (err_o * flat_oc).sum(dim=(1, 2)) / fo_cnt.clamp(min=16.0)
-                                loss = loss + float(args.ocean_w) * (per_o * has_fo).sum() / float(bs)
+                        idx_o = torch.nonzero(w_oc > 0.0, as_tuple=False).squeeze(1)
+                        w_edm_oc = (w_edm[idx_o, 0, 0, 0] / torch.exp(uw[idx_o, 0].detach())).clamp(max=100.0) * w_oc[idx_o]
+                        loss_oc = O.ocean_excess_roughness_loss(
+                            h_pred[idx_o], h_true[idx_o], batch["sea"][idx_o], sc_norm[idx_o],
+                            flat_weight=0.15, sample_w=w_edm_oc, batch_denom=float(bs),
+                        )
+                        loss = loss + float(args.ocean_w) * loss_oc
 
             loss_v = float(loss.detach())
             if not math.isfinite(loss_v):
@@ -503,16 +486,22 @@ def train(args):
             and fixture_path.is_file()
             and (step_total % args.exam_every == 0 or step_total == args.steps_256)
         ):
-            rep, _, _ = EX1.evaluate_g1(
+            rep, vis, bvis = EX1.evaluate_g1(
                 ema05.net, dev, fixture_path, scale_meta, steps=args.exam_steps,
                 guide=1.0, amp=False, sheet_path=out_dir / f"exam_s{step_total:06d}.jpg", split="val",
             )
+            gp = out_dir / f"grounds_s{step_total:06d}.npz"
+            arrs = {f"w_{k}": np.asarray(v, dtype=np.float32) for k, v in vis.items()}
+            arrs.update({f"b_{k}": np.asarray(v, dtype=np.float32) for k, v in bvis.items()})
+            gp_tmp = out_dir / f".{gp.name}.tmp.npz"
+            np.savez_compressed(gp_tmp, **arrs)
+            os.replace(gp_tmp, gp)
             erec = {"step": step_total, "exam960": rep}
             with open(out_dir / "eval.jsonl", "a") as f:
                 f.write(json.dumps(erec) + "\n")
             print(f"[EXAM960 {step_total}] {json.dumps(rep)}", flush=True)
             if sync_dir is not None:
-                T2.sync_async(out_dir, sync_dir, (f"exam_s{step_total:06d}.jpg", "eval.jsonl"), wait=False)
+                T2.sync_async(out_dir, sync_dir, (f"exam_s{step_total:06d}.jpg", gp.name, "eval.jsonl"), wait=(step_total == args.steps_256))
             net.train()
 
     save_checkpoint(wait_sync=True)
@@ -537,13 +526,13 @@ def main():
     ap.add_argument("--wd", type=float, default=0.0)
     ap.add_argument("--p-mean-256", type=float, default=math.log(2.0))
     ap.add_argument("--p-std", type=float, default=1.5)
-    ap.add_argument("--guide-steps", default="15000,30000,50000")
+    ap.add_argument("--guide-steps", default="15000,30000,50000,75000")
     ap.add_argument("--family-share", type=float, default=0.65)
-    ap.add_argument("--sketch-prob", type=float, default=0.45)
+    ap.add_argument("--sketch-prob", type=float, default=0.55)
     ap.add_argument("--fine-sigma-prob", type=float, default=0.20, help="Fraction of batch drawn from low sigma [0.01, 0.25) in strict FP32")
-    ap.add_argument("--sink-w", type=float, default=0.08, help="Mid-low-sigma (<0.50) per-sample tapered macro 2x/4x/8x minpool soft-sink weight")
-    ap.add_argument("--flat-w", type=float, default=0.015, help="Low-sigma (<0.08) symmetric 7x7 RMS Laplacian log-match (+0.25 floor) on <2 deg & lap_t<15.0 flats")
-    ap.add_argument("--ocean-w", type=float, default=0.025, help="EDM-parity low-sigma (<0.50) ocean surface quietness weight (sea>0.55, clamp[1,10], w_edm/exp(uw)<=250)")
+    ap.add_argument("--sink-w", type=float, default=0.06, help="Mid-low-sigma (<0.50) per-sample tapered macro 2x/4x/8x minpool soft-sink weight (sc>=3.0)")
+    ap.add_argument("--flat-w", type=float, default=0.015, help="Low-sigma (<0.08) masked 7x7 two-bucket flat RMS Laplacian loss (eps=0.05, 0.5-2 deg 1.6x, w_edm/exp(uw)<=20)")
+    ap.add_argument("--ocean-w", type=float, default=0.015, help="EDM-parity low-sigma (<0.50) ReLU ocean excess-roughness + flat_weight=0.15 weight (w_edm/exp(uw)<=100)")
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--val-every", type=int, default=2500)
     ap.add_argument("--save-every", type=int, default=2500)

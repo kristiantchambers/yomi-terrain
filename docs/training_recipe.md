@@ -49,9 +49,9 @@ Run all 6 checks before starting a fresh teacher run:
 - [ ] **Loss Sanity Check:**
   - **Stage F:** Pure Tweedie MSE (`--struct-w 0.0`). Never enable unsigned `|lap|`/`|grad|` penalties (they hallucinate flat-ground grain) or L1 losses (they dull peaks).
   - **Stage G:** Pure EDM2 MSE + strictly tapered physical guards (normalized per-sample over `bs`, `+ 1e-8` inside `sqrt()`):
-    - Macro 3-scale `(2, 4, 8)` `minpool_soft_sink_loss` with exact **per-sample taper weighting (`sample_w / bs`)** (drops `k=1` so Nyquist peaks/karst/buttes/floodplains aren't damped; `sc_eff` clamped `[1, 12]`, 3×3 tolerance at `k=2`, exact `1×1` at `k in (4, 8)`, tapered below `sigma < 0.50`): `--sink-w 0.08` (both 1 km and 240 m).
-    - Strictly `<2°` masked 7×7 flat RMS Laplacian: `--flat-w 0.015` (1 km: `lap_t < 15.0` so smooth coastal benches enter while sharp ridges stay excluded, tapered `< 0.08`, `+ 0.25` squared log-match with EDM-parity weight `(w_edm / exp(uw.detach())).clamp(max=250.0) * w_flat`) / `--flat-w 0.025` (240 m: `lap_t < 4.5`, tapered `< 0.08`, `+ 0.05` floor).
-    - World Builder 1 km EDM-parity ocean quietness (`sea > 0.55`, `sc_norm.clamp(1, 10)`, tapered `< 0.50`, weighted per-sample by `(w_edm / exp(uw.detach())).clamp(max=250.0) * w_oc`): `--ocean-w 0.025`, `--sketch-prob 0.45`.
+    - Macro 3-scale `(2, 4, 8)` `minpool_soft_sink_loss` with exact **per-sample taper weighting (`sample_w / bs`)** (drops `k=1` so Nyquist peaks/karst/buttes/floodplains aren't damped; `sc_eff` clamped `[3, 12]` on 1 km / `[1, 12]` on 240 m, 3×3 tolerance at `k=2`, exact `1×1` at `k in (4, 8)`, tapered below `sigma < 0.50`): `--sink-w 0.06` (1 km) / `0.08` (240 m).
+    - Strictly `<2°` masked 7×7 flat RMS Laplacian: `--flat-w 0.015` (`O.two_bucket_flat_rms_loss` with `eps=0.05`, `<0.5°` symmetric + `0.5°–2.0°` `1.6×` overshoot emphasis, zero `(lap_t < 15.0)` pixel selection bias, tapered `< 0.08`, EDM-parity `w_edm/exp(uw)<=20`) on 1 km / `--flat-w 0.025` (240 m: `lap_t < 4.5`, tapered `< 0.08`, `+ 0.05` floor).
+    - World Builder 1 km EDM-parity ocean quietness (`O.ocean_excess_roughness_loss` across ALL `sea > 0.55` + `flat_weight=0.15`, `sc_min=5.0`, tapered `< 0.50`, EDM-parity `w_edm/exp(uw)<=100`, plus `0.35×` ocean MSE downweight on `sea > 0.55`): `--ocean-w 0.015`, `--sketch-prob 0.55`.
 - [ ] **Held-Out Isolation Check:** Confirm `lv30_inputs.py` loads all 220 held-out boxes (`boxes` + `half_km`) and exam harnesses feed real inputs (never oracle `avg_4x4(LiDAR)` shortcuts).
 - [ ] **Independent Gemini Pro Red-Team Sign-Off:** Complete before burning GPU compute on any modified pipeline.
 
@@ -87,8 +87,8 @@ python3 -u stage_g/g1_train.py \
   --g1-arch v2 \
   --steps-256 100000 --bs-256 64 --warmup 2000 --lr-ref 20000 \
   --family-share 0.65 --sketch-prob 0.55 \
-  --fine-sigma-prob 0.20 --sink-w 0.12 --flat-w 0.025 --ocean-w 0.025 \
-  --guide-steps 15000,30000,50000 \
+  --fine-sigma-prob 0.20 --sink-w 0.06 --flat-w 0.015 --ocean-w 0.015 \
+  --guide-steps 15000,30000,50000,75000 \
   --exam-every 10000 --exam-steps 20 --save-every 2500 --max-minutes 300.0 \
   --speed compile --amp
 ```
@@ -232,7 +232,7 @@ At every `10,000`-step milestone:
 - **Clean Restart vs Resume:**
   - **Only start from Step 0** when changing incompatible architecture/band/target definitions and a 1:1 visual audit proves existing teacher weights cannot be reused. Never discard strong trained teachers unnecessarily.
   - **`--resume` is allowed** for compatible continuations, precision/speed upgrades, and distillation from verified strong teachers.
-- **Concurrency & Reserve:** Maximum **4 concurrent Colab GPUs** (`2× Blackwell G4 96 GB` + `2× A100-80GB`). Hard safety reserve: **never drop below `300.0` compute units**.
+- **Concurrency & Reserve:** Maximum **4 concurrent Colab GPUs** (`2× Blackwell G4 96 GB` + `2× A100-80GB`). Hard safety reserve: **never drop below `100.0` compute units** (owner-approved on 2026-11-29 from `300.0` so G1 `50k -> 100k` and full 5-stage distillation/audits complete).
 - **Zero Orphans:** Always verify `colab sessions` shows only our named active sessions (zero unnamed `[?]` VMs) and `Active assignments: 0` when all work completes or stops.
 - **No Heavy Local Compute:** Never run training, distillation, or large inference on the user's Mac.
 - **12-Hour Colab VM Cap — Proactive 10-Hour Rotation:**

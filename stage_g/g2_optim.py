@@ -436,7 +436,9 @@ def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: to
     land = (sea_mask.float() < 0.10).float()
     if is_karst is not None:
         land = land * (1.0 - is_karst.float().view(-1, 1, 1))
-    sw = sample_w.float() if sample_w is not None else None
+    sw = sample_w.float().reshape(-1) if sample_w is not None else None
+    if sw is not None and sw.shape[0] != hg.shape[0]:
+        raise ValueError(f"sample_w length {sw.shape[0]} != batch {hg.shape[0]}")
     denom_b = float(batch_denom) if (batch_denom is not None and batch_denom > 0.0) else float(max(hg.shape[0], 1))
     tot = hg.new_zeros(())
     for k in (2, 4, 8):
@@ -483,6 +485,7 @@ def two_bucket_flat_rms_loss(
     dx_m: float, eps: float = 0.05,
     slope_mid_deg: float = 0.5, slope_max_deg: float = 2.0,
     mid_over_mult: float = 1.6, mid_weight: float = 0.85, min_cnt: float = 64.0,
+    sample_w: torch.Tensor | None = None, batch_denom: float | None = None,
 ) -> torch.Tensor:
     """Masked 7x7 local patch flat-floor 1-px Laplacian RMS matching across two gentle macro-slope bands
     (ZERO pixel-aligned lap_t selection bias!):
@@ -491,6 +494,10 @@ def two_bucket_flat_rms_loss(
     """
     hg, ht = h_gen.float(), h_true.float().detach()
     bs = hg.shape[0]
+    sw = sample_w.float().reshape(-1) if sample_w is not None else None
+    if sw is not None and sw.shape[0] != bs:
+        raise ValueError(f"sample_w length {sw.shape[0]} != batch {bs}")
+    denom_b = float(batch_denom) if (batch_denom is not None and batch_denom > 0.0) else float(max(bs, 1))
     with torch.no_grad():
         h_sm = G.gauss_t(ht, 3.0)
         gy_t = h_sm[:, 2:, 1:-1] - h_sm[:, :-2, 1:-1]
@@ -511,7 +518,8 @@ def two_bucket_flat_rms_loss(
         valid = (den >= 0.5).float()
         v_cnt = valid.sum(dim=(1, 2))
         has = (v_cnt >= float(min_cnt)).float()
-        if float(has.sum()) == 0.0:
+        w = has * sw if sw is not None else has
+        if float(w.sum()) == 0.0:
             return hg.new_zeros(())
         den_c = den.clamp(min=0.5)
         rms_p = torch.sqrt(F.avg_pool2d((lap_p2 * m)[:, None], kernel_size=7, stride=1, padding=3)[:, 0] / den_c + 1e-8)
@@ -519,7 +527,7 @@ def two_bucket_flat_rms_loss(
         diff = torch.log(rms_p + float(eps)) - torch.log(rms_t + float(eps))
         err_map = torch.where(diff > 0.0, float(over_mult) * diff, -diff)
         per = (err_map * valid).sum(dim=(1, 2)) / v_cnt.clamp(min=float(min_cnt))
-        return (per * has).sum() / float(max(bs, 1))
+        return (per * w).sum() / denom_b
 
     return _bucket_err(m05, 1.0) + float(mid_weight) * _bucket_err(m20, mid_over_mult)
 
@@ -527,16 +535,21 @@ def two_bucket_flat_rms_loss(
 def ocean_excess_roughness_loss(
     h_gen: torch.Tensor, h_true: torch.Tensor, sea_mask: torch.Tensor, sc_eff: torch.Tensor,
     hp_thresh: float = 8.0, lap_thresh: float = 12.0, sc_min: float = 5.0, err_cap: float = 4.0,
-    flat_weight: float = 0.15,
+    flat_weight: float = 0.15, sample_w: torch.Tensor | None = None, batch_denom: float | None = None,
 ) -> torch.Tensor:
     """ReLU excess-roughness across ALL sea > 0.55 + flat_weight * flat-shelf matching.
     Forbids sharpening bathymetry ship-track scars anywhere in the sea without over-damping smooth bathymetry."""
     hg, ht = h_gen.float(), h_true.float().detach()
     bs = hg.shape[0]
+    sw = sample_w.float().reshape(-1) if sample_w is not None else None
+    if sw is not None and sw.shape[0] != bs:
+        raise ValueError(f"sample_w length {sw.shape[0]} != batch {bs}")
+    denom_b = float(batch_denom) if (batch_denom is not None and batch_denom > 0.0) else float(max(bs, 1))
     sea_m = (sea_mask[:, 1:-1, 1:-1] > 0.55).float()
     o_cnt = sea_m.sum(dim=(1, 2))
     has_o = (o_cnt >= 16.0).float()
-    if float(has_o.sum()) == 0.0:
+    w_o = has_o * sw if sw is not None else has_o
+    if float(w_o.sum()) == 0.0:
         return hg.new_zeros(())
     lap_p_o = hg[:, :-2, 1:-1] + hg[:, 2:, 1:-1] + hg[:, 1:-1, :-2] + hg[:, 1:-1, 2:] - 4.0 * hg[:, 1:-1, 1:-1]
     lap_t_o = ht[:, :-2, 1:-1] + ht[:, 2:, 1:-1] + ht[:, 1:-1, :-2] + ht[:, 1:-1, 2:] - 4.0 * ht[:, 1:-1, 1:-1]
@@ -547,15 +560,16 @@ def ocean_excess_roughness_loss(
     ex_hp = F.relu(hp_p_o.abs() - hp_t_o.abs()) / sc_oc
     ex_lap = F.relu(lap_p_o.abs() - lap_t_o.abs()) / sc_oc
     err_ex = (ex_hp.pow(2) + 0.15 * ex_lap.pow(2)).clamp(max=float(err_cap))
-    l_oc_ex = ((err_ex * sea_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0) * has_o).sum() / float(max(bs, 1))
+    l_oc_ex = ((err_ex * sea_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0) * w_o).sum() / denom_b
 
     flat_oc = sea_m * (hp_t_o.abs() < float(hp_thresh)).float() * (lap_t_o.abs() < float(lap_thresh)).float()
     fo_cnt = flat_oc.sum(dim=(1, 2))
     has_fo = (fo_cnt >= 16.0).float()
-    if float(has_fo.sum()) == 0.0 or float(flat_weight) <= 0.0:
+    w_fo = has_fo * sw if sw is not None else has_fo
+    if float(w_fo.sum()) == 0.0 or float(flat_weight) <= 0.0:
         return l_oc_ex
     err_fl = (((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)).clamp(max=float(err_cap))
-    l_oc_fl = ((err_fl * flat_oc).sum(dim=(1, 2)) / fo_cnt.clamp(min=16.0) * has_fo).sum() / float(max(bs, 1))
+    l_oc_fl = ((err_fl * flat_oc).sum(dim=(1, 2)) / fo_cnt.clamp(min=16.0) * w_fo).sum() / denom_b
     return l_oc_ex + float(flat_weight) * l_oc_fl
 
 
