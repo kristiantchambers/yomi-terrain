@@ -272,7 +272,7 @@ def _exam_composite_score(rep: dict) -> float:
 def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, scale_meta: dict, amp: bool,
                   student_steps: int = 1, sheet_path: Path | None = None, title: str = "",
                   split: str = "val", sigma_mid: float = N.SIGMA_MID_2STEP,
-                  json_path: Path | None = None) -> dict:
+                  json_path: Path | None = None, grounds_path: Path | None = None) -> dict:
     import exam240 as EX
     t0 = time.time()
     rep, vis, bvis = EX.evaluate_model(
@@ -284,6 +284,10 @@ def _eval_student(net: torch.nn.Module, dev: torch.device, fixture_path: Path, s
         EX.render_g2_sheet(fixture_path, vis, bvis, sheet_path, title=title)
     if json_path is not None:
         json_path.write_text(json.dumps(rep, indent=1) + "\n")
+    if grounds_path is not None:
+        arrs = {f"w_{k}": np.asarray(v, dtype=np.float32) for k, v in vis.items()}
+        arrs.update({f"b_{k}": np.asarray(v, dtype=np.float32) for k, v in bvis.items()})
+        np.savez_compressed(grounds_path, **arrs)
     b60 = rep.get("below_60") or {}
     a60 = rep.get("above_60") or {}
     lid = rep.get("lidar_240") or {}
@@ -848,7 +852,7 @@ def distill(args):
         save_ckpt(wait_sync=True)
         return
 
-    hist: dict[str, list[float]] = {k: [] for k in ("dmd", "gan", "anc", "spec", "nyq", "flat", "oc", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce", "ms")}
+    hist: dict[str, list[float]] = {k: [] for k in ("dmd", "gan", "anc", "spec", "nyq", "crest", "flat", "oc", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce", "ms")}
     nan_streak_b = 0
     while g_done < args.g_steps:
         if args.max_minutes > 0 and (time.time() - t_global) / 60.0 >= args.max_minutes:
@@ -890,12 +894,12 @@ def distill(args):
             dmd_tgt = (x_gen.detach() - grad_dm).detach()
         loss_dmd = 0.5 * (w_js * mask * (x_gen - dmd_tgt).pow(2)).sum() / mask.sum().clamp(min=1.0)
 
-        # 2) GroupNorm R3GAN on REAL rows (~is_syn) + unpaired 2-scale log-compressed DEM derivatives on ALL rows
+        # 2) GroupNorm R3GAN on REAL rows (~is_syn) + unpaired 3-scale Stride-1 log-compressed DEM derivatives on ALL rows
         with torch.no_grad():
             lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(b["h"], b["sea"]))]
         h_gen = G.decode_target_t(x_gen, b["sk"], b["sc"], scale_meta)
         lf_dem = dem_disc(dem_disc.dem_features(h_gen, b["sea"]))
-        loss_gan = 1.0 * O.r3gan_g_loss(lr_dem, lf_dem)
+        loss_gan = float(args.w_dem_rel) * O.r3gan_g_loss(lr_dem, lf_dem)
         if real_mask.sum() >= 2:
             yr, xgr, cspr, cvr = y[real_mask], x_gen[real_mask], csp[real_mask], cv[real_mask]
             br = int(yr.shape[0])
@@ -926,6 +930,7 @@ def distill(args):
         n_real = int(real_mask.sum())
         l_spec = h_gen.new_zeros(())
         l_nyq = h_gen.new_zeros(())
+        l_crest = h_gen.new_zeros(())
         l_lake = h_gen.new_zeros(())
         l_sink = h_gen.new_zeros(())
         l_flat = h_gen.new_zeros(())
@@ -934,21 +939,25 @@ def distill(args):
             hg_r, ht_r, sea_r = h_gen[real_mask], b["h"][real_mask], b["sea"][real_mask]
             l_spec = O.spectral_6band_loss(hg_r, ht_r, sea_r)
             l_nyq = O.nyquist_sharpness_loss(hg_r, ht_r, sea_r)
+            if args.w_crest > 0.0:
+                l_crest = O.crest_sharpness_loss(hg_r, ht_r, sea_r, eps=0.10, deficit_mult=1.0)
         if n_real >= 1:
             hg_r, ht_r, sea_r, sc_r = h_gen[real_mask], b["h"][real_mask], b["sea"][real_mask], b["sc"][real_mask]
             l_lake = O.lake_flatness_loss(hg_r, b["lake"][real_mask], b["lake_told"][real_mask])
             l_sink = O.minpool_soft_sink_loss(hg_r, ht_r, sc_r, sea_r, b["is_karst"][real_mask])
             if args.w_flat > 0.0:
-                gy_t = ht_r[:, 2:, 1:-1] - ht_r[:, :-2, 1:-1]
-                gx_t = ht_r[:, 1:-1, 2:] - ht_r[:, 1:-1, :-2]
-                sl_t = 0.5 * torch.hypot(gx_t, gy_t)
-                lap_p = (hg_r[:, :-2, 1:-1] + hg_r[:, 2:, 1:-1] + hg_r[:, 1:-1, :-2] + hg_r[:, 1:-1, 2:] - 4.0 * hg_r[:, 1:-1, 1:-1]).abs()
-                lap_t = (ht_r[:, :-2, 1:-1] + ht_r[:, 2:, 1:-1] + ht_r[:, 1:-1, :-2] + ht_r[:, 1:-1, 2:] - 4.0 * ht_r[:, 1:-1, 1:-1]).abs()
-                land_in = (sea_r[:, 1:-1, 1:-1] < 0.25).float()
-                flat_m = (sl_t < (G.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 4.5).float() * land_in
-                f_cnt = flat_m.sum(dim=(1, 2))
-                has_f = (f_cnt >= 16.0).float()
+                with torch.no_grad():
+                    h_sm = G.gauss_t(ht_r, 3.0)
+                    gy_t = h_sm[:, 2:, 1:-1] - h_sm[:, :-2, 1:-1]
+                    gx_t = h_sm[:, 1:-1, 2:] - h_sm[:, 1:-1, :-2]
+                    sl_t = 0.5 * torch.hypot(gx_t, gy_t)
+                    lap_t = (ht_r[:, :-2, 1:-1] + ht_r[:, 2:, 1:-1] + ht_r[:, 1:-1, :-2] + ht_r[:, 1:-1, 2:] - 4.0 * ht_r[:, 1:-1, 1:-1]).abs()
+                    land_in = (sea_r[:, 1:-1, 1:-1] < 0.25).float()
+                    flat_m = (sl_t < (G.DX * math.tan(math.radians(2.0)))).float() * (lap_t < 4.5).float() * land_in
+                    f_cnt = flat_m.sum(dim=(1, 2))
+                    has_f = (f_cnt >= 16.0).float()
                 if float(has_f.sum()) > 0.0:
+                    lap_p = (hg_r[:, :-2, 1:-1] + hg_r[:, 2:, 1:-1] + hg_r[:, 1:-1, :-2] + hg_r[:, 1:-1, 2:] - 4.0 * hg_r[:, 1:-1, 1:-1]).abs()
                     f_den = torch.nn.functional.avg_pool2d(flat_m[:, None], 7, stride=1, padding=3)[:, 0].clamp(min=1e-4)
                     lp7 = (torch.nn.functional.avg_pool2d(((lap_p ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
                     lt7 = (torch.nn.functional.avg_pool2d(((lap_t ** 2) * flat_m)[:, None], 7, stride=1, padding=3)[:, 0] / f_den + 1e-8).sqrt()
@@ -982,7 +991,7 @@ def distill(args):
                 per_os = (err_os * oc_ms).sum(dim=(1, 2)) / o_cnts.clamp(min=16.0)
                 l_ocean = l_ocean + 0.5 * (per_os * has_os).sum() / float(max(n_syn, 1))
         gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
-        loss_phys = 0.22 * l_spec + 0.28 * l_nyq + 0.15 * l_lake + 0.08 * l_sink + float(args.w_flat) * l_flat + float(args.w_ocean) * l_ocean
+        loss_phys = 0.22 * l_spec + 0.28 * l_nyq + float(args.w_crest) * l_crest + 0.15 * l_lake + 0.08 * l_sink + float(args.w_flat) * l_flat + float(args.w_ocean) * l_ocean
         loss_main = loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc + loss_phys
         if not torch.isfinite(loss_main):
             nan_streak_b += 1
@@ -1054,6 +1063,7 @@ def distill(args):
         hist["anc"].append(float(loss_anc.detach()))
         hist["spec"].append(float(l_spec.detach()))
         hist["nyq"].append(float(l_nyq.detach()))
+        hist["crest"].append(float(l_crest.detach()))
         hist["flat"].append(float(l_flat.detach()))
         hist["oc"].append(float(l_ocean.detach()))
         hist["ov"].append(float(l_ov.detach()))
@@ -1066,7 +1076,7 @@ def distill(args):
             vram = round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev.type == "cuda" else 0.0
             rec = {
                 "phase": "phase_b", "g_step": g_done,
-                **{k: round(float(np.mean(hist[k])), 4) for k in ("dmd", "gan", "anc", "spec", "nyq", "flat", "oc", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce")},
+                **{k: round(float(np.mean(hist[k])), 4) for k in ("dmd", "gan", "anc", "spec", "nyq", "crest", "flat", "oc", "ov", "wjs_std", "f_loss", "d_r3", "d_dem", "d_bce")},
                 "ms_gstep": round(float(np.median(hist["ms"])), 1),
                 "vram_gb": vram, "elapsed_min": round((time.time() - t_global) / 60.0, 2),
             }
@@ -1077,10 +1087,11 @@ def distill(args):
                 v.clear()
 
         if args.eval_every > 0 and fixture_path is not None and fixture_path.is_file() and (g_done % args.eval_every == 0 or g_done == args.g_steps):
+            gp = out_dir / f"grounds_g{g_done:04d}.npz"
             ev = _eval_student(
                 student_ema, dev, fixture_path, scale_meta, args.amp, student_steps=args.student_steps,
                 sheet_path=out_dir / f"eval_g{g_done:04d}.jpg", title=f"PhaseB {args.student_steps}-step g={g_done}",
-                sigma_mid=args.sigma_mid, json_path=out_dir / f"eval_g{g_done:04d}.json",
+                sigma_mid=args.sigma_mid, json_path=out_dir / f"eval_g{g_done:04d}.json", grounds_path=gp,
             )
             with open(out_dir / "eval_distill.jsonl", "a") as f:
                 f.write(json.dumps({"phase": "phase_b", "g_step": g_done, **ev}) + "\n")
@@ -1090,7 +1101,7 @@ def distill(args):
                 _atomic_save({"ema": student_ema.state_dict(), "g_step": g_done, "score": best_score, "meta": meta}, out_dir / "best.pt")
                 print(f"  [NEW BEST] g={g_done} score={best_score}", flush=True)
             if sync_dir is not None:
-                sync_async(out_dir, sync_dir, (f"eval_g{g_done:04d}.jpg", f"eval_g{g_done:04d}.json", "best.pt", "eval_distill.jsonl"), wait=False)
+                sync_async(out_dir, sync_dir, (f"eval_g{g_done:04d}.jpg", f"eval_g{g_done:04d}.json", f"grounds_g{g_done:04d}.npz", "best.pt", "eval_distill.jsonl"), wait=False)
 
         if args.save_every > 0 and (g_done % args.save_every == 0 or g_done == args.g_steps):
             save_ckpt(wait_sync=False)
@@ -1124,9 +1135,11 @@ def main():
     ap.add_argument("--lr-g", type=float, default=1e-4)
     ap.add_argument("--lr-fake", type=float, default=2e-4)
     ap.add_argument("--lr-disc", type=float, default=2e-4)
-    ap.add_argument("--w-gan", type=float, default=0.045)
-    ap.add_argument("--w-anc", type=float, default=0.02)
-    ap.add_argument("--w-flat", type=float, default=0.12)
+    ap.add_argument("--w-gan", type=float, default=0.06)
+    ap.add_argument("--w-dem-rel", type=float, default=1.0, help="Relative weight of 3-scale Stride-1 DemGrad inside loss_gan")
+    ap.add_argument("--w-crest", type=float, default=0.25, help="Land-masked 1-px + L4 cliff-crest sharpness weight")
+    ap.add_argument("--w-anc", type=float, default=0.015)
+    ap.add_argument("--w-flat", type=float, default=0.10)
     ap.add_argument("--w-ocean", type=float, default=0.20)
     ap.add_argument("--family-share", type=float, default=0.65)
     ap.add_argument("--blur-prob", type=float, default=0.30)
@@ -1134,7 +1147,7 @@ def main():
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--workers", type=int, default=-1)
-    ap.add_argument("--speed", choices=("eager", "compile"), default="compile")
+    ap.add_argument("--speed", choices=("eager", "cudnn", "compile"), default="cudnn")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--max-minutes", type=float, default=0.0)
