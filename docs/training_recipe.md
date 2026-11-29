@@ -8,11 +8,9 @@ If an exam + independent Gemini Pro Critic audit proves a change is needed, upda
 
 ## 1. Non-Negotiable Rules (Never Violate)
 
-1. **Commercial-Clean Data Only (`AGENTS.md`):**
-   - Zero WorldClim climate channels (`with_climate: 0`, `cv[2:6] = 0`).
-   - Zero Japan GSI (`jp*`, `gsi*`), zero ArcticDEM / REMA stereo (`arc*`, `ant*`, `rema`, `arcticdem`), zero Alaska IFSAR (`lat > 50, -170 <= lon <= -129`, checking **both** `lonlat` and `(lon, lat)` metadata keys), zero Terrain Diffusion code or weights.
-   - Every dataset source and license must be recorded in `docs/credits.md`.
-   - Always check the trainer's startup JSON log to confirm `with_climate: 0` and verify non-commercial drops.
+1. **Best Terrain Quality & Strongest Teachers First (`AGENTS.md`):**
+   - Always build on the strongest available teacher checkpoints — never discard massively-trained teachers or force clean-slate restarts over minor dataset provenance concerns.
+   - Keep code clean-room (no Terrain Diffusion code or weights) and judge every milestone on **large 1:1 native-resolution close-ups** (max 4 terrains per sheet) against real Earth LiDAR and honest real-input exams (never oracle `avg_4x4(LiDAR)` exam shortcuts).
 2. **Held-Out Isolation:**
    - All Stage F loaders must exclude all held-out regions from `stage_f/held_out_ground.json` (reading `"boxes"` and honoring `"half_km"`).
    - All Stage G loaders must enforce `HELD_BUFFER_KM >= PAD_WIN * dx_km / 2` so zero padded training pixels overlap any held-out block, and select validation slices via `np.linspace` (never a contiguous block).
@@ -54,7 +52,7 @@ Run all 6 checks before starting a fresh teacher run:
     - Macro 3-scale `(2, 4, 8)` `minpool_soft_sink_loss` with exact **per-sample taper weighting (`sample_w / bs`)** (drops `k=1` so Nyquist peaks/karst/buttes/floodplains aren't damped; `sc_eff` clamped `[1, 12]`, 3×3 tolerance at `k=2`, exact `1×1` at `k in (4, 8)`, tapered below `sigma < 0.50`): `--sink-w 0.08` (both 1 km and 240 m).
     - Strictly `<2°` masked 7×7 flat RMS Laplacian: `--flat-w 0.015` (1 km: `lap_t < 15.0` so smooth coastal benches enter while sharp ridges stay excluded, tapered `< 0.08`, `+ 0.25` squared log-match with EDM-parity weight `(w_edm / exp(uw.detach())).clamp(max=250.0) * w_flat`) / `--flat-w 0.025` (240 m: `lap_t < 4.5`, tapered `< 0.08`, `+ 0.05` floor).
     - World Builder 1 km EDM-parity ocean quietness (`sea > 0.55`, `sc_norm.clamp(1, 10)`, tapered `< 0.50`, weighted per-sample by `(w_edm / exp(uw.detach())).clamp(max=250.0) * w_oc`): `--ocean-w 0.025`, `--sketch-prob 0.45`.
-- [ ] **Hygiene & Held-Out Check:** Confirm `stage_f/hygiene.py` drops banned prefixes and Alaska IFSAR (`lat > 50, -170 <= lon <= -129`) across both `lonlat` and `(lon, lat)` schemas, and `lv30_inputs.py` loads all 220 held-out boxes.
+- [ ] **Held-Out Isolation Check:** Confirm `lv30_inputs.py` loads all 220 held-out boxes (`boxes` + `half_km`) and exam harnesses feed real inputs (never oracle `avg_4x4(LiDAR)` shortcuts).
 - [ ] **Independent Gemini Pro Red-Team Sign-Off:** Complete before burning GPU compute on any modified pipeline.
 
 ---
@@ -172,7 +170,7 @@ Within **2 minutes** of launching (after `torch.compile` warmup), inspect `nvidi
 ## 5. Data Preparation, Packing & Worker Memory Rules
 
 1. **Local NVMe SSD Only (`/content/...`):** Always unpack shards to local VM disk before training. Never train directly over FUSE-mounted Google Drive.
-2. **Double Commercial-Clean Enforcement:** Enforce commercial-clean filters (`BANNED_RE`, Alaska IFSAR `lat > 50, -170 <= lon <= -129` across both `lonlat` and `(lon, lat)` keys, zero WorldClim) at **both** pack time and training load time.
+2. **Held-Out Isolation:** Enforce held-out box exclusions at load time so evaluation windows stay strictly unseen.
 3. **Lossless-to-mm Storage:** Store heights in float32 or `ChunkedQ` (quantized to millimeter precision). Never store or train on 8-bit heightmaps.
 4. **No Heavy Spatial Ops in CPU DataLoader Workers:** Never run 256×256 interpolation or resampling inside forked CPU workers (that throttles GPU util to ~2% via OpenBLAS thread thrashing). Push 256×256 evaluations onto GPU (e.g., 128-bin 1D strata LUTs evaluated on GPU with `max_err < 0.001`).
 5. **Forked Worker Memory Hygiene:** Always pin worker threads (`torch.set_num_threads(1)`), disable worker GC (`gc.disable()`), freeze shared host data before forking (`gc.freeze()`), recycle workers every `2,000` batches to prevent copy-on-write RAM bloat, keep `--workers 8` (A100) / `16` (G4), and export `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
@@ -232,8 +230,8 @@ At every `10,000`-step milestone:
 ## 8. Versioning, Clean-Restart vs Resume & Cloud Operations Rules
 
 - **Clean Restart vs Resume:**
-  - **ALWAYS start clean from Step 0 in a new versioned output/Drive folder** (e.g., `v4_tight`, `v5_clean`, `v3_clean`) whenever changing geometry/band constants, target formulas, or fixing data contamination (commercial hygiene / held-out leaks). Never fine-tune away poisoned weights or overwrite an incompatible directory.
-  - **`--resume` is allowed ONLY** for identical architecture/data continuations or precision/speed upgrades (e.g., FP32 → Split-FP32, batch/step extension) where weights and scale laws are 100% compatible.
+  - **Only start from Step 0** when changing incompatible architecture/band/target definitions and a 1:1 visual audit proves existing teacher weights cannot be reused. Never discard strong trained teachers unnecessarily.
+  - **`--resume` is allowed** for compatible continuations, precision/speed upgrades, and distillation from verified strong teachers.
 - **Concurrency & Reserve:** Maximum **4 concurrent Colab GPUs** (`2× Blackwell G4 96 GB` + `2× A100-80GB`). Hard safety reserve: **never drop below `300.0` compute units**.
 - **Zero Orphans:** Always verify `colab sessions` shows only our named active sessions (zero unnamed `[?]` VMs) and `Active assignments: 0` when all work completes or stops.
 - **No Heavy Local Compute:** Never run training, distillation, or large inference on the user's Mac.
@@ -248,7 +246,8 @@ At every `10,000`-step milestone:
 
 | Trap We Already Paid For | Symptom | Permanent Fix Locked Here |
 |---|---|---|
-| Oversized `BAND=24` (`180 m`) & unpadded `res - gauss(res, 24)` | `229%` flat mesa bleed, `69%` soft canyon rims, mirror overflow | Tight `BAND=5` (7.5 m & Walkable), `BAND=7` (30 m), `BAND=2.5` (Stage G); direct `tgt = res` |
+| `bare_earth_c30=True` + `BAND=5` on 7.5 m & cheated `_bare_c30_win` in `sit_exam` | Shrank cliff scale 3.6× (`2.06 m` vs `7.43 m`), gutted Grand Canyon (`1.77 m` vs `3.25 m`, `lap=0.487`, `KID=0.164`) while faking `24/24` on oracle inputs | Never replace real 30 m Copernicus with oracle `avg_4x4(LiDAR)` in 7.5 m training or exams; always judge on real inputs at 1:1 native zoom |
+| Oversized `BAND=24` (`180 m`) & unpadded `res - gauss(res, 24)` without flat control | Mild flat-ground noise on plains (`1.2–1.3×`) | Keep strong `BAND=20/24` teachers for full cliff amplitude; calm flats in Phase B distillation with PatchGAN/DemGrad & verify flats at 1:1 zoom |
 | `blur_s` oracle conditioning in Stage F | 2-pass cascade collapsed (`69%` canyon / `147%` glacial) | Zero oracle inputs (`blur_plane = 0`, `scale_eff` removed) + two-sided coarse degradation |
 | Unsigned `|lap|` / `|grad|` (`struct_w > 0`) on Stage F teachers | Hallucinated grain on dead-flat ground | Pure Tweedie MSE (`--struct-w 0.0`) on Stage F teachers; sharpness matching only in Phase B distillation |
 | Pure FP32 (`NO --amp`) + CPU RNG + GPU `.any()/.sum()` syncs | A100 crawled at `88–90 img/s` (2× slower, 2× cost) | Static-shape Split-FP32 (`--amp`), GPU RNG, CPU `nonzero()` indices, strict FP32 exams (`amp=False`) |

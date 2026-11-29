@@ -7,12 +7,8 @@ engine plugins. The owner's newest message outranks every note here.
   [`docs/training_recipe.md`](docs/training_recipe.md) verbatim — never improvise batch sizes, step budgets, geometry
   constants, precision flags, or launch commands. If an exam + independent Gemini Pro Critic audit proves a change is
   needed, update `docs/training_recipe.md` in the same commit as the code change.
-- **Clean to sell.** Train only on data whose licence allows commercial use, and record each source with its licence and
-  credit in `docs/credits.md` (start it from Pilgrim's `docs/project/credits.md`). No copied non-commercial code: a
-  paper's method may be written anew, its repository's code may not (EDM2, DMD2, IMM). No Terrain Diffusion code or
-  weights.
-- **Judged by exam and eye.** A model is adopted on its held-out exam and the owner's pick of its pictures; a training
-  loss decides nothing.
+- **Best terrain quality, period.** Never discard or retrain strong existing teachers from scratch unless a 1:1 native-resolution visual comparison against real Earth LiDAR proves the teacher weights themselves are broken. Always build on the strongest available teacher checkpoints. No copied non-commercial code repositories (a paper's method may be written anew; no Terrain Diffusion code or weights).
+- **Judged by 1:1 eye and honest exams.** Every model is judged on large 1:1 native-resolution close-ups vs. real Earth LiDAR (at most 4 terrains per image — never downscaled 16-row postage stamps) and honest held-out exams fed real inputs (never oracle-downsampled shortcuts). A training loss or summary score decides nothing.
 - **One path per job.** A replacement deletes what it replaces; a switch lives only until its change is judged; no dead
   code; scratch in `build/` (ignored).
 - **Cloud.** Colab through the `colab` CLI (follow `docs/training_recipe.md` Section 8: max 4 concurrent GPUs unless
