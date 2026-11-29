@@ -113,14 +113,14 @@ python3 -u stage_g/g2_train.py \
 ```
 
 ### 4.3 30 m Terrain (240 m → 30 m) — A100-40GB / A100-80GB (Static-Shape Split-FP32 `--amp`, Strict FP32 Exams)
-*(Two-sided G2→30 m coarse degradation in `stage_f/lv30_train.py`: `--blur-prob 0.28` (`50/50` clean vs degraded inside `keep_am=0` uncond slots), `85%` soft/HP-attenuated with non-noop discrete blur buckets `(0.32, 0.40, 0.48)` and attenuation `g ∈ [0.65, 0.90]` + `15%` mild chattery `alpha ∈ [0.04, 0.14]`, `eps ∈ [0.015, 0.050]`; `am_raw` computed strictly from unblurred `(r0, sc_sharp_w)` with `keep_am=0` forced on all degraded skeletons; `--scarce-share 0.25` for steep pillars/karst.)*
+*(Equal sub-family `scarce_pools` across `sandstone_pillars / karst_plateau / karst` (`--scarce-share 0.15`), clean unblurred `am_raw` with `keep_am=0` forced on all degraded/synthetic rows, `G2 v3`-matched mild `85/15` soft/chatter degradation `(0.26, 0.32, 0.38)` / `g ∈ [0.80, 0.95]` / `alpha ∈ [0.03, 0.09], eps ∈ [0.01, 0.03]` at `--blur-prob 0.12`, refreshing `meta["blur_prob"]` & `meta["scarce_share"]` on `--resume`.)*
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 python3 -u stage_f/lv30_train.py \
   --packs '/content/lv30_unpacked/lv30-*' \
   --out /content/lv30_v4_tight_teacher \
-  --steps 100000 --batch 64 --lr 2e-4 --lr-ref 20000 \
-  --family-balance 0.80 --scarce-share 0.25 --fine-sigma-prob 0.35 --blur-prob 0.28 --struct-w 0.0 \
+  --steps 80000 --batch 64 --lr 2e-4 --lr-ref 20000 \
+  --family-balance 0.80 --scarce-share 0.15 --fine-sigma-prob 0.35 --blur-prob 0.12 --struct-w 0.0 \
   --exam-every 10000 --exam-steps 36 \
   --ckpt-every 2500 --milestone-every 10000 --minutes 300.0 \
   --workers 8 --speed compile --amp \

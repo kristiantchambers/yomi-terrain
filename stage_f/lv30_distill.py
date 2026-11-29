@@ -277,8 +277,10 @@ def main():
         stream = _fake_stream()
     else:
         packs = T30.Packs30(a.packs)
-        stream = batch_stream(lambda rng: packs.make_raw_batch(rng, a.batch, 0.70, 0.12),
-                              seed=a.seed + 31 * (ect_done + dmd_done), workers=a.workers)
+        stream = batch_stream(
+            lambda rng: packs.make_raw_batch(rng, a.batch, 0.70, 0.12, scarce_share=float(meta.get("scarce_share", 0.15))),
+            seed=a.seed + 31 * (ect_done + dmd_done), workers=a.workers,
+        )
 
     def save():
         tmp = Path(str(ck) + ".tmp")
@@ -333,7 +335,7 @@ def main():
         # Skip coarse blur ONLY on synthetic rows via per-row mask (keep full robustness on real rows!)
         y, cond_sp, cond_vec = T30.assemble_gpu_batch_30(
             r0_in, s24_in, ar_in, cv, il, meta, drop, 0.10, gen,
-            blur_prob=meta.get("blur_prob", 0.30), skip_deg_mask=do_syn_c,
+            blur_prob=float(meta.get("blur_prob", 0.12)), skip_deg_mask=do_syn_c,
         )
         return y, cond_sp, cond_vec, il, is_syn, h_real_clean
 

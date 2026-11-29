@@ -55,7 +55,7 @@ class Packs30:
         self.res0, self.s240, self.area, self.cvec_base, self.is_lid = [], [], [], [], []
         self.pool_lid, self.pool_cop_pair, self.pool_cop_glob = [], [], []
         self.lid_by_fam = {}
-        self.pool_pillars = []
+        self.scarce_by_fam = {"sandstone_pillars": [], "karst_plateau": [], "karst": []}
         n_fam, n_coast, dropped_wins = 0, 0, 0
         for d in dirs:
             if not ((d / "s240.npy").exists() and (d / "area240.npy").exists() and (d / "meta.json").exists()):
@@ -93,8 +93,13 @@ class Packs30:
                     self.pool_lid.append(pair)
                     if fam:
                         self.lid_by_fam.setdefault(fam, []).append(pair)
-                    if fam in ("sandstone_pillars", "karst", "karst_plateau") or "pillar" in m.get("name", "") or "karst" in d.name:
-                        self.pool_pillars.append(pair)
+                    nm_l = m.get("name", "").lower()
+                    if fam == "sandstone_pillars" or "pillar" in nm_l:
+                        self.scarce_by_fam["sandstone_pillars"].append(pair)
+                    elif fam == "karst_plateau":
+                        self.scarce_by_fam["karst_plateau"].append(pair)
+                    elif fam == "karst" or "karst" in d.name.lower():
+                        self.scarce_by_fam["karst"].append(pair)
                 elif int(m.get("paired_geo", 0)) == 1:
                     self.pool_cop_pair.append(pair)
                 else:
@@ -108,17 +113,17 @@ class Packs30:
         self.lid_fam_pools = [np.array(v, dtype=np.int32).reshape(-1, 2) for v in self.lid_by_fam.values() if len(v) > 0]
         self.pool_cop_pair = np.array(self.pool_cop_pair, dtype=np.int32).reshape(-1, 2)
         self.pool_cop_glob = np.array(self.pool_cop_glob, dtype=np.int32).reshape(-1, 2)
-        self.pool_pillars = np.array(self.pool_pillars, dtype=np.int32).reshape(-1, 2)
+        self.scarce_pools = [np.array(v, dtype=np.int32).reshape(-1, 2) for v in self.scarce_by_fam.values() if len(v) > 0]
         self.all_pairs = np.vstack([p for p in (self.pool_lid, self.pool_cop_pair, self.pool_cop_glob) if len(p)])
         self.summary = {
             "shards": len(dirs), "dropped_noncommercial_shards": dropped_shards, "dropped_noncommercial_wins": dropped_wins,
             "windows": len(self.all_pairs),
             "lidar": len(self.pool_lid), "lidar_fams": len(self.lid_fam_pools), "cop_paired": len(self.pool_cop_pair), "cop_global": len(self.pool_cop_glob),
-            "pillars_karst": len(self.pool_pillars), "family_named": n_fam, "with_climate": 0, "coastal": n_coast,
+            "pillars_karst": {k: len(v) for k, v in self.scarce_by_fam.items()}, "family_named": n_fam, "with_climate": 0, "coastal": n_coast,
         }
 
     def sample_indices(self, rng, batch, lidar_share=0.65, paired_share=0.15, family_balance=0.80, scarce_share=0.15):
-        """Sample (pack_idx, row_idx) pairs respecting 65% lidar / 15% paired cop / 20% global cop with equal family balance & scarce cliff/karst boost."""
+        """Sample (pack_idx, row_idx) pairs respecting 65% lidar / 15% paired cop / 20% global cop with equal family balance & equal sub-family scarce cliff/karst boost."""
         if len(self.pool_lid) == 0 or (len(self.pool_cop_pair) == 0 and len(self.pool_cop_glob) == 0):
             sel = rng.integers(0, len(self.all_pairs), size=batch)
             return self.all_pairs[sel]
@@ -129,12 +134,15 @@ class Packs30:
         n_lid += rem
         out = []
         if n_lid > 0:
-            n_sc = int(round(n_lid * float(scarce_share))) if (len(self.pool_pillars) > 0 and scarce_share > 0.0) else 0
+            n_sc = int(round(n_lid * float(scarce_share))) if (self.scarce_pools and scarce_share > 0.0) else 0
             n_rem = n_lid - n_sc
             n_bal = int(round(n_rem * float(family_balance))) if (self.lid_fam_pools and family_balance > 0.0) else 0
             n_uni = n_rem - n_bal
             if n_sc > 0:
-                out.append(self.pool_pillars[rng.integers(0, len(self.pool_pillars), size=n_sc)])
+                s_idx = rng.integers(0, len(self.scarce_pools), size=n_sc)
+                for si in s_idx:
+                    sp = self.scarce_pools[si]
+                    out.append(sp[rng.integers(0, len(sp), size=1)])
             if n_bal > 0:
                 f_idx = rng.integers(0, len(self.lid_fam_pools), size=n_bal)
                 for fi in f_idx:
@@ -290,7 +298,7 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
                 do_bl_c = do_soft_c & (u_k_c < 0.55)
                 do_at_c = do_soft_c & (u_k_c >= 0.55)
                 if bool(do_bl_c.any()):
-                    buckets = (0.32, 0.40, 0.48)
+                    buckets = (0.26, 0.32, 0.38)
                     b_idx_c = torch.randint(0, len(buckets), (B,), generator=gen)
                     for bi, sig in enumerate(buckets):
                         sel_c = do_bl_c & (b_idx_c == bi)
@@ -301,7 +309,7 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
                     n_at = int(do_at_c.sum())
                     sel_at = torch.nonzero(do_at_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
                     s_low = I.gauss_t(s240_c[sel_at], 1.2)
-                    g = (0.65 + 0.25 * torch.rand((n_at, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                    g = (0.80 + 0.15 * torch.rand((n_at, 1, 1), generator=gen)).to(dev, non_blocking=True)
                     s240_b[sel_at] = s_low + g * (s240_c[sel_at] - s_low)
             if bool(do_chat_c.any()):
                 n_ch = int(do_chat_c.sum())
@@ -309,8 +317,8 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
                 s_sub = s240_c[sel_ch]
                 hp_s = s_sub - I.gauss_t(s_sub, 0.8)
                 rms_s = torch.sqrt((hp_s ** 2).mean((-2, -1), keepdim=True).clamp(min=0.04))
-                alpha = (0.04 + 0.10 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
-                eps = (0.015 + 0.035 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                alpha = (0.03 + 0.06 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
+                eps = (0.01 + 0.02 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
                 s240_b[sel_ch] = s_sub + alpha * hp_s + eps * rms_s * torch.randn_like(s_sub)
 
     sk512 = I.up240_t(s240_b)
@@ -442,6 +450,9 @@ def main():
     meta_f = out / "meta.json"
     if a.resume and meta_f.exists():
         meta = json.loads(meta_f.read_text())
+        meta["blur_prob"] = float(a.blur_prob)
+        meta["scarce_share"] = float(a.scarce_share)
+        meta_f.write_text(json.dumps(meta, indent=1) + "\n")
     else:
         if a.init_meta and Path(a.init_meta).is_file():
             im = json.loads(Path(a.init_meta).read_text())
