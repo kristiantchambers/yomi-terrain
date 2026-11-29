@@ -170,9 +170,15 @@ class DemGradDiscHead(nn.Module):
         self.head_coarse = spectral_norm(nn.Conv2d(hidden * 2, 1, 3, padding=1, padding_mode="replicate"))
 
     @staticmethod
-    def dem_features(h: torch.Tensor, sea_mask: torch.Tensor | None = None, ref_m: float = 5.0) -> torch.Tensor:
+    def dem_features(h: torch.Tensor, sea_mask: torch.Tensor | None = None, ref_m: float | torch.Tensor = 5.0) -> torch.Tensor:
         hf = h.float()
-        rm = float(ref_m)
+        if isinstance(ref_m, torch.Tensor):
+            rm = ref_m.float().to(hf.device)
+            if rm.ndim == 1:
+                rm = rm[:, None, None]
+            rm = rm.clamp(min=0.5)
+        else:
+            rm = float(ref_m)
         rl = 0.4 * rm
         hp = hf - G.gauss_t(hf, 4.0)
         p = F.pad(hf[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
@@ -227,11 +233,26 @@ class FDistillBCEHead(nn.Module):
         return (w / w.mean().clamp(min=1e-4)).clamp(lo, hi)
 
 
+def _masked_mean(x: torch.Tensor, spatial_mask: torch.Tensor | None = None) -> torch.Tensor:
+    if spatial_mask is None:
+        return x.mean()
+    m = spatial_mask.float()
+    if m.ndim == 3:
+        m = m[:, None]
+    if m.shape[-2:] != x.shape[-2:]:
+        m = F.adaptive_avg_pool2d(m, x.shape[-2:])
+    denom = m.sum()
+    if float(denom.detach()) < 1e-3:
+        return x.sum() * 0.0
+    return (x * m).sum() / denom.clamp(min=1e-3)
+
+
 def r3gan_d_loss(disc_head: nn.Module, feats_r: list[torch.Tensor], feats_f: list[torch.Tensor],
-                 gamma_r12: float = 0.5, eps_std: float = 0.05) -> torch.Tensor:
+                 gamma_r12: float = 0.5, eps_std: float = 0.05,
+                 spatial_mask: torch.Tensor | None = None) -> torch.Tensor:
     lr_list = disc_head(feats_r)
     lf_list = disc_head(feats_f)
-    loss_rel = sum(F.softplus(-(lr - lf)).mean() for lr, lf in zip(lr_list, lf_list)) / len(lr_list)
+    loss_rel = sum(_masked_mean(F.softplus(-(lr - lf)), spatial_mask) for lr, lf in zip(lr_list, lf_list)) / len(lr_list)
     if gamma_r12 <= 0.0:
         return loss_rel
     fr_p = [f + torch.randn_like(f) * eps_std for f in feats_r]
@@ -239,14 +260,15 @@ def r3gan_d_loss(disc_head: nn.Module, feats_r: list[torch.Tensor], feats_f: lis
     lr_p = disc_head(fr_p)
     lf_p = disc_head(ff_p)
     r12 = sum(
-        ((a - b).pow(2).mean() + (c - d).pow(2).mean())
+        (_masked_mean((a - b).pow(2), spatial_mask) + _masked_mean((c - d).pow(2), spatial_mask))
         for a, b, c, d in zip(lr_p, lr_list, lf_p, lf_list)
     ) / (2.0 * len(lr_list) * (eps_std ** 2))
     return loss_rel + 0.5 * float(gamma_r12) * r12
 
 
-def r3gan_g_loss(lr_list: list[torch.Tensor], lf_list: list[torch.Tensor]) -> torch.Tensor:
-    return sum(F.softplus(-(lf - lr.detach())).mean() for lr, lf in zip(lr_list, lf_list)) / len(lf_list)
+def r3gan_g_loss(lr_list: list[torch.Tensor], lf_list: list[torch.Tensor],
+                 spatial_mask: torch.Tensor | None = None) -> torch.Tensor:
+    return sum(_masked_mean(F.softplus(-(lf - lr.detach())), spatial_mask) for lr, lf in zip(lr_list, lf_list)) / len(lf_list)
 
 
 # ---- Differentiable Physical DEM Regularizers (Phase B G-step) ----
@@ -444,6 +466,92 @@ def minpool_soft_sink_loss(h_gen: torch.Tensor, h_real: torch.Tensor, sc_eff: to
         else:
             tot = tot + (excess[:, sl, sl] * m).sum() / m.sum().clamp(min=16.0)
     return tot / 3.0
+
+
+def dem_ref_from_sc(sc: torch.Tensor, sea: torch.Tensor, fixed_ref_m: float = 0.0,
+                    mult: float = 0.25, lo: float = 1.5, hi: float = 20.0) -> float | torch.Tensor:
+    """Per-tile land-mean relief scale `ref_m` for DemGrad so low-relief basins and steep canyons both get 1-px supervision."""
+    if float(fixed_ref_m) > 0.0:
+        return float(fixed_ref_m)
+    land = (sea.float() < 0.5).float()
+    sc_m = (sc.float() * land).sum(dim=(1, 2)) / land.sum(dim=(1, 2)).clamp(min=1.0)
+    return (sc_m * float(mult)).clamp(min=float(lo), max=float(hi))[:, None, None]
+
+
+def two_bucket_flat_rms_loss(
+    h_gen: torch.Tensor, h_true: torch.Tensor, sea_mask: torch.Tensor,
+    dx_m: float, eps: float = 0.10,
+    slope_mid_deg: float = 0.5, slope_max_deg: float = 2.0,
+    mid_over_mult: float = 1.5, mid_weight: float = 0.85, min_cnt: float = 64.0,
+) -> torch.Tensor:
+    """Shift-invariant whole-bucket flat-floor 1-px Laplacian RMS matching across two gentle macro-slope bands:
+    - [0, slope_mid_deg): symmetric log-RMS matching (lifts under-textured plains without noise).
+    - [slope_mid_deg, slope_max_deg): asymmetric overshoot emphasis on benches/mesa tops (ZERO pixel-aligned lap_t bias).
+    """
+    hg, ht = h_gen.float(), h_true.float().detach()
+    bs = hg.shape[0]
+    with torch.no_grad():
+        h_sm = G.gauss_t(ht, 3.0)
+        gy_t = h_sm[:, 2:, 1:-1] - h_sm[:, :-2, 1:-1]
+        gx_t = h_sm[:, 1:-1, 2:] - h_sm[:, 1:-1, :-2]
+        sl_t = 0.5 * torch.hypot(gx_t, gy_t)
+        land_in = (sea_mask[:, 1:-1, 1:-1] < 0.25).float()
+        t_mid = float(dx_m) * math.tan(math.radians(slope_mid_deg))
+        t_max = float(dx_m) * math.tan(math.radians(slope_max_deg))
+        m05 = ((sl_t < t_mid).float() * land_in)[:, 15:-15, 15:-15]
+        m20 = (((sl_t >= t_mid) & (sl_t < t_max)).float() * land_in)[:, 15:-15, 15:-15]
+    lap_p = (hg[:, :-2, 1:-1] + hg[:, 2:, 1:-1] + hg[:, 1:-1, :-2] + hg[:, 1:-1, 2:] - 4.0 * hg[:, 1:-1, 1:-1])[:, 15:-15, 15:-15]
+    lap_t = (ht[:, :-2, 1:-1] + ht[:, 2:, 1:-1] + ht[:, 1:-1, :-2] + ht[:, 1:-1, 2:] - 4.0 * ht[:, 1:-1, 1:-1])[:, 15:-15, 15:-15]
+    lap_p2 = lap_p.pow(2)
+    lap_t2 = lap_t.pow(2)
+
+    def _bucket_err(m: torch.Tensor, over_mult: float) -> torch.Tensor:
+        cnt = m.sum(dim=(1, 2))
+        has = (cnt >= float(min_cnt)).float()
+        if float(has.sum()) == 0.0:
+            return hg.new_zeros(())
+        denom = cnt.clamp(min=float(min_cnt))
+        rms_p = torch.sqrt((lap_p2 * m).sum(dim=(1, 2)) / denom + 1e-8)
+        rms_t = torch.sqrt((lap_t2 * m).sum(dim=(1, 2)) / denom + 1e-8)
+        diff = torch.log(rms_p + float(eps)) - torch.log(rms_t + float(eps))
+        err = torch.where(diff > 0.0, float(over_mult) * diff, -diff)
+        return (err * has).sum() / float(max(bs, 1))
+
+    return _bucket_err(m05, 1.0) + float(mid_weight) * _bucket_err(m20, mid_over_mult)
+
+
+def ocean_excess_roughness_loss(
+    h_gen: torch.Tensor, h_true: torch.Tensor, sea_mask: torch.Tensor, sc_eff: torch.Tensor,
+    hp_thresh: float = 8.0, lap_thresh: float = 12.0, sc_min: float = 5.0, err_cap: float = 4.0,
+) -> torch.Tensor:
+    """ReLU excess-roughness across ALL sea > 0.55 + 0.5x flat-shelf matching.
+    Forbids sharpening bathymetry ship-track scars anywhere in the sea without penalizing real smooth trenches."""
+    hg, ht = h_gen.float(), h_true.float().detach()
+    bs = hg.shape[0]
+    sea_m = (sea_mask[:, 1:-1, 1:-1] > 0.55).float()
+    o_cnt = sea_m.sum(dim=(1, 2))
+    has_o = (o_cnt >= 16.0).float()
+    if float(has_o.sum()) == 0.0:
+        return hg.new_zeros(())
+    lap_p_o = hg[:, :-2, 1:-1] + hg[:, 2:, 1:-1] + hg[:, 1:-1, :-2] + hg[:, 1:-1, 2:] - 4.0 * hg[:, 1:-1, 1:-1]
+    lap_t_o = ht[:, :-2, 1:-1] + ht[:, 2:, 1:-1] + ht[:, 1:-1, :-2] + ht[:, 1:-1, 2:] - 4.0 * ht[:, 1:-1, 1:-1]
+    hp_p_o = (hg - G.gauss_t(hg, 1.0))[:, 1:-1, 1:-1]
+    hp_t_o = (ht - G.gauss_t(ht, 1.0))[:, 1:-1, 1:-1]
+    sc_oc = sc_eff.float()[:, 1:-1, 1:-1].clamp(min=float(sc_min))
+
+    ex_hp = F.relu(hp_p_o.abs() - hp_t_o.abs()) / sc_oc
+    ex_lap = F.relu(lap_p_o.abs() - lap_t_o.abs()) / sc_oc
+    err_ex = (ex_hp.pow(2) + 0.15 * ex_lap.pow(2)).clamp(max=float(err_cap))
+    l_oc_ex = ((err_ex * sea_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0) * has_o).sum() / float(max(bs, 1))
+
+    flat_oc = sea_m * (hp_t_o.abs() < float(hp_thresh)).float() * (lap_t_o.abs() < float(lap_thresh)).float()
+    fo_cnt = flat_oc.sum(dim=(1, 2))
+    has_fo = (fo_cnt >= 16.0).float()
+    if float(has_fo.sum()) == 0.0:
+        return l_oc_ex
+    err_fl = (((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)).clamp(max=float(err_cap))
+    l_oc_fl = ((err_fl * flat_oc).sum(dim=(1, 2)) / fo_cnt.clamp(min=16.0) * has_fo).sum() / float(max(bs, 1))
+    return l_oc_ex + 0.5 * l_oc_fl
 
 
 def sample_split_sigma(

@@ -796,10 +796,12 @@ def distill(args):
 
         with torch.no_grad():
             h_gen_det = G.decode_target_t(x_gen_det, b["sk"], b["sc"], scale_meta)
-            dg_r = dem_disc.dem_features(b["h"], b["sea"]).detach()
-            dg_f = dem_disc.dem_features(h_gen_det, b["sea"]).detach()
+            land_m = (1.0 - b["sea"][:, None]).clamp(0.0, 1.0)
+            ref_m = O.dem_ref_from_sc(b["sc"], b["sea"], float(args.dem_ref_m), mult=0.25, lo=1.0, hi=15.0)
+            dg_r = dem_disc.dem_features(b["h"], b["sea"], ref_m=ref_m).detach()
+            dg_f = dem_disc.dem_features(h_gen_det, b["sea"], ref_m=ref_m).detach()
 
-        l_dem = O.r3gan_d_loss(lambda xs: dem_disc(xs[0]), [dg_r], [dg_f], gamma_r12=0.5, eps_std=0.05)
+        l_dem = O.r3gan_d_loss(lambda xs: dem_disc(xs[0]), [dg_r], [dg_f], gamma_r12=0.5, eps_std=0.05, spatial_mask=land_m)
         l_r3 = l_dem.new_zeros(())
         l_bce = l_dem.new_zeros(())
         # Paired feature R3GAN & BCE strictly on REAL rows (~is_syn); ZERO paired feature GAN on synthetic G1 inputs!
@@ -817,7 +819,7 @@ def distill(args):
                 ff = [f.detach().float() for f in ff]
                 fmid_r_dm = fr_dm[-1].detach().float()
                 fmid_f_dm = f_dm_feats[-1][real_mask].detach().float()
-            l_r3 = O.r3gan_d_loss(disc_head, fr, ff, gamma_r12=0.5, eps_std=0.05)
+            l_r3 = O.r3gan_d_loss(disc_head, fr, ff, gamma_r12=0.5, eps_std=0.05, spatial_mask=land_m[real_mask])
             l_bce = bce_head.bce_d_loss(bce_head(fmid_r_dm), bce_head(fmid_f_dm))
         d_tot = l_r3 + 0.75 * l_dem + l_bce
 
@@ -892,14 +894,17 @@ def distill(args):
             norm = (x_gen.detach() - d_real).abs().mean(dim=(2, 3), keepdim=True).clamp(min=0.05)
             grad_dm = ((d_fake - d_real) / norm).clamp(-5.0, 5.0)
             dmd_tgt = (x_gen.detach() - grad_dm).detach()
-        loss_dmd = 0.5 * (w_js * mask * (x_gen - dmd_tgt).pow(2)).sum() / mask.sum().clamp(min=1.0)
+        dmd_m = mask * (1.0 - 0.75 * b["sea"][:, None])
+        loss_dmd = 0.5 * (w_js * dmd_m * (x_gen - dmd_tgt).pow(2)).sum() / dmd_m.sum().clamp(min=1.0)
 
-        # 2) GroupNorm R3GAN on REAL rows (~is_syn) + unpaired 3-scale Stride-1 log-compressed DEM derivatives on ALL rows
+        # 2) Land-masked GroupNorm R3GAN on REAL rows (~is_syn) + unpaired 3-scale Stride-1 log-compressed DEM derivatives
+        land_m = (1.0 - b["sea"][:, None]).clamp(0.0, 1.0)
+        ref_m = O.dem_ref_from_sc(b["sc"], b["sea"], float(args.dem_ref_m), mult=0.25, lo=1.0, hi=15.0)
         with torch.no_grad():
-            lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(b["h"], b["sea"]))]
+            lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(b["h"], b["sea"], ref_m=ref_m))]
         h_gen = G.decode_target_t(x_gen, b["sk"], b["sc"], scale_meta)
-        lf_dem = dem_disc(dem_disc.dem_features(h_gen, b["sea"]))
-        loss_gan = float(args.w_dem_rel) * O.r3gan_g_loss(lr_dem, lf_dem)
+        lf_dem = dem_disc(dem_disc.dem_features(h_gen, b["sea"], ref_m=ref_m))
+        loss_gan = float(args.w_dem_rel) * O.r3gan_g_loss(lr_dem, lf_dem, spatial_mask=land_m)
         if real_mask.sum() >= 2:
             yr, xgr, cspr, cvr = y[real_mask], x_gen[real_mask], csp[real_mask], cv[real_mask]
             br = int(yr.shape[0])
@@ -911,9 +916,9 @@ def distill(args):
                 lr_g = [l.detach() for l in disc_head([f.float() for f in fr_g])]
             _, fg_g = denoise_g2_split_fp32(fake_net, xgr + s_g.view(br, 1, 1, 1) * zg, s_g, cspr, cvr, amp=args.amp, return_feats=True)
             lf_g = disc_head([f.float() for f in fg_g])
-            loss_gan = loss_gan + O.r3gan_g_loss(lr_g, lf_g)
+            loss_gan = loss_gan + O.r3gan_g_loss(lr_g, lf_g, spatial_mask=land_m[real_mask])
 
-        # 3) Clean EMA ECT anchor tether along anchor_net's OWN frozen trajectory (same z1, z2 -> anchors BOTH Step-1 & Step-2!)
+        # 3) Clean EMA ECT anchor tether on land along anchor_net's OWN frozen trajectory (same z1, z2 -> anchors BOTH Step-1 & Step-2!)
         loss_anc = x_gen.new_zeros(())
         if args.w_anc > 0.0:
             with torch.no_grad():
@@ -924,7 +929,8 @@ def distill(args):
                     use_amp2_a = bool(args.amp and dev.type == "cuda" and float(args.sigma_mid) >= 0.25)
                     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp2_a):
                         x_anc = N.denoise_g2(run_anc, x_anc + float(args.sigma_mid) * z2_g, s_mid_a, csp, cv).float()
-            loss_anc = ((torch.sqrt((x_gen - x_anc).pow(2) + 0.03 ** 2) - 0.03) * mask).sum() / mask.sum().clamp(min=1.0)
+            anc_m = mask * land_m
+            loss_anc = ((torch.sqrt((x_gen - x_anc).pow(2) + 0.03 ** 2) - 0.03) * anc_m).sum() / anc_m.sum().clamp(min=1.0)
 
         # 4) Pixel-aligned & GT-paired physical losses STRICTLY on real_mask (~is_syn) so misaligned G1 synthetic rows never conflict!
         n_real = int(real_mask.sum())
@@ -946,36 +952,14 @@ def distill(args):
             l_lake = O.lake_flatness_loss(hg_r, b["lake"][real_mask], b["lake_told"][real_mask])
             l_sink = O.minpool_soft_sink_loss(hg_r, ht_r, sc_r, sea_r, b["is_karst"][real_mask])
             if args.w_flat > 0.0:
-                with torch.no_grad():
-                    h_sm = G.gauss_t(ht_r, 3.0)
-                    gy_t = h_sm[:, 2:, 1:-1] - h_sm[:, :-2, 1:-1]
-                    gx_t = h_sm[:, 1:-1, 2:] - h_sm[:, 1:-1, :-2]
-                    sl_t = 0.5 * torch.hypot(gx_t, gy_t)
-                    land_in = (sea_r[:, 1:-1, 1:-1] < 0.25).float()
-                    flat_m = ((sl_t < (G.DX * math.tan(math.radians(1.0)))).float() * land_in)[:, 15:-15, 15:-15]
-                    f_cnt = flat_m.sum(dim=(1, 2))
-                    has_f = (f_cnt >= 64.0).float()
-                if float(has_f.sum()) > 0.0:
-                    lap_p = (hg_r[:, :-2, 1:-1] + hg_r[:, 2:, 1:-1] + hg_r[:, 1:-1, :-2] + hg_r[:, 1:-1, 2:] - 4.0 * hg_r[:, 1:-1, 1:-1])[:, 15:-15, 15:-15]
-                    lap_t = (ht_r[:, :-2, 1:-1] + ht_r[:, 2:, 1:-1] + ht_r[:, 1:-1, :-2] + ht_r[:, 1:-1, 2:] - 4.0 * ht_r[:, 1:-1, 1:-1])[:, 15:-15, 15:-15]
-                    denom_f = f_cnt.clamp(min=64.0)
-                    rms_p = torch.sqrt((lap_p.pow(2) * flat_m).sum(dim=(1, 2)) / denom_f + 1e-8)
-                    rms_t = torch.sqrt((lap_t.pow(2) * flat_m).sum(dim=(1, 2)) / denom_f + 1e-8)
-                    per_f = (torch.log(rms_p + 0.05) - torch.log(rms_t + 0.05)).abs()
-                    l_flat = (per_f * has_f).sum() / float(max(n_real, 1))
+                l_flat = O.two_bucket_flat_rms_loss(
+                    hg_r, ht_r, sea_r, dx_m=G.DX, eps=0.05,
+                    slope_mid_deg=0.5, slope_max_deg=2.0, mid_over_mult=1.5, mid_weight=0.85,
+                )
             if args.w_ocean > 0.0:
-                oc_m = (sea_r[:, 1:-1, 1:-1] > 0.55).float()
-                o_cnt = oc_m.sum(dim=(1, 2))
-                has_o = (o_cnt >= 16.0).float()
-                if float(has_o.sum()) > 0.0:
-                    lap_p_o = hg_r[:, :-2, 1:-1] + hg_r[:, 2:, 1:-1] + hg_r[:, 1:-1, :-2] + hg_r[:, 1:-1, 2:] - 4.0 * hg_r[:, 1:-1, 1:-1]
-                    lap_t_o = ht_r[:, :-2, 1:-1] + ht_r[:, 2:, 1:-1] + ht_r[:, 1:-1, :-2] + ht_r[:, 1:-1, 2:] - 4.0 * ht_r[:, 1:-1, 1:-1]
-                    hp_p_o = (hg_r - G.gauss_t(hg_r, 1.0))[:, 1:-1, 1:-1]
-                    hp_t_o = (ht_r - G.gauss_t(ht_r, 1.0))[:, 1:-1, 1:-1]
-                    sc_oc = sc_r[:, 1:-1, 1:-1].clamp(1.0, 10.0)
-                    err_o = ((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)
-                    per_o = (err_o * oc_m).sum(dim=(1, 2)) / o_cnt.clamp(min=16.0)
-                    l_ocean = (per_o * has_o).sum() / float(max(n_real, 1))
+                l_ocean = O.ocean_excess_roughness_loss(
+                    hg_r, ht_r, sea_r, sc_r, hp_thresh=4.0, lap_thresh=6.0, sc_min=2.0, err_cap=4.0,
+                )
         # On synthetic G1 rows, keep deep open ocean (sea > 0.75) quiet without GT target alignment
         n_syn = int(is_syn.sum())
         if args.w_ocean > 0.0 and n_syn >= 1:
@@ -1137,6 +1121,7 @@ def main():
     ap.add_argument("--lr-disc", type=float, default=2e-4)
     ap.add_argument("--w-gan", type=float, default=0.06)
     ap.add_argument("--w-dem-rel", type=float, default=1.0, help="Relative weight of 3-scale Stride-1 DemGrad inside loss_gan")
+    ap.add_argument("--dem-ref-m", type=float, default=0.0, help="DemGrad log-compression scale ref_m (0=per-tile adaptive 0.25*sc in [1.0,15])")
     ap.add_argument("--w-crest", type=float, default=0.25, help="Land-masked 1-px + L4 cliff-crest sharpness weight")
     ap.add_argument("--w-anc", type=float, default=0.015)
     ap.add_argument("--w-flat", type=float, default=0.10)

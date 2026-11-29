@@ -367,11 +367,13 @@ def distill(args):
             fmid_r_dm = fr_dm[-1].detach().float()
             fmid_f_dm = f_dm_feats[-1].detach().float()
             h_gen_det = G1.decode_target_t(x_gen_det, b["sk"], b["sc"], scale_meta)
-            dg_r = dem_disc.dem_features(b["h"], b["sea"], ref_m=float(args.dem_ref_m)).detach()
-            dg_f = dem_disc.dem_features(h_gen_det, b["sea"], ref_m=float(args.dem_ref_m)).detach()
+            land_m = (1.0 - b["sea"][:, None]).clamp(0.0, 1.0)
+            ref_m = O.dem_ref_from_sc(b["sc"], b["sea"], float(args.dem_ref_m), mult=0.25, lo=1.5, hi=20.0)
+            dg_r = dem_disc.dem_features(b["h"], b["sea"], ref_m=ref_m).detach()
+            dg_f = dem_disc.dem_features(h_gen_det, b["sea"], ref_m=ref_m).detach()
 
-        l_r3 = O.r3gan_d_loss(disc_head, fr, ff, gamma_r12=0.5, eps_std=0.05)
-        l_dem = O.r3gan_d_loss(lambda xs: dem_disc(xs[0]), [dg_r], [dg_f], gamma_r12=0.5, eps_std=0.05)
+        l_r3 = O.r3gan_d_loss(disc_head, fr, ff, gamma_r12=0.5, eps_std=0.05, spatial_mask=land_m)
+        l_dem = O.r3gan_d_loss(lambda xs: dem_disc(xs[0]), [dg_r], [dg_f], gamma_r12=0.5, eps_std=0.05, spatial_mask=land_m)
         l_bce = bce_head.bce_d_loss(bce_head(fmid_r_dm), bce_head(fmid_f_dm))
         d_tot = l_r3 + 0.75 * l_dem + l_bce
 
@@ -437,26 +439,30 @@ def distill(args):
             norm = (x_gen.detach() - d_real).abs().mean(dim=(2, 3), keepdim=True).clamp(min=0.05)
             grad_dm = ((d_fake - d_real) / norm).clamp(-5.0, 5.0)
             dmd_tgt = (x_gen.detach() - grad_dm).detach()
-        loss_dmd = 0.5 * (w_js * mask * (x_gen - dmd_tgt).pow(2)).sum() / mask.sum().clamp(min=1.0)
+        dmd_m = mask * (1.0 - 0.75 * b["sea"][:, None])
+        loss_dmd = 0.5 * (w_js * dmd_m * (x_gen - dmd_tgt).pow(2)).sum() / dmd_m.sum().clamp(min=1.0)
 
+        land_m = (1.0 - b["sea"][:, None]).clamp(0.0, 1.0)
+        ref_m = O.dem_ref_from_sc(b["sc"], b["sea"], float(args.dem_ref_m), mult=0.25, lo=1.5, hi=20.0)
         with torch.no_grad():
             u_g = torch.rand(bs, generator=gen_b).to(dev)
             s_g = torch.exp(math.log(0.05) + u_g * (math.log(1.5) - math.log(0.05)))
             zg = torch.randn(y.shape, generator=gen_b).to(dev)
             _, fr_g = D2.denoise_g2_split_fp32(fake_net, y + s_g.view(bs, 1, 1, 1) * zg, s_g, csp, cv, amp=args.amp, return_feats=True)
             lr_g = [l.detach() for l in disc_head([f.float() for f in fr_g])]
-            lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(b["h"], b["sea"], ref_m=float(args.dem_ref_m)))]
+            lr_dem = [l.detach() for l in dem_disc(dem_disc.dem_features(b["h"], b["sea"], ref_m=ref_m))]
 
         _, fg_g = D2.denoise_g2_split_fp32(fake_net, x_gen + s_g.view(bs, 1, 1, 1) * zg, s_g, csp, cv, amp=args.amp, return_feats=True)
         lf_g = disc_head([f.float() for f in fg_g])
         h_gen = G1.decode_target_t(x_gen, b["sk"], b["sc"], scale_meta)
-        lf_dem = dem_disc(dem_disc.dem_features(h_gen, b["sea"], ref_m=float(args.dem_ref_m)))
-        loss_gan = O.r3gan_g_loss(lr_g, lf_g) + float(args.w_dem_rel) * O.r3gan_g_loss(lr_dem, lf_dem)
+        lf_dem = dem_disc(dem_disc.dem_features(h_gen, b["sea"], ref_m=ref_m))
+        loss_gan = O.r3gan_g_loss(lr_g, lf_g, spatial_mask=land_m) + float(args.w_dem_rel) * O.r3gan_g_loss(lr_dem, lf_dem, spatial_mask=land_m)
 
         with torch.no_grad():
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=args.amp and dev.type == "cuda"):
                 x_anc = N.denoise_g2(run_anc, x_in_anc, sig_anc, csp, cv).float()
-        loss_anc = ((torch.sqrt((x_gen - x_anc).pow(2) + 0.03 ** 2) - 0.03) * mask).sum() / mask.sum().clamp(min=1.0)
+        anc_m = mask * land_m
+        loss_anc = ((torch.sqrt((x_gen - x_anc).pow(2) + 0.03 ** 2) - 0.03) * anc_m).sum() / anc_m.sum().clamp(min=1.0)
 
         l_spec = O.spectral_6band_loss(h_gen, b["h"], b["sea"], eps=0.10, deficit_mult=1.0)
         l_nyq = O.nyquist_sharpness_loss(h_gen, b["h"], b["sea"], eps=0.10, deficit_mult=1.0)
@@ -464,44 +470,14 @@ def distill(args):
         l_lake = O.lake_flatness_loss(h_gen, b["lake"], b["lake_told"]) if v2_ch else h_gen.new_zeros(())
         l_sink = O.minpool_soft_sink_loss(h_gen, b["h"], b["sc"], b["sea"], b["is_karst"])
 
-        # Shift-invariant whole-basin <0.5 deg (<8.4 m/km) flat-floor RMS matching (ZERO pixel-aligned lap_t selection bias!)
-        h_true = b["h"]
-        l_flat = h_gen.new_zeros(())
-        if args.w_flat > 0.0:
-            sl_f = slice(16, -16)
-            with torch.no_grad():
-                h_sm = G.gauss_t(h_true, 3.0)
-                gy_t = h_sm[:, 2:, 1:-1] - h_sm[:, :-2, 1:-1]
-                gx_t = h_sm[:, 1:-1, 2:] - h_sm[:, 1:-1, :-2]
-                sl_t = 0.5 * torch.hypot(gx_t, gy_t)
-                land_in = (b["sea"][:, 1:-1, 1:-1] < 0.25).float()
-                flat_m = ((sl_t < (G1.DX * math.tan(math.radians(0.5)))).float() * land_in)[:, 15:-15, 15:-15]
-                f_cnt = flat_m.sum(dim=(1, 2))
-                has_f = (f_cnt >= 64.0).float()
-            if float(has_f.sum()) > 0.0:
-                lap_p = (h_gen[:, :-2, 1:-1] + h_gen[:, 2:, 1:-1] + h_gen[:, 1:-1, :-2] + h_gen[:, 1:-1, 2:] - 4.0 * h_gen[:, 1:-1, 1:-1])[:, 15:-15, 15:-15]
-                lap_t = (h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1])[:, 15:-15, 15:-15]
-                denom_f = f_cnt.clamp(min=64.0)
-                rms_p = torch.sqrt((lap_p.pow(2) * flat_m).sum(dim=(1, 2)) / denom_f + 1e-8)
-                rms_t = torch.sqrt((lap_t.pow(2) * flat_m).sum(dim=(1, 2)) / denom_f + 1e-8)
-                per_f = (torch.log(rms_p + 0.10) - torch.log(rms_t + 0.10)).abs()
-                l_flat = (per_f * has_f).sum() / float(bs)
-
-        l_ocean = h_gen.new_zeros(())
-        if args.w_ocean > 0.0:
-            lap_p_o = h_gen[:, :-2, 1:-1] + h_gen[:, 2:, 1:-1] + h_gen[:, 1:-1, :-2] + h_gen[:, 1:-1, 2:] - 4.0 * h_gen[:, 1:-1, 1:-1]
-            lap_t_o = h_true[:, :-2, 1:-1] + h_true[:, 2:, 1:-1] + h_true[:, 1:-1, :-2] + h_true[:, 1:-1, 2:] - 4.0 * h_true[:, 1:-1, 1:-1]
-            hp_p_o = (h_gen - G.gauss_t(h_gen, 1.0))[:, 1:-1, 1:-1]
-            hp_t_o = (h_true - G.gauss_t(h_true, 1.0))[:, 1:-1, 1:-1]
-            # Strictly flat seafloor/shelf (NEVER penalize real seamounts/trenches with sc_oc<=10 explosion!)
-            flat_oc = (b["sea"][:, 1:-1, 1:-1] > 0.55).float() * (hp_t_o.abs() < 8.0).float() * (lap_t_o.abs() < 12.0).float()
-            fo_cnt = flat_oc.sum(dim=(1, 2))
-            has_fo = (fo_cnt >= 16.0).float()
-            if float(has_fo.sum()) > 0.0:
-                sc_oc = b["sc"][:, 1:-1, 1:-1].clamp(min=5.0)
-                err_o = (((hp_p_o - hp_t_o) / sc_oc).pow(2) + 0.1 * ((lap_p_o - lap_t_o) / sc_oc).pow(2)).clamp(max=4.0)
-                per_o = (err_o * flat_oc).sum(dim=(1, 2)) / fo_cnt.clamp(min=16.0)
-                l_ocean = (per_o * has_fo).sum() / float(bs)
+        l_flat = (
+            O.two_bucket_flat_rms_loss(h_gen, b["h"], b["sea"], dx_m=G1.DX, eps=0.10, slope_mid_deg=0.5, slope_max_deg=2.0, mid_over_mult=1.5, mid_weight=0.85)
+            if args.w_flat > 0.0 else h_gen.new_zeros(())
+        )
+        l_ocean = (
+            O.ocean_excess_roughness_loss(h_gen, b["h"], b["sea"], b["sc"], hp_thresh=8.0, lap_thresh=12.0, sc_min=5.0, err_cap=4.0)
+            if args.w_ocean > 0.0 else h_gen.new_zeros(())
+        )
         gan_w = args.w_gan * min(1.0, float(g_done + 1) / 200.0)
         loss_main = (
             loss_dmd + gan_w * loss_gan + args.w_anc * loss_anc
@@ -640,13 +616,13 @@ def main():
     ap.add_argument("--lr-disc", type=float, default=2e-4)
     ap.add_argument("--w-gan", type=float, default=0.05)
     ap.add_argument("--w-dem-rel", type=float, default=0.50, help="Relative weight of 3-scale Stride-1 DemGrad inside loss_gan")
-    ap.add_argument("--dem-ref-m", type=float, default=6.0, help="DemGrad log-compression scale ref_m (6m supervises plains/karst + cliffs!)")
+    ap.add_argument("--dem-ref-m", type=float, default=0.0, help="DemGrad log-compression scale ref_m (0=per-tile adaptive 0.25*sc in [1.5,20])")
     ap.add_argument("--w-spec", type=float, default=0.16, help="Symmetric 6-band land spectral weight")
     ap.add_argument("--w-nyq", type=float, default=0.14, help="Symmetric land-masked Nyquist + Laplacian sharpness weight")
     ap.add_argument("--w-crest", type=float, default=0.12, help="Land-masked 1-px + L4 cliff-crest sharpness weight")
     ap.add_argument("--w-anc", type=float, default=0.015)
-    ap.add_argument("--w-flat", type=float, default=0.25)
-    ap.add_argument("--w-ocean", type=float, default=0.05)
+    ap.add_argument("--w-flat", type=float, default=0.22)
+    ap.add_argument("--w-ocean", type=float, default=0.35)
     ap.add_argument("--w-sink", type=float, default=0.10)
     ap.add_argument("--sketch-prob", type=float, default=0.55)
     ap.add_argument("--log-every", type=int, default=50)
