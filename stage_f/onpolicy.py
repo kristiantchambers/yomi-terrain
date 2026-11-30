@@ -142,9 +142,10 @@ def pixel_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
 
 def flat_quietness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
                         dx: float = 30.0, max_deg: float = 3.0, eps: float = 0.03,
-                        unpaired: bool = False, overshoot_mult: float = 1.0) -> torch.Tensor:
-    """Strictly <max_deg macro-slope masked 1-pixel Laplacian RMS matching (zero cliff dulling).
-    When `unpaired=True`, computes `<max_deg` flat masks independently on `h_gen` and `h_real` so shifted
+                        unpaired: bool = False, overshoot_mult: float = 1.0,
+                        min_deg: float = 0.0) -> torch.Tensor:
+    """Strictly [min_deg, max_deg) macro-slope masked 1-pixel Laplacian RMS matching (zero cliff dulling).
+    When `unpaired=True`, computes [min_deg, max_deg) masks independently on `h_gen` and `h_real` so shifted
     synthetic coarse rollouts (e.g. G2->30m) stay immune to spatial phase shifts. `overshoot_mult > 1`
     penalizes noisy chatter (`rms_g > rms_r`) more heavily than slight smoothing."""
     hg = h_gen.float()
@@ -153,14 +154,19 @@ def flat_quietness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
     sl = slice(8, -8)
 
     with torch.no_grad():
-        tan_max = math.tan(math.radians(float(max_deg)))
+        tan_max2 = math.tan(math.radians(float(max_deg))) ** 2
+        tan_min2 = math.tan(math.radians(float(min_deg))) ** 2 if float(min_deg) > 0.0 else 0.0
 
         def _flat_mask(h):
             hs = _gauss_2d(h, 4.0)
             ps = F.pad(hs[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
             gx = 0.5 * (ps[:, 1:-1, 2:] - ps[:, 1:-1, :-2]) / float(dx)
             gy = 0.5 * (ps[:, 2:, 1:-1] - ps[:, :-2, 1:-1]) / float(dx)
-            fl = ((gx * gx + gy * gy) < (tan_max * tan_max))[:, sl, sl].float()
+            sl2 = gx * gx + gy * gy
+            if tan_min2 > 0.0:
+                fl = ((sl2 >= tan_min2) & (sl2 < tan_max2))[:, sl, sl].float()
+            else:
+                fl = (sl2 < tan_max2)[:, sl, sl].float()
             return fl, fl.sum(dim=(1, 2))
 
         fl_r, cnt_r = _flat_mask(hr)
