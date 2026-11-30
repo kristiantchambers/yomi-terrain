@@ -325,11 +325,11 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
                 n_ch = int(do_chat_c.sum())
                 sel_ch = torch.nonzero(do_chat_c, as_tuple=False).squeeze(1).to(dev, non_blocking=True)
                 c_sub = c30[sel_ch]
-                hp_c = c_sub - LI.gauss_t(c_sub, 0.8)
-                rms_c = torch.sqrt((hp_c ** 2).mean((-2, -1), keepdim=True).clamp(min=1e-4))
+                hp_chat = c_sub - LI.gauss_t(c_sub, 0.8)
+                rms_c = torch.sqrt((hp_chat ** 2).mean((-2, -1), keepdim=True).clamp(min=1e-4))
                 alpha = (0.06 + 0.12 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
                 eps = (0.02 + 0.05 * torch.rand((n_ch, 1, 1), generator=gen)).to(dev, non_blocking=True)
-                c_in[sel_ch] = c_sub + alpha * hp_c + eps * rms_c * torch.randn_like(c_sub)
+                c_in[sel_ch] = c_sub + alpha * hp_chat + eps * rms_c * torch.randn_like(c_sub)
             cop_deg = LI.up30_t(c_in, n=384, first=0)[:, sl, sl]
             tgt_ov = torch.where(do_deg_c.to(dev, non_blocking=True).view(B, 1, 1), h75_clean - cop_deg, res)
     p = LI.gpu_planes(res, c_in, area, meta["a0"], meta["beta"], meta["y_scale"],
