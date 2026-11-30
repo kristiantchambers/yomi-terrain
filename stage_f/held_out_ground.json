@@ -1,0 +1,1498 @@
+{
+ "made": "held_out_ground.py, from the trainers' own held-out sets",
+ "gap_km_default": 8.0,
+ "missing": [],
+ "boxes": [
+  {
+   "level": "2m",
+   "name": "zion-ut-2",
+   "lon": -113.0,
+   "lat": 37.28,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m",
+   "name": "badlands-sd-2",
+   "lon": -102.3,
+   "lat": 43.83,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m",
+   "name": "tetons-wy-2",
+   "lon": -110.8,
+   "lat": 43.77,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m",
+   "name": "sthelens-wa-2",
+   "lon": -122.19,
+   "lat": 46.230000000000004,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m",
+   "name": "prkarst-pr-2",
+   "lon": -66.7,
+   "lat": 18.43,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m",
+   "name": "sanddunes-co-2",
+   "lon": -105.58,
+   "lat": 37.82,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m",
+   "name": "smokies-tn-2",
+   "lon": -83.5,
+   "lat": 35.63,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m",
+   "name": "sandhills-ne-2",
+   "lon": -101.3,
+   "lat": 42.08,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m",
+   "name": "creuxduvan-ch",
+   "lon": 6.72,
+   "lat": 46.93,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m",
+   "name": "eiger-ch",
+   "lon": 8.0,
+   "lat": 46.57,
+   "half_km": 2.0
+  },
+  {
+   "level": "30m",
+   "name": "zion",
+   "family": "canyon",
+   "lon": -112.95,
+   "lat": 37.3,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "glacier national park",
+   "family": "glacial",
+   "lon": -113.75,
+   "lat": 48.7,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "cao bang",
+   "family": "karst",
+   "lon": 106.61,
+   "lat": 22.464,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "white peak",
+   "family": "limestone downs",
+   "lon": -1.75,
+   "lat": 53.22,
+   "half_km": 15.36
+  },
+  {
+   "level": "30m",
+   "name": "lika",
+   "family": "karst plateau",
+   "lon": 15.55,
+   "lat": 44.7,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "zion slickrock",
+   "family": "sandstone hills",
+   "lon": -112.75,
+   "lat": 37.15,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "toiyabe",
+   "family": "basin and range",
+   "lon": -117.1,
+   "lat": 39.4,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "bungle bungles",
+   "family": "sandstone pillars",
+   "lon": 128.45,
+   "lat": -17.45,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "badlands, south dakota, the wall",
+   "family": "badlands",
+   "lon": -102.35,
+   "lat": 43.88,
+   "half_km": 11.52
+  },
+  {
+   "level": "30m",
+   "name": "reunion cirques",
+   "family": "volcanic islands",
+   "lon": 55.48,
+   "lat": -21.12,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "badain jaran",
+   "family": "sand sea",
+   "lon": 102.5,
+   "lat": 39.6,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "monument valley buttes",
+   "family": "table mountains",
+   "lon": -110.1,
+   "lat": 36.98,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "erongo",
+   "family": "granite domes",
+   "lon": 15.55,
+   "lat": -21.7,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "boundary waters",
+   "family": "shield lake country",
+   "lon": -91.5,
+   "lat": 47.7,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "landmannalaugar",
+   "family": "volcanic highlands",
+   "lon": -19.06,
+   "lat": 63.98,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "lysefjord",
+   "family": "fjords",
+   "lon": 6.42,
+   "lat": 59.0,
+   "half_km": 23.04
+  },
+  {
+   "level": "30m",
+   "name": "coalfields",
+   "family": "shale hills",
+   "lon": -81.5,
+   "lat": 37.6,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "flint hills",
+   "family": "plains",
+   "lon": -96.55,
+   "lat": 38.45,
+   "half_km": 30.72
+  },
+  {
+   "level": "30m",
+   "name": "black forest",
+   "family": "start valley",
+   "lon": 7.95,
+   "lat": 47.84,
+   "half_km": 15.36
+  },
+  {
+   "level": "7.5m",
+   "name": "canyonlands-x61y426",
+   "family": "canyon",
+   "lon": -109.68235458748953,
+   "lat": 38.43587359602893,
+   "half_km": 4.995
+  },
+  {
+   "level": "7.5m",
+   "name": "glen-canyon-x47y414",
+   "family": "canyon",
+   "lon": -111.28231582054535,
+   "lat": 37.3613797301877,
+   "half_km": 4.995
+  },
+  {
+   "level": "7.5m",
+   "name": "grand-canyon-x41y402",
+   "family": "canyon",
+   "lon": -111.92503583754285,
+   "lat": 36.26968131326698,
+   "half_km": 3.09
+  },
+  {
+   "level": "7.5m",
+   "name": "puerto-rico-karst-x13y204",
+   "family": "karst",
+   "lon": -66.45352763688544,
+   "lat": 18.373686681758915,
+   "half_km": 4.995
+  },
+  {
+   "level": "7.5m",
+   "name": "zion-x30y413",
+   "family": "canyon",
+   "lon": -113.21245876893478,
+   "lat": 37.261646864418886,
+   "half_km": 3.81
+  },
+  {
+   "level": "scan-2m",
+   "name": "arch-corona",
+   "lon": -109.6201,
+   "lat": 38.5797,
+   "half_km": 0.5
+  },
+  {
+   "level": "scan-2m",
+   "name": "aletsch-ch",
+   "lon": 8.03,
+   "lat": 46.45,
+   "half_km": 2.0
+  },
+  {
+   "level": "scan-2m",
+   "name": "bryce-ut-1",
+   "lon": -112.135,
+   "lat": 37.62,
+   "half_km": 2.0
+  },
+  {
+   "level": "scan-2m",
+   "name": "cityofrocks-id-5",
+   "lon": -113.685,
+   "lat": 42.11,
+   "half_km": 2.0
+  },
+  {
+   "level": "scan-2m",
+   "name": "fishertowers-ut-1",
+   "lon": -109.25500000000001,
+   "lat": 38.72,
+   "half_km": 2.0
+  },
+  {
+   "level": "scan-2m",
+   "name": "goosenecks-ut-0",
+   "lon": -109.93,
+   "lat": 37.17,
+   "half_km": 2.0
+  },
+  {
+   "level": "scan-2m",
+   "name": "kings-ca-2",
+   "lon": -118.6,
+   "lat": 36.83,
+   "half_km": 2.0
+  },
+  {
+   "level": "scan-2m",
+   "name": "needles-ut-4",
+   "lon": -109.8,
+   "lat": 38.12,
+   "half_km": 2.0
+  },
+  {
+   "level": "scan-2m",
+   "name": "rockies-co-2",
+   "lon": -105.68,
+   "lat": 40.31,
+   "half_km": 2.0
+  },
+  {
+   "level": "scan-2m",
+   "name": "tetons-wy-0",
+   "lon": -110.8,
+   "lat": 43.74,
+   "half_km": 2.0
+  },
+  {
+   "level": "scan-2m",
+   "name": "yosemite-ca-2",
+   "lon": -119.47,
+   "lat": 37.86,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "canyon-h000",
+   "family": "canyon",
+   "lon": -116.77822,
+   "lat": 45.5412,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "canyon-h001",
+   "family": "canyon",
+   "lon": -111.70636,
+   "lat": 36.38935,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "glacial-h000",
+   "family": "glacial",
+   "lon": -120.78344,
+   "lat": 48.73572,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "glacial-h001",
+   "family": "glacial",
+   "lon": -118.73582,
+   "lat": 37.79455,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karstplateau-h000",
+   "family": "karst plateau",
+   "lon": -86.1818,
+   "lat": 37.3239,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karstplateau-h001",
+   "family": "karst plateau",
+   "lon": -86.58952,
+   "lat": 37.32722,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "limestonedowns-h000",
+   "family": "limestone downs",
+   "lon": -103.60943,
+   "lat": 44.20898,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "limestonedowns-h001",
+   "family": "limestone downs",
+   "lon": -98.94852,
+   "lat": 30.86447,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonehills-h000",
+   "family": "sandstone hills",
+   "lon": -111.52272,
+   "lat": 36.80702,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonehills-h001",
+   "family": "sandstone hills",
+   "lon": -111.97333,
+   "lat": 37.07269,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "basinandrange-h000",
+   "family": "basin and range",
+   "lon": -116.06824,
+   "lat": 38.0379,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "basinandrange-h001",
+   "family": "basin and range",
+   "lon": -118.48243,
+   "lat": 40.01811,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonepillars-h000",
+   "family": "sandstone pillars",
+   "lon": -109.86913,
+   "lat": 36.91609,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonepillars-h001",
+   "family": "sandstone pillars",
+   "lon": -110.16135,
+   "lat": 36.90582,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "badlands-h000",
+   "family": "badlands",
+   "lon": -103.40165,
+   "lat": 47.21451,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "badlands-h001",
+   "family": "badlands",
+   "lon": -103.20407,
+   "lat": 47.17549,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanicislands-h000",
+   "family": "volcanic islands",
+   "lon": -155.27622,
+   "lat": 19.01933,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanicislands-h001",
+   "family": "volcanic islands",
+   "lon": -155.82759,
+   "lat": 19.54233,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandsea-h000",
+   "family": "sand sea",
+   "lon": -112.4479,
+   "lat": 39.6989,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "tablemountains-h000",
+   "family": "table mountains",
+   "lon": -106.74946,
+   "lat": 35.87362,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "tablemountains-h001",
+   "family": "table mountains",
+   "lon": -110.44417,
+   "lat": 35.78532,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "granitedomes-h000",
+   "family": "granite domes",
+   "lon": -115.80532,
+   "lat": 34.0641,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "granitedomes-h001",
+   "family": "granite domes",
+   "lon": -116.25264,
+   "lat": 34.0732,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "shieldlakecountry-h000",
+   "family": "shield lake country",
+   "lon": -69.24219,
+   "lat": 45.3898,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "shieldlakecountry-h001",
+   "family": "shield lake country",
+   "lon": -68.70678,
+   "lat": 46.2425,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanichighlands-h000",
+   "family": "volcanic highlands",
+   "lon": -113.73398,
+   "lat": 43.20885,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanichighlands-h001",
+   "family": "volcanic highlands",
+   "lon": -113.55867,
+   "lat": 43.21651,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "fjords-h000",
+   "family": "fjords",
+   "lon": -122.75955,
+   "lat": 47.75422,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "fjords-h001",
+   "family": "fjords",
+   "lon": -120.86262,
+   "lat": 47.94226,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "shalehills-h000",
+   "family": "shale hills",
+   "lon": -81.16402,
+   "lat": 37.6037,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "shalehills-h001",
+   "family": "shale hills",
+   "lon": -93.06697,
+   "lat": 35.7469,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "plains-h000",
+   "family": "plains",
+   "lon": -108.68607,
+   "lat": 47.13344,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "plains-h001",
+   "family": "plains",
+   "lon": -96.33261,
+   "lat": 38.96434,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "startvalley-h000",
+   "family": "start valley",
+   "lon": -78.8261,
+   "lat": 38.57094,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "startvalley-h001",
+   "family": "start valley",
+   "lon": -79.94555,
+   "lat": 39.67773,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karstplateau-fr-h0",
+   "family": "karst plateau",
+   "lon": 3.13411,
+   "lat": 43.87035,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karstplateau-ch-h0",
+   "family": "karst plateau",
+   "lon": 6.96154,
+   "lat": 46.85175,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "canyon-fr-h0",
+   "family": "canyon",
+   "lon": 6.23396,
+   "lat": 43.76105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanichighlands-fr-h0",
+   "family": "volcanic highlands",
+   "lon": 2.69328,
+   "lat": 45.14244,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "coast-fr-h0",
+   "family": "coast",
+   "lon": 0.88456,
+   "lat": 49.90524,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "glacial-fr-h0",
+   "family": "glacial",
+   "lon": 6.72877,
+   "lat": 45.36105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "glacial-ch-h0",
+   "family": "glacial",
+   "lon": 9.78794,
+   "lat": 46.41105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "granitedomes-fr-h0",
+   "family": "granite domes",
+   "lon": 0.13272,
+   "lat": 42.86105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "granitedomes-ch-h0",
+   "family": "granite domes",
+   "lon": 8.34695,
+   "lat": 46.55035,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "badlands-fr-h0",
+   "family": "badlands",
+   "lon": 6.29733,
+   "lat": 44.19244,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonepillars-fr-h0",
+   "family": "sandstone pillars",
+   "lon": 7.43079,
+   "lat": 48.97035,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "limestonedowns-fr-h0",
+   "family": "limestone downs",
+   "lon": 0.4558,
+   "lat": 49.56105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "startvalley-ch-h0",
+   "family": "start valley",
+   "lon": 7.84805,
+   "lat": 46.95175,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "fjords-no2-h0",
+   "family": "fjords",
+   "lon": 7.17454,
+   "lat": 60.94244,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "glacial-no2-h0",
+   "family": "glacial",
+   "lon": 6.92783,
+   "lat": 61.68314,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "shieldlakecountry-no2-h0",
+   "family": "shield lake country",
+   "lon": 7.40299,
+   "lat": 60.14244,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanicislands-re2-h0",
+   "family": "volcanic islands",
+   "lon": 55.74234,
+   "lat": -21.29825,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "shieldlakecountry-ca3-h0",
+   "family": "shield lake country",
+   "lon": -74.28604,
+   "lat": 46.26454,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "badlands-ca3-h0",
+   "family": "badlands",
+   "lon": -105.20714,
+   "lat": 49.23314,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "badlands-nz3-h0",
+   "family": "badlands",
+   "lon": 175.23096,
+   "lat": -41.49965,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "fjords-ca3-h0",
+   "family": "fjords",
+   "lon": -70.00197,
+   "lat": 48.24244,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "fjords-nz3-h0",
+   "family": "fjords",
+   "lon": 167.77839,
+   "lat": -44.61686,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "glacial-ca3-h0",
+   "family": "glacial",
+   "lon": -115.04866,
+   "lat": 50.74244,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "glacial-nz3-h0",
+   "family": "glacial",
+   "lon": 168.69117,
+   "lat": -44.28546,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karstplateau-ca3-h0",
+   "family": "karst plateau",
+   "lon": -81.6713,
+   "lat": 45.23663,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karstplateau-nz3-h0",
+   "family": "karst plateau",
+   "lon": 171.33156,
+   "lat": -41.97616,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karst-nz3-h0",
+   "family": "karst",
+   "lon": 174.97713,
+   "lat": -38.17616,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanichighlands-nz3-h0",
+   "family": "volcanic highlands",
+   "lon": 173.01919,
+   "lat": -43.67616,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "granitedomes-nz3-h0",
+   "family": "granite domes",
+   "lon": 172.87674,
+   "lat": -40.89825,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "canyon-nz3-h0",
+   "family": "canyon",
+   "lon": 171.5779,
+   "lat": -43.57965,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "coast-nz3-h0",
+   "family": "coast",
+   "lon": 169.54719,
+   "lat": -46.63895,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonehills-fr4-h0",
+   "family": "sandstone hills",
+   "lon": 7.18059,
+   "lat": 48.65175,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "tablemountains-ca4-h0",
+   "family": "table mountains",
+   "lon": -110.26878,
+   "lat": 49.65175,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "tablemountains-fr4-h0",
+   "family": "table mountains",
+   "lon": 5.43586,
+   "lat": 45.07384,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "limestonedowns-ch4-h0",
+   "family": "limestone downs",
+   "lon": 6.92979,
+   "lat": 47.28314,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandsea-fr4-h0",
+   "family": "sand sea",
+   "lon": -1.21556,
+   "lat": 44.10175,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandsea-nz4-h0",
+   "family": "sand sea",
+   "lon": 172.77354,
+   "lat": -34.45756,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karst-ch4-h0",
+   "family": "karst",
+   "lon": 7.33786,
+   "lat": 46.36105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "canyon-ca4-h0",
+   "family": "canyon",
+   "lon": -121.50594,
+   "lat": 49.86105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "canyon-ch4-h0",
+   "family": "canyon",
+   "lon": 9.27953,
+   "lat": 46.80035,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanicislands-nz4-h0",
+   "family": "volcanic islands",
+   "lon": 174.85524,
+   "lat": -36.77965,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "coast-ca4-h0",
+   "family": "coast",
+   "lon": -60.63539,
+   "lat": 46.57035,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "canyon-u3h000",
+   "family": "canyon",
+   "lon": -113.70667,
+   "lat": 35.88862,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karst-u3h000",
+   "family": "karst",
+   "lon": -66.12127,
+   "lat": 18.33553,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "limestonedowns-u3h000",
+   "family": "limestone downs",
+   "lon": -91.23309,
+   "lat": 43.44655,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonehills-u3h000",
+   "family": "sandstone hills",
+   "lon": -108.84445,
+   "lat": 39.07693,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "basinandrange-u3h000",
+   "family": "basin and range",
+   "lon": -112.91095,
+   "lat": 38.75379,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonepillars-u3h000",
+   "family": "sandstone pillars",
+   "lon": -121.24435,
+   "lat": 36.4689,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "badlands-u3h000",
+   "family": "badlands",
+   "lon": -117.94586,
+   "lat": 35.35624,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanicislands-u3h000",
+   "family": "volcanic islands",
+   "lon": -159.67314,
+   "lat": 22.07392,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandsea-u3h000",
+   "family": "sand sea",
+   "lon": -108.71968,
+   "lat": 41.91894,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "tablemountains-u3h000",
+   "family": "table mountains",
+   "lon": -100.99271,
+   "lat": 33.62959,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "granitedomes-u3h000",
+   "family": "granite domes",
+   "lon": -107.58436,
+   "lat": 42.64883,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "coast-u3h000",
+   "family": "coast",
+   "lon": -119.9547,
+   "lat": 34.0731,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "granitedomes-gb5-h0",
+   "family": "granite domes",
+   "lon": -3.81395,
+   "lat": 50.51105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonehills-gb5-h0",
+   "family": "sandstone hills",
+   "lon": -1.58066,
+   "lat": 53.36105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonepillars-gb5-h0",
+   "family": "sandstone pillars",
+   "lon": -1.67555,
+   "lat": 54.08035,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karst-gb5-h0",
+   "family": "karst",
+   "lon": -2.20788,
+   "lat": 54.24244,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "limestonedowns-gb5-h0",
+   "family": "limestone downs",
+   "lon": -0.51979,
+   "lat": 50.85035,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "coast-gb5-h0",
+   "family": "coast",
+   "lon": -2.14942,
+   "lat": 50.64105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "glacial-gb5-h0",
+   "family": "glacial",
+   "lon": -2.98611,
+   "lat": 54.58314,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "canyon-gb5-h0",
+   "family": "canyon",
+   "lon": -2.74768,
+   "lat": 51.29035,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonepillars-cz7-h0",
+   "family": "sandstone pillars",
+   "lon": 16.33648,
+   "lat": 50.58105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandstonepillars-sn7-h0",
+   "family": "sandstone pillars",
+   "lon": 14.01028,
+   "lat": 50.91105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karst-si7-h0",
+   "family": "karst",
+   "lon": 13.88104,
+   "lat": 45.82384,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karst-by7-h0",
+   "family": "karst",
+   "lon": 11.24399,
+   "lat": 49.82384,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karst-cz7-h0",
+   "family": "karst",
+   "lon": 16.69099,
+   "lat": 49.29035,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "karst-pl7-h0",
+   "family": "karst",
+   "lon": 19.5872,
+   "lat": 50.69943,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "tablemountains-arc7-h0",
+   "family": "table mountains",
+   "lon": 91.89517,
+   "lat": 69.39361,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "tablemountains-by7-h0",
+   "family": "table mountains",
+   "lon": 10.0724,
+   "lat": 50.49244,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "tablemountains-pl7-h0",
+   "family": "table mountains",
+   "lon": 16.35861,
+   "lat": 50.42035,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanicislands-arc7-h0",
+   "family": "volcanic islands",
+   "lon": -165.80409,
+   "lat": 54.7878,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanichighlands-arc7-h0",
+   "family": "volcanic highlands",
+   "lon": -16.67276,
+   "lat": 65.05873,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanichighlands-qld7-h0",
+   "family": "volcanic highlands",
+   "lon": 153.00405,
+   "lat": -26.93895,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "volcanichighlands-jpt7-h0",
+   "family": "volcanic highlands",
+   "lon": 139.5266,
+   "lat": 36.76105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "coast-arc7-h0",
+   "family": "coast",
+   "lon": -22.43961,
+   "lat": 66.32501,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "coast-eus7-h0",
+   "family": "coast",
+   "lon": -2.34951,
+   "lat": 43.35175,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "coast-wls7-h0",
+   "family": "coast",
+   "lon": -4.58233,
+   "lat": 52.93314,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "granitedomes-arc7-h0",
+   "family": "granite domes",
+   "lon": -44.53223,
+   "lat": 60.35524,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "canyon-si7-h0",
+   "family": "canyon",
+   "lon": 13.69604,
+   "lat": 46.21105,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "canyon-jpk7-h0",
+   "family": "canyon",
+   "lon": 133.87046,
+   "lat": 33.90175,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandsea-pl7-h0",
+   "family": "sand sea",
+   "lon": 17.23505,
+   "lat": 54.78175,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "sandsea-jpr7-h0",
+   "family": "sand sea",
+   "lon": 134.17484,
+   "lat": 35.54035,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "badlands-nav7-h0",
+   "family": "badlands",
+   "lon": -1.45916,
+   "lat": 42.15175,
+   "half_km": 2.0
+  },
+  {
+   "level": "2m-sampled",
+   "name": "glacial-ant7-h0",
+   "family": "glacial",
+   "lon": 160.77602,
+   "lat": -77.30988,
+   "half_km": 2.0
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x37y400-mixed",
+   "family": "canyon",
+   "lon": -112.398,
+   "lat": 36.1135,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x37y400-typical",
+   "family": "canyon",
+   "lon": -112.3588,
+   "lat": 36.0942,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x37y402-mixed",
+   "family": "canyon",
+   "lon": -112.3616,
+   "lat": 36.2873,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x37y402-rim",
+   "family": "canyon",
+   "lon": -112.402,
+   "lat": 36.2837,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x37y402-typical",
+   "family": "canyon",
+   "lon": -112.3857,
+   "lat": 36.3036,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x37y403-mixed",
+   "family": "canyon",
+   "lon": -112.3549,
+   "lat": 36.3889,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x38y398-mixed",
+   "family": "canyon",
+   "lon": -112.2546,
+   "lat": 35.9511,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x38y398-typical",
+   "family": "canyon",
+   "lon": -112.2361,
+   "lat": 35.926,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x42y401-mixed",
+   "family": "canyon",
+   "lon": -111.8224,
+   "lat": 36.1953,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x42y401-typical",
+   "family": "canyon",
+   "lon": -111.8677,
+   "lat": 36.2175,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x45y409-mixed",
+   "family": "canyon",
+   "lon": -111.4847,
+   "lat": 36.9385,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x45y409-typical",
+   "family": "canyon",
+   "lon": -111.5146,
+   "lat": 36.9216,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x61y389-mixed",
+   "family": "badlands",
+   "lon": -109.7842,
+   "lat": 35.1399,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-az-x61y389-typical",
+   "family": "badlands",
+   "lon": -109.7536,
+   "lat": 35.1308,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-ca-x35y408-mixed",
+   "family": "glacial",
+   "lon": -118.6039,
+   "lat": 36.8359,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-ca-x35y408-typical",
+   "family": "glacial",
+   "lon": -118.6376,
+   "lat": 36.8365,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-me-x47y505-mixed",
+   "family": "plains",
+   "lon": -69.3529,
+   "lat": 45.5855,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-me-x47y505-typical",
+   "family": "plains",
+   "lon": -69.3606,
+   "lat": 45.5458,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-ut-x49y419-mixed",
+   "family": "canyon",
+   "lon": -111.086,
+   "lat": 37.8197,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-ut-x49y419-typical",
+   "family": "canyon",
+   "lon": -111.1047,
+   "lat": 37.8471,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-ut-x50y417-mixed",
+   "family": "canyon",
+   "lon": -110.9228,
+   "lat": 37.6702,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-ut-x50y417-typical",
+   "family": "canyon",
+   "lon": -110.9624,
+   "lat": 37.6567,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-wa-x48y519-mixed",
+   "family": "badlands",
+   "lon": -117.2525,
+   "lat": 46.8565,
+   "half_km": 0.75
+  },
+  {
+   "level": "exam",
+   "name": "exam-wa-x48y519-typical",
+   "family": "badlands",
+   "lon": -117.1757,
+   "lat": 46.8562,
+   "half_km": 0.75
+  }
+ ]
+}

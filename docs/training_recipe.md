@@ -260,3 +260,22 @@ At every `10,000`-step milestone:
 | Uncentered `cop0` in `exam_walk.py` | Train/eval DC-offset mismatch on Walkable exams | Exact `up4_c - up4_c.mean(...)` parity in both train and exam |
 | `c960_blur` typo & GT drainage leak in `g2_distill.py` | Crash + train/eval drainage mismatch in G1→G2 sync | Fixed `"c960_b"` key + recompute D8 `dr_c` on G1-synthesized heights |
 | Undershooting at batch 32 × 60k (`1.92M` tiles) | Only 30% of 200k@32 parity; undertrained teachers | Always effective batch 64 × 100,000 steps (`6.4M` tiles) + 2-minute speed gate |
+| Blindfolding `G2 v3` (mirror-padding `16×16` crops, `keep_dr=0`, zeroing `cv[:, 2:]`, or feeding blurry `cop240_global.tif` / `< 2 km` sub-Nyquist mesas) | Destroyed flat table mountains, Dolomites ramps & glacial floors (`1.64×` glacial bloat, `0.50×` pillar collapse) before `30 m` even ran | Always feed `G2 v3` full `80×80` (`76.8 km`) sharp `960 m` worlds with macro features `>= 2–3 km`, real D8 `log_area960` (`keep_dr=1.0`), real 19-family one-hot (`family_keep=True`), `source_is_lidar=0.0, source_told=True`, `steps=16, guide=1.25` (with `ema-step020000.pt`) |
+| Hardcoding `I30.BAND_CELLS=7.0` in `stage_f/onpolicy.py:synthesize_lv30_c30_gpu` | Silent conditioning mismatch against `BAND=20` `lv30` checkpoints during Stage 4 (`7.5 m`) | Always read `hp_cells`, `band_cells`, and `s_floor` from `lv30_meta` (never hardcode) |
+| Stage 1 neural G1 (`42M`) Voronoi/Azgaar oatmeal artifacts | Corrupted macro drainage and coastlines upstream of `G2 v3` | Dropped neural G1; replaced by deterministic physics-sim `stage_g/world_builder.py` (Braun-Willett implicit stream-power erosion + stratified caprock + glacial U-valleys + real-Earth DEM import) emitting exact `G2 v3` conditioning |
+
+---
+
+## 10. Mandatory End-to-End Stage Input Contracts (Never Violate)
+
+Every stage in the 5-stage stack expects exact conditioning matching its training distribution. Violating any input below degrades downstream terrain even if the weights are strong:
+
+1. **Stage 1 (`stage_g/world_builder.py`, `960 m`) → Stage 2 (`G2 v3`, `240 m`):**
+   - Full `80×80` (`76.8 km`) `960 m` grid (`PAD_MARGIN=8` coarse cells around the `64×64` `61.4 km` tile — **never** mirror-pad tiny `16×16` crops).
+   - Sharp `960 m` macro relief (`>= 2–3 km` wide mesas/valleys/fjords; never double-blurred `cop240_global.tif` proxies), real Priority-Flood D8 `log_area960` (`keep_dr=1.0`), real 19-family one-hot (`family_keep=True`), `sea_mask`, `lake_mask` (deep closed basins `> 15 m` only, never canyon floors), `source_is_lidar=0.0, source_told=True`, `steps=16, guide=1.25` (`ema-0.10.pt` + `ema-step020000.pt`).
+2. **Stage 2 (`G2 v3`, `240 m`) → Stage 3 (`lv30`, `30 m`, 1-step):**
+   - `64×64` (`15.36 km`) `240 m` patch centered on the `7.68 km` (`256×256 @ 30 m`) target tile, **freshly recomputed** D8 `log10(area240_m2)` on the synthesized `240 m` surface, real 19-family one-hot, `is_lidar=1.0`, `hp_cells=8.0`, `band_cells=20.0`, `s_floor=0.2` (always read from `meta.json`), zero climate (`with_climate=0`).
+3. **Stage 3 (`lv30`, `30 m`, 1-step) → Stage 4 (`lv75`, `7.5 m`, 1-step):**
+   - `96×96` (`2.88 km`) `30 m` patch (`16`-cell halo around `64×64` = `1.92 km` target tile), `hp_cells`/`band_cells`/`s_floor` read dynamically from `lv75` `meta.json` (`BAND=24` for `lv75-v2-karst`), bare-earth truth (`--no-bare-earth-c30`), `guide=1.35` (`ema-step20000-0.05.pt`).
+4. **Stage 4 (`lv75`, `7.5 m`, 1-step) → Stage 5 (`lv_walk`, `2 m / 1 m / 0.5 m`, 1-step):**
+   - Real `7.5 m` output (`c_in`) centered with exact `up4_c - up4_c.mean(...)` DC centering, `pass1-ckpt live` two-pass cascade alignment (`7.5 m -> 2 m -> 0.5 m`), `hp_cells`/`band_cells`/`s_floor_slope` read dynamically from `meta.json`.

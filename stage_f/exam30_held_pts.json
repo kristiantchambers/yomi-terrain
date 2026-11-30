@@ -1,0 +1,157 @@
+[
+ {
+  "name": "h-badlands-12x72y398",
+  "lon": -108.5071,
+  "lat": 35.8934
+ },
+ {
+  "name": "h-badlands-13x66y482",
+  "lon": -102.9601,
+  "lat": 43.4697
+ },
+ {
+  "name": "h-basinandrange-11x53y394",
+  "lon": -116.6138,
+  "lat": 35.558
+ },
+ {
+  "name": "h-basinandrange-11x63y418",
+  "lon": -115.4684,
+  "lat": 37.7123
+ },
+ {
+  "name": "h-fjords-11x26y539",
+  "lon": -120.186,
+  "lat": 48.574
+ },
+ {
+  "name": "h-glacial-12x64y495",
+  "lon": -109.1716,
+  "lat": 44.6437
+ },
+ {
+  "name": "h-granitedomes-12x29y469",
+  "lon": -113.4866,
+  "lat": 42.2903
+ },
+ {
+  "name": "h-karst-19x70y200",
+  "lon": -67.0635,
+  "lat": 18.0338
+ },
+ {
+  "name": "h-karstplateau-16x55y417",
+  "lon": -86.3767,
+  "lat": 37.6305
+ },
+ {
+  "name": "h-plains-14x66y435",
+  "lon": -97.0881,
+  "lat": 39.2386
+ },
+ {
+  "name": "h-plains-14x73y421",
+  "lon": -96.325,
+  "lat": 37.9622
+ },
+ {
+  "name": "h-sandsea-11x65y369",
+  "lon": -115.3353,
+  "lat": 33.2929
+ },
+ {
+  "name": "h-sandsea-13x42y418",
+  "lon": -105.851,
+  "lat": 37.7192
+ },
+ {
+  "name": "h-sandstonehills-12x39y414",
+  "lon": -112.1856,
+  "lat": 37.3558
+ },
+ {
+  "name": "h-sandstonepillars-12x61y414",
+  "lon": -109.7015,
+  "lat": 37.3546
+ },
+ {
+  "name": "h-shalehills-17x50y431",
+  "lon": -80.9423,
+  "lat": 38.8939
+ },
+ {
+  "name": "h-startvalley-17x60y421",
+  "lon": -79.8043,
+  "lat": 37.9866
+ },
+ {
+  "name": "h-tablemountains-12x68y415",
+  "lon": -108.909,
+  "lat": 37.4334
+ },
+ {
+  "name": "h-volcanichighlands-12x33y477",
+  "lon": -113.025,
+  "lat": 43.0198
+ },
+ {
+  "name": "h-volcanicislands-10x54y510",
+  "lon": -122.4052,
+  "lat": 46.0087
+ },
+ {
+  "name": "a7-karst-it-odle-seceda",
+  "lon": 11.73,
+  "lat": 46.6
+ },
+ {
+  "name": "grandcanyon",
+  "lon": -112.236,
+  "lat": 36.1796
+ },
+ {
+  "name": "zion",
+  "lon": -113.1483,
+  "lat": 37.3958
+ },
+ {
+  "name": "yosemite",
+  "lon": -119.5937,
+  "lat": 37.7329
+ },
+ {
+  "name": "cascades",
+  "lon": -121.4811,
+  "lat": 48.8001
+ },
+ {
+  "name": "guilin",
+  "lon": 110.3007,
+  "lat": 24.2388
+ },
+ {
+  "name": "ninhbinh",
+  "lon": 105.2209,
+  "lat": 20.4476
+ },
+ {
+  "name": "sognefjord",
+  "lon": 6.8206,
+  "lat": 61.4636
+ },
+ {
+  "name": "alps",
+  "lon": 7.185,
+  "lat": 45.3118
+ },
+ {
+  "name": "everest",
+  "lon": 86.5385,
+  "lat": 27.7949
+ },
+ {
+  "name": "sahara",
+  "lon": 9.076,
+  "lat": 24.8646
+ }
+]

@@ -1,0 +1,460 @@
+{
+ "margin_km": 8.0,
+ "points": [
+  {
+   "site": "glacial-h001",
+   "lat": 37.79455,
+   "lon": -118.73582,
+   "family": "glacial",
+   "margin_km": 8.0
+  },
+  {
+   "site": "karstplateau-h000",
+   "lat": 37.3239,
+   "lon": -86.1818,
+   "family": "karst_plateau",
+   "margin_km": 8.0
+  },
+  {
+   "site": "karstplateau-h001",
+   "lat": 37.32722,
+   "lon": -86.58952,
+   "family": "karst_plateau",
+   "margin_km": 8.0
+  },
+  {
+   "site": "limestonedowns-h000",
+   "lat": 44.20898,
+   "lon": -103.60943,
+   "family": "limestone_downs",
+   "margin_km": 8.0
+  },
+  {
+   "site": "limestonedowns-h001",
+   "lat": 30.86447,
+   "lon": -98.94852,
+   "family": "limestone_downs",
+   "margin_km": 8.0
+  },
+  {
+   "site": "sandstonehills-h001",
+   "lat": 37.07269,
+   "lon": -111.97333,
+   "family": "sandstone_hills",
+   "margin_km": 8.0
+  },
+  {
+   "site": "basinandrange-h000",
+   "lat": 38.0379,
+   "lon": -116.06824,
+   "family": "basin_and_range",
+   "margin_km": 8.0
+  },
+  {
+   "site": "basinandrange-h001",
+   "lat": 40.01811,
+   "lon": -118.48243,
+   "family": "basin_and_range",
+   "margin_km": 8.0
+  },
+  {
+   "site": "badlands-h000",
+   "lat": 47.21451,
+   "lon": -103.40165,
+   "family": "badlands",
+   "margin_km": 8.0
+  },
+  {
+   "site": "badlands-h001",
+   "lat": 47.17549,
+   "lon": -103.20407,
+   "family": "badlands",
+   "margin_km": 8.0
+  },
+  {
+   "site": "volcanicislands-h001",
+   "lat": 19.54233,
+   "lon": -155.82759,
+   "family": "volcanic_islands",
+   "margin_km": 8.0
+  },
+  {
+   "site": "sandsea-h000",
+   "lat": 39.6989,
+   "lon": -112.4479,
+   "family": "sand_sea",
+   "margin_km": 8.0
+  },
+  {
+   "site": "tablemountains-h000",
+   "lat": 35.87362,
+   "lon": -106.74946,
+   "family": "table_mountains",
+   "margin_km": 8.0
+  },
+  {
+   "site": "granitedomes-h000",
+   "lat": 34.0641,
+   "lon": -115.80532,
+   "family": "granite_domes",
+   "margin_km": 8.0
+  },
+  {
+   "site": "granitedomes-h001",
+   "lat": 34.0732,
+   "lon": -116.25264,
+   "family": "granite_domes",
+   "margin_km": 8.0
+  },
+  {
+   "site": "shieldlakecountry-h001",
+   "lat": 46.2425,
+   "lon": -68.70678,
+   "family": "shield_lake_country",
+   "margin_km": 8.0
+  },
+  {
+   "site": "plains-h000",
+   "lat": 47.13344,
+   "lon": -108.68607,
+   "family": "plains",
+   "margin_km": 8.0
+  },
+  {
+   "site": "plains-h001",
+   "lat": 38.96434,
+   "lon": -96.33261,
+   "family": "plains",
+   "margin_km": 8.0
+  },
+  {
+   "site": "startvalley-h000",
+   "lat": 38.57094,
+   "lon": -78.8261,
+   "family": "start_valley",
+   "margin_km": 8.0
+  },
+  {
+   "site": "karstplateau-fr-h0",
+   "lat": 43.87035,
+   "lon": 3.13411,
+   "family": "karst_plateau",
+   "margin_km": 8.0
+  },
+  {
+   "site": "canyon-fr-h0",
+   "lat": 43.76105,
+   "lon": 6.23396,
+   "family": "canyon",
+   "margin_km": 8.0
+  },
+  {
+   "site": "volcanichighlands-fr-h0",
+   "lat": 45.14244,
+   "lon": 2.69328,
+   "family": "volcanic_highlands",
+   "margin_km": 8.0
+  },
+  {
+   "site": "glacial-fr-h0",
+   "lat": 45.36105,
+   "lon": 6.72877,
+   "family": "glacial",
+   "margin_km": 8.0
+  },
+  {
+   "site": "glacial-ch-h0",
+   "lat": 46.41105,
+   "lon": 9.78794,
+   "family": "glacial",
+   "margin_km": 8.0
+  },
+  {
+   "site": "granitedomes-fr-h0",
+   "lat": 42.86105,
+   "lon": 0.13272,
+   "family": "granite_domes",
+   "margin_km": 8.0
+  },
+  {
+   "site": "granitedomes-ch-h0",
+   "lat": 46.55035,
+   "lon": 8.34695,
+   "family": "granite_domes",
+   "margin_km": 8.0
+  },
+  {
+   "site": "badlands-fr-h0",
+   "lat": 44.19244,
+   "lon": 6.29733,
+   "family": "badlands",
+   "margin_km": 8.0
+  },
+  {
+   "site": "sandstonepillars-fr-h0",
+   "lat": 48.97035,
+   "lon": 7.43079,
+   "family": "sandstone_pillars",
+   "margin_km": 8.0
+  },
+  {
+   "site": "startvalley-ch-h0",
+   "lat": 46.95175,
+   "lon": 7.84805,
+   "family": "start_valley",
+   "margin_km": 8.0
+  },
+  {
+   "site": "fjords-no2-h0",
+   "lat": 60.94244,
+   "lon": 7.17454,
+   "family": "fjords",
+   "margin_km": 8.0
+  },
+  {
+   "site": "glacial-no2-h0",
+   "lat": 61.68314,
+   "lon": 6.92783,
+   "family": "glacial",
+   "margin_km": 8.0
+  },
+  {
+   "site": "shieldlakecountry-no2-h0",
+   "lat": 60.14244,
+   "lon": 7.40299,
+   "family": "shield_lake_country",
+   "margin_km": 8.0
+  },
+  {
+   "site": "volcanicislands-re2-h0",
+   "lat": -21.29825,
+   "lon": 55.74234,
+   "family": "volcanic_islands",
+   "margin_km": 8.0
+  },
+  {
+   "site": "shieldlakecountry-ca3-h0",
+   "lat": 46.26454,
+   "lon": -74.28604,
+   "family": "shield_lake_country",
+   "margin_km": 8.0
+  },
+  {
+   "site": "badlands-nz3-h0",
+   "lat": -41.49965,
+   "lon": 175.23096,
+   "family": "badlands",
+   "margin_km": 8.0
+  },
+  {
+   "site": "fjords-ca3-h0",
+   "lat": 48.24244,
+   "lon": -70.00197,
+   "family": "fjords",
+   "margin_km": 8.0
+  },
+  {
+   "site": "glacial-nz3-h0",
+   "lat": -44.28546,
+   "lon": 168.69117,
+   "family": "glacial",
+   "margin_km": 8.0
+  },
+  {
+   "site": "karstplateau-ca3-h0",
+   "lat": 45.23663,
+   "lon": -81.6713,
+   "family": "karst_plateau",
+   "margin_km": 8.0
+  },
+  {
+   "site": "karst-nz3-h0",
+   "lat": -38.17616,
+   "lon": 174.97713,
+   "family": "karst",
+   "margin_km": 8.0
+  },
+  {
+   "site": "volcanichighlands-nz3-h0",
+   "lat": -43.67616,
+   "lon": 173.01919,
+   "family": "volcanic_highlands",
+   "margin_km": 8.0
+  },
+  {
+   "site": "granitedomes-nz3-h0",
+   "lat": -40.89825,
+   "lon": 172.87674,
+   "family": "granite_domes",
+   "margin_km": 8.0
+  },
+  {
+   "site": "canyon-nz3-h0",
+   "lat": -43.57965,
+   "lon": 171.5779,
+   "family": "canyon",
+   "margin_km": 8.0
+  },
+  {
+   "site": "sandstonehills-fr4-h0",
+   "lat": 48.65175,
+   "lon": 7.18059,
+   "family": "sandstone_hills",
+   "margin_km": 8.0
+  },
+  {
+   "site": "tablemountains-fr4-h0",
+   "lat": 45.07384,
+   "lon": 5.43586,
+   "family": "table_mountains",
+   "margin_km": 8.0
+  },
+  {
+   "site": "sandsea-fr4-h0",
+   "lat": 44.10175,
+   "lon": -1.21556,
+   "family": "sand_sea",
+   "margin_km": 8.0
+  },
+  {
+   "site": "karst-ch4-h0",
+   "lat": 46.36105,
+   "lon": 7.33786,
+   "family": "karst",
+   "margin_km": 8.0
+  },
+  {
+   "site": "canyon-ch4-h0",
+   "lat": 46.80035,
+   "lon": 9.27953,
+   "family": "canyon",
+   "margin_km": 8.0
+  },
+  {
+   "site": "volcanicislands-nz4-h0",
+   "lat": -36.77965,
+   "lon": 174.85524,
+   "family": "volcanic_islands",
+   "margin_km": 8.0
+  },
+  {
+   "site": "coast-ca4-h0",
+   "lat": 46.57035,
+   "lon": -60.63539,
+   "family": "",
+   "margin_km": 8.0
+  },
+  {
+   "site": "sandstonepillars-u3h000",
+   "lat": 36.4689,
+   "lon": -121.24435,
+   "family": "sandstone_pillars",
+   "margin_km": 8.0
+  },
+  {
+   "site": "badlands-u3h000",
+   "lat": 35.35624,
+   "lon": -117.94586,
+   "family": "badlands",
+   "margin_km": 8.0
+  },
+  {
+   "site": "volcanicislands-u3h000",
+   "lat": 22.07392,
+   "lon": -159.67314,
+   "family": "volcanic_islands",
+   "margin_km": 8.0
+  },
+  {
+   "site": "karst-u3h000",
+   "lat": 18.33553,
+   "lon": -66.12127,
+   "family": "karst",
+   "margin_km": 8.0
+  },
+  {
+   "site": "sandstonehills-u3h000",
+   "lat": 39.07693,
+   "lon": -108.84445,
+   "family": "sandstone_hills",
+   "margin_km": 8.0
+  },
+  {
+   "site": "basinandrange-u3h000",
+   "lat": 38.75379,
+   "lon": -112.91095,
+   "family": "basin_and_range",
+   "margin_km": 8.0
+  },
+  {
+   "site": "sandsea-u3h000",
+   "lat": 41.91894,
+   "lon": -108.71968,
+   "family": "sand_sea",
+   "margin_km": 8.0
+  },
+  {
+   "site": "tablemountains-u3h000",
+   "lat": 33.62959,
+   "lon": -100.99271,
+   "family": "table_mountains",
+   "margin_km": 8.0
+  },
+  {
+   "site": "granitedomes-u3h000",
+   "lat": 42.64883,
+   "lon": -107.58436,
+   "family": "granite_domes",
+   "margin_km": 8.0
+  },
+  {
+   "site": "granitedomes-gb5-h0",
+   "lat": 50.51105,
+   "lon": -3.81395,
+   "family": "granite_domes",
+   "margin_km": 8.0
+  },
+  {
+   "site": "sandstonehills-gb5-h0",
+   "lat": 53.36105,
+   "lon": -1.58066,
+   "family": "sandstone_hills",
+   "margin_km": 8.0
+  },
+  {
+   "site": "sandstonepillars-gb5-h0",
+   "lat": 54.08035,
+   "lon": -1.67555,
+   "family": "sandstone_pillars",
+   "margin_km": 8.0
+  },
+  {
+   "site": "karst-gb5-h0",
+   "lat": 54.24244,
+   "lon": -2.20788,
+   "family": "karst",
+   "margin_km": 8.0
+  },
+  {
+   "site": "coast-gb5-h0",
+   "lat": 50.64105,
+   "lon": -2.14942,
+   "family": "",
+   "margin_km": 8.0
+  },
+  {
+   "site": "glacial-gb5-h0",
+   "lat": 54.58314,
+   "lon": -2.98611,
+   "family": "glacial",
+   "margin_km": 8.0
+  },
+  {
+   "site": "canyon-gb5-h0",
+   "lat": 51.29035,
+   "lon": -2.74768,
+   "family": "canyon",
+   "margin_km": 8.0
+  }
+ ]
+}
