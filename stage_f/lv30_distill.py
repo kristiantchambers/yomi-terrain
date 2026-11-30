@@ -107,14 +107,14 @@ def main():
     ap.add_argument("--disc-lr", type=float, default=2e-4)
     ap.add_argument("--gan-w", type=float, default=0.008)
     ap.add_argument("--demgrad-w", type=float, default=0.0)
-    ap.add_argument("--sharp-w", type=float, default=0.08, help="Slope-masked (>=15 deg, deficit_mult=1.5) 1-pixel edge/crest sharpness weight on real paired LiDAR")
-    ap.add_argument("--syn-sharp-w", type=float, default=0.05, help="Shift-invariant slope-masked (>=15 deg, deficit_mult=1.5) 1-px sharpness weight strictly on on-policy synthetic G2 LiDAR rows")
-    ap.add_argument("--flat-w", type=float, default=0.20, help="Disjoint dual-bucket (<2.5 deg + 2.5-7.5 deg, local 8x8 + global) flat 1-px Laplacian quietness weight (paired + unpaired G2 synthetic)")
+    ap.add_argument("--sharp-w", type=float, default=0.09, help="Slope-masked (>=16 deg, deficit_mult=1.5) 1-pixel edge/crest sharpness weight on real paired LiDAR")
+    ap.add_argument("--syn-sharp-w", type=float, default=0.06, help="Shift-invariant slope-masked (>=16 deg, deficit_mult=1.5) 1-px sharpness weight strictly on on-policy synthetic G2 LiDAR rows")
+    ap.add_argument("--flat-w", type=float, default=0.22, help="Disjoint dual-bucket (<2.5 deg + 2.5-7.5 deg, local 8x8 + global) flat 1-px Laplacian quietness weight (paired + unpaired G2 synthetic)")
     ap.add_argument("--blur-prob", type=float, default=0.12, help="Coarse s240 degradation probability on real rows (overrides stale teacher meta blur_prob)")
     ap.add_argument("--scarce-share", type=float, default=0.25, help="Equal sub-family scarce cliffs/karst share (sandstone_pillars/karst_plateau/karst)")
     ap.add_argument("--anchor-w", type=float, default=0.002)
     ap.add_argument("--huber-c", type=float, default=0.03)
-    ap.add_argument("--student-steps", type=int, choices=(1, 2), default=2)
+    ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
     ap.add_argument("--mid-sigma", type=float, default=1.2)
     ap.add_argument("--also-eval-2step", action="store_true", help="Also run & save 2-step exam alongside 1-step")
     ap.add_argument("--g2-onpolicy-ckpt", default="", help="Optional frozen G2 checkpoint (1/2-step student OR baked multi-step teacher) for unpaired Phase B")
@@ -599,7 +599,7 @@ def main():
             h_real_p = h_real_clean[lid_paired]
             if a.sharp_w > 0:
                 loss_sharp = OP.pixel_sharpness_loss(
-                    h_gen_p, h_real_p, scale_ref=0.25, deficit_mult=1.5, dx=dx_m, min_deg=15.0, unpaired=False,
+                    h_gen_p, h_real_p, scale_ref=0.25, deficit_mult=1.5, dx=dx_m, min_deg=16.0, unpaired=False,
                 )
             if a.flat_w > 0:
                 loss_flat = (
@@ -612,7 +612,7 @@ def main():
             syn_frac = lid_syn.float().mean()
             if a.syn_sharp_w > 0:
                 loss_syn_sharp = syn_frac * OP.pixel_sharpness_loss(
-                    h_gen_s, h_real_clean[lid_syn], scale_ref=0.25, deficit_mult=1.5, dx=dx_m, min_deg=15.0, unpaired=True,
+                    h_gen_s, h_real_clean[lid_syn], scale_ref=0.25, deficit_mult=1.5, dx=dx_m, min_deg=16.0, unpaired=True,
                 )
             if a.flat_w > 0:
                 loss_flat = loss_flat + syn_frac * (
