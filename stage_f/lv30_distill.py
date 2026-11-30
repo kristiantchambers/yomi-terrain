@@ -129,6 +129,7 @@ def main():
     ap.add_argument("--speed", default="compile", choices=("eager", "cudnn", "cl", "compile", "compile_cl"))
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--init-ect", default="", help="Optional clean Phase A student-ect.pt to start fresh Phase B (fresh fake_net=teacher, fresh disc_head, d_warmed=False)")
     ap.add_argument("--push", default="")
     ap.add_argument("--minutes", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=11)
@@ -260,6 +261,16 @@ def main():
         for pg in opt_disc.param_groups:
             pg["lr"] = a.disc_lr
         print(f"resumed: ect={ect_done}/{a.ect_steps} dmd={dmd_done}/{a.dmd_steps} d_warmed={d_warmed} best={best_score} lrs=({a.lr:.1e},{a.fake_lr:.1e},{a.disc_lr:.1e})", flush=True)
+    elif a.init_ect and Path(a.init_ect).is_file():
+        ect_sd = load_weights(a.init_ect)
+        student.load_state_dict(ect_sd)
+        target_ema.load_state_dict(ect_sd)
+        anchor_net.load_state_dict(ect_sd)
+        eval_ema.net.load_state_dict(ect_sd)
+        set_requires_grad(target_ema, False)
+        set_requires_grad(anchor_net, False)
+        ect_done = int(a.ect_steps)
+        print(f"initialized clean Phase B from ECT: {a.init_ect} (ect={ect_done}, dmd=0, d_warmed=False)", flush=True)
 
     student, run_s = cuda_speed(student, a.speed)
     teacher, run_t = cuda_speed(teacher, a.speed)
