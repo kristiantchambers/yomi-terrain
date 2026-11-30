@@ -316,11 +316,15 @@ def _reflect_pad_any(x4: torch.Tensor, pad: int) -> torch.Tensor:
 @torch.no_grad()
 def synthesize_g2_s240_gpu(g2_net, g2_meta: dict, g2_scale: dict, s240: torch.Tensor,
                            gen: torch.Generator, amp: bool = True,
-                           steps: int = 0, guide: float = 1.0, guide_net=None) -> torch.Tensor:
-    """Coarsen s240 [B, 64, 64] @ 240 m -> 16x16 @ 960 m -> reflect-pad 80x80 -> G2 (1/2-step or multi-step baked teacher) -> center crop [64, 64]."""
+                           steps: int = 0, guide: float = 1.0, guide_net=None,
+                           fam_oh: torch.Tensor | None = None,
+                           use_drain: bool = True) -> torch.Tensor:
+    """Coarsen s240 [B, 64, 64] @ 240 m -> 16x16 @ 960 m -> reflect-pad 80x80 -> G2 (1/2-step or multi-step baked teacher) -> center crop [64, 64].
+    Passes real D8 960 m drainage (`use_drain=True`) and 19-family one-hot+told conditioning (`fam_oh` [B, 20]) when provided."""
     sg_dir = str(REPO / "stage_g")
     if sg_dir not in sys.path:
         sys.path.insert(0, sg_dir)
+    from concurrent.futures import ThreadPoolExecutor
     import geometry as G
     import g2_net as N2
 
@@ -338,18 +342,32 @@ def synthesize_g2_s240_gpu(g2_net, g2_meta: dict, g2_scale: dict, s240: torch.Te
         F.interpolate(sea_80, scale_factor=G.COARSE_FACTOR, mode="bilinear", align_corners=False), 1.5
     )[:, 0].clamp(0.0, 1.0)
     zeros = torch.zeros_like(sk_pad)
+    if use_drain:
+        c80_np = c960_80.detach().cpu().numpy()
+        if B > 1:
+            with ThreadPoolExecutor(max_workers=min(B, 8)) as ex:
+                dr80_np = np.stack(list(ex.map(G.log_area960, [c80_np[j] for j in range(B)])), axis=0)
+        else:
+            dr80_np = G.log_area960(c80_np[0])[None]
+        dr80_t = torch.from_numpy(dr80_np).to(dev, non_blocking=True)
+        dr_pad = F.interpolate(dr80_t[:, None], scale_factor=G.COARSE_FACTOR, mode="bilinear", align_corners=False)[:, 0]
+        keep_dr = 1.0
+    else:
+        dr_pad = zeros
+        keep_dr = 0.0
     cin = int(g2_meta.get("spatial_in", G.SPATIAL_IN))
     if cin == 10:
         csp_pad = G.build_cond_sp_t(
-            sk_pad, hp_pad, sc_pad, zeros, oc_pad,
-            blur_s=0.0, keep_hp=1.0, keep_dr=0.0, keep_all=1.0,
+            sk_pad, hp_pad, sc_pad, dr_pad, oc_pad,
+            blur_s=0.0, keep_hp=1.0, keep_dr=keep_dr, keep_all=1.0,
             lake_mask=zeros, keep_lake=0.0,
         )
     else:
         u_plan = torch.arcsinh(sk_pad / G.H0) / 3.0
         plan_hp = (hp_pad / G.HP_DIV).clamp(-30.0, 30.0)
         log_sc = (torch.log(sc_pad.clamp(min=1e-4)) / 3.0).clamp(-4.0, 4.0)
-        csp_pad = torch.stack([u_plan, plan_hp, log_sc, zeros, zeros, zeros, oc_pad], dim=1)
+        kd_plane = torch.full_like(sk_pad, keep_dr)
+        csp_pad = torch.stack([u_plan, plan_hp, log_sc, dr_pad * keep_dr, kd_plane, zeros, oc_pad], dim=1)
 
     sl = slice(G.PAD_MARGIN, G.PAD_MARGIN + G.WIN)
     csp = csp_pad[:, :, sl, sl].contiguous()
@@ -360,6 +378,8 @@ def synthesize_g2_s240_gpu(g2_net, g2_meta: dict, g2_scale: dict, s240: torch.Te
         # G2 v2/v3: source_is_lidar=1.0, source_told=1.0 (sharp bare-earth LiDAR target style)
         cv[:, 0] = 1.0
         cv[:, 1] = 1.0
+    if fam_oh is not None and cv.shape[1] >= 22:
+        cv[:, 2:22] = fam_oh.to(dev, dtype=torch.float32)
 
     z = torch.randn((B, 1, G.WIN, G.WIN), generator=gen).to(dev, non_blocking=True)
     n_steps = int(steps) if int(steps) > 0 else int(g2_meta.get("student_steps", 1))
@@ -436,9 +456,12 @@ def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
     c240_12 = F.avg_pool2d((c30 - c30_m)[:, None].float(), 8, 8)[:, 0]             # [B, 12, 12] @ 240 m
     s240_64 = _reflect_pad_any(c240_12[:, None], 26)[:, 0]                         # [B, 64, 64] @ 240 m
     sk512 = I30.up240_t(s240_64)
-    hp512 = sk512 - I30.gauss_t(sk512, I30.HP_CELLS)
+    hp_c = float(lv30_meta.get("hp_cells", I30.HP_CELLS))
+    bd_c = float(lv30_meta.get("band_cells", I30.BAND_CELLS))
+    sf_c = float(lv30_meta.get("s_floor", I30.S_FLOOR))
+    hp512 = sk512 - I30.gauss_t(sk512, hp_c)
     sc512 = float(lv30_meta["a0"]) * torch.sqrt(
-        I30.gauss_t(hp512 ** 2, I30.BAND_CELLS).clamp(min=I30.S_FLOOR ** 2)
+        I30.gauss_t(hp512 ** 2, bd_c).clamp(min=sf_c ** 2)
     ) ** float(lv30_meta["beta"])
     sl = slice(I30.I0, I30.I0 + I30.WIN)
     sk_w, hp_w, sc_w = sk512[:, sl, sl], hp512[:, sl, sl], sc512[:, sl, sl]
