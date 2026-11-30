@@ -105,8 +105,8 @@ def _laplacian(x: torch.Tensor, sl: slice = slice(8, -8)) -> torch.Tensor:
     return (p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2] + p[:, 1:-1, 2:] - 4.0 * x)[:, sl, sl]
 
 
-def _macro_slope2(h: torch.Tensor, dx: float) -> torch.Tensor:
-    hs = _gauss_2d(h, 4.0)
+def _macro_slope2(h: torch.Tensor, dx: float, sigma: float = 4.0) -> torch.Tensor:
+    hs = _gauss_2d(h, float(sigma))
     ps = F.pad(hs[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
     gx = 0.5 * (ps[:, 1:-1, 2:] - ps[:, 1:-1, :-2]) / float(dx)
     gy = 0.5 * (ps[:, 2:, 1:-1] - ps[:, :-2, 1:-1]) / float(dx)
@@ -117,10 +117,12 @@ def pixel_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
                          scale_ref: float | torch.Tensor = 1.0,
                          deficit_mult: float = 1.8,
                          dx: float = 0.0, min_deg: float = 0.0,
-                         unpaired: bool = False) -> torch.Tensor:
+                         unpaired: bool = False,
+                         overshoot_mult: float = 1.0,
+                         slope_sigma: float = 4.0) -> torch.Tensor:
     """Scale-invariant 1-pixel edge, fine-octave, and sharp crest-peak matching (unpaired-safe!).
     When `min_deg > 0`, restricts sharpness strictly to macro slopes >= `min_deg` (using `dx` m pixel
-    spacing) so flat ground stays solely under `flat_quietness_loss`."""
+    spacing smoothed at `slope_sigma` cells) so flat ground stays solely under `flat_quietness_loss`."""
     hg = h_gen.float()
     hr = h_real.float().detach()
     B = hg.shape[0]
@@ -140,10 +142,10 @@ def pixel_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
             raise ValueError(f"dx must be > 0 when min_deg > 0 (got dx={dx})")
         with torch.no_grad():
             tan_min2 = math.tan(math.radians(float(min_deg))) ** 2
-            st_r = (_macro_slope2(hr, dx)[:, sl, sl] >= tan_min2).float()
+            st_r = (_macro_slope2(hr, dx, sigma=slope_sigma)[:, sl, sl] >= tan_min2).float()
             cnt_r = st_r.sum(dim=(1, 2))
             if unpaired:
-                st_g = (_macro_slope2(hg.detach(), dx)[:, sl, sl] >= tan_min2).float()
+                st_g = (_macro_slope2(hg.detach(), dx, sigma=slope_sigma)[:, sl, sl] >= tan_min2).float()
                 cnt_g = st_g.sum(dim=(1, 2))
                 valid = (cnt_r >= 128.0) & (cnt_g >= 128.0)
             else:
@@ -173,7 +175,7 @@ def pixel_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
 
     def _asym_log(g_val, r_val):
         d = torch.log(g_val + eps) - torch.log(r_val + eps)
-        err = torch.where(d < 0.0, float(deficit_mult) * (-d), d)
+        err = torch.where(d < 0.0, float(deficit_mult) * (-d), float(overshoot_mult) * d)
         return (err * v).sum() / denom
 
     return 0.35 * _asym_log(s1_g, s1_r) + 0.40 * _asym_log(sl_g, sl_r) + 0.25 * _asym_log(c4_g, c4_r)

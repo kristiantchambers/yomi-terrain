@@ -599,12 +599,13 @@ def main():
             h_real_p = h_real_clean[lid_paired]
             if a.sharp_w > 0:
                 loss_sharp = OP.pixel_sharpness_loss(
-                    h_gen_p, h_real_p, scale_ref=0.25, deficit_mult=1.5, dx=dx_m, min_deg=16.0, unpaired=False,
+                    h_gen_p, h_real_p, scale_ref=0.25, deficit_mult=1.5, overshoot_mult=1.5,
+                    dx=dx_m, min_deg=10.0, slope_sigma=2.0, unpaired=False,
                 )
             if a.flat_w > 0:
                 loss_flat = (
                     OP.flat_quietness_loss(h_gen_p, h_real_p, dx=dx_m, min_deg=0.0, max_deg=2.5, eps=0.03, unpaired=False, overshoot_mult=1.8, local_w=0.5)
-                    + OP.flat_quietness_loss(h_gen_p, h_real_p, dx=dx_m, min_deg=2.5, max_deg=7.5, eps=0.03, unpaired=False, overshoot_mult=1.8, local_w=0.5)
+                    + OP.flat_quietness_loss(h_gen_p, h_real_p, dx=dx_m, min_deg=2.5, max_deg=5.0, eps=0.03, unpaired=False, overshoot_mult=1.8, local_w=0.5)
                 )
         lid_syn = (is_lid > 0.5) & is_syn
         if int(lid_syn.sum()) >= 2 and (a.syn_sharp_w > 0 or a.flat_w > 0):
@@ -612,12 +613,13 @@ def main():
             syn_frac = lid_syn.float().mean()
             if a.syn_sharp_w > 0:
                 loss_syn_sharp = syn_frac * OP.pixel_sharpness_loss(
-                    h_gen_s, h_real_clean[lid_syn], scale_ref=0.25, deficit_mult=1.5, dx=dx_m, min_deg=16.0, unpaired=True,
+                    h_gen_s, h_real_clean[lid_syn], scale_ref=0.25, deficit_mult=1.5, overshoot_mult=1.5,
+                    dx=dx_m, min_deg=10.0, slope_sigma=2.0, unpaired=True,
                 )
             if a.flat_w > 0:
                 loss_flat = loss_flat + syn_frac * (
                     OP.flat_quietness_loss(h_gen_s, h_real_clean[lid_syn], dx=dx_m, min_deg=0.0, max_deg=2.5, eps=0.03, unpaired=True, overshoot_mult=1.8, local_w=0.5)
-                    + OP.flat_quietness_loss(h_gen_s, h_real_clean[lid_syn], dx=dx_m, min_deg=2.5, max_deg=7.5, eps=0.03, unpaired=True, overshoot_mult=1.8, local_w=0.5)
+                    + OP.flat_quietness_loss(h_gen_s, h_real_clean[lid_syn], dx=dx_m, min_deg=2.5, max_deg=5.0, eps=0.03, unpaired=True, overshoot_mult=1.8, local_w=0.5)
                 )
 
         # 2d) Matched-step anchor against Phase A geometry
