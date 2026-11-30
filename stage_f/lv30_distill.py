@@ -106,13 +106,13 @@ def main():
     ap.add_argument("--fake-lr", type=float, default=2e-4)
     ap.add_argument("--disc-lr", type=float, default=2e-4)
     ap.add_argument("--gan-w", type=float, default=0.02)
-    ap.add_argument("--demgrad-w", type=float, default=0.02)
-    ap.add_argument("--sharp-w", type=float, default=0.08, help="Symmetric 1-pixel edge/crest sharpness weight on real paired LiDAR")
-    ap.add_argument("--syn-sharp-w", type=float, default=0.05, help="Shift-invariant symmetric (deficit_mult=1.0) 1-px sharpness weight strictly on on-policy synthetic G2 LiDAR rows")
-    ap.add_argument("--flat-w", type=float, default=0.06, help="Strictly <3 deg macro-slope masked paired flat 1-px Laplacian quietness weight on real LiDAR")
+    ap.add_argument("--demgrad-w", type=float, default=0.0)
+    ap.add_argument("--sharp-w", type=float, default=0.10, help="1-pixel edge/crest sharpness weight (deficit_mult=1.15) on real paired LiDAR")
+    ap.add_argument("--syn-sharp-w", type=float, default=0.08, help="Shift-invariant symmetric (deficit_mult=1.0) 1-px sharpness weight strictly on on-policy synthetic G2 LiDAR rows")
+    ap.add_argument("--flat-w", type=float, default=0.20, help="Strictly <6 deg macro-slope masked flat 1-px Laplacian quietness weight (paired + unpaired G2 synthetic)")
     ap.add_argument("--blur-prob", type=float, default=0.12, help="Coarse s240 degradation probability on real rows (overrides stale teacher meta blur_prob)")
     ap.add_argument("--scarce-share", type=float, default=0.15, help="Equal sub-family scarce cliffs/karst share (sandstone_pillars/karst_plateau/karst)")
-    ap.add_argument("--anchor-w", type=float, default=0.05)
+    ap.add_argument("--anchor-w", type=float, default=0.01)
     ap.add_argument("--huber-c", type=float, default=0.03)
     ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
     ap.add_argument("--mid-sigma", type=float, default=1.8)
@@ -569,12 +569,13 @@ def main():
             lg_list = disc_head([f.float() for f in feats_g])
             loss_gan = sum(-lg.mean() for lg in lg_list) / len(lg_list)
 
-        # 2c) Optional DemGrad + symmetric 1-px sharpness (scale_ref=0.25 -> eps=0.0375m!) + <3 deg paired flat quietness
+        # 2c) Optional DemGrad + 1-px sharpness (scale_ref=0.25) + <6 deg flat quietness (paired + unpaired synthetic)
         loss_dem = torch.zeros((), device=dev)
         loss_sharp = torch.zeros((), device=dev)
         loss_syn_sharp = torch.zeros((), device=dev)
         loss_flat = torch.zeros((), device=dev)
         lid_any = (is_lid > 0.5)
+        dx_m = float(meta.get("dx", I.DX))
         if int(lid_any.sum()) >= 2 and a.demgrad_w > 0:
             h_gen_l = _decode_rel_h30(x_gen[lid_any], cond_sp[lid_any], meta)
             with torch.no_grad():
@@ -585,14 +586,23 @@ def main():
             h_gen_p = _decode_rel_h30(x_gen[lid_paired], cond_sp[lid_paired], meta)
             h_real_p = h_real_clean[lid_paired]
             if a.sharp_w > 0:
-                loss_sharp = OP.pixel_sharpness_loss(h_gen_p, h_real_p, scale_ref=0.25, deficit_mult=1.0)
+                loss_sharp = OP.pixel_sharpness_loss(h_gen_p, h_real_p, scale_ref=0.25, deficit_mult=1.15)
             if a.flat_w > 0:
-                loss_flat = OP.flat_quietness_loss(h_gen_p, h_real_p, dx=float(meta.get("dx", I.DX)), max_deg=3.0, eps=0.03)
+                loss_flat = OP.flat_quietness_loss(
+                    h_gen_p, h_real_p, dx=dx_m, max_deg=6.0, eps=0.03, unpaired=False, overshoot_mult=1.5,
+                )
         lid_syn = (is_lid > 0.5) & is_syn
-        if int(lid_syn.sum()) >= 2 and a.syn_sharp_w > 0:
+        if int(lid_syn.sum()) >= 2 and (a.syn_sharp_w > 0 or a.flat_w > 0):
             h_gen_s = _decode_rel_h30(x_gen[lid_syn], cond_sp[lid_syn], meta)
             syn_frac = lid_syn.float().mean()
-            loss_syn_sharp = syn_frac * OP.pixel_sharpness_loss(h_gen_s, h_real_clean[lid_syn], scale_ref=0.25, deficit_mult=1.0)
+            if a.syn_sharp_w > 0:
+                loss_syn_sharp = syn_frac * OP.pixel_sharpness_loss(
+                    h_gen_s, h_real_clean[lid_syn], scale_ref=0.25, deficit_mult=1.0,
+                )
+            if a.flat_w > 0:
+                loss_flat = loss_flat + syn_frac * OP.flat_quietness_loss(
+                    h_gen_s, h_real_clean[lid_syn], dx=dx_m, max_deg=6.0, eps=0.03, unpaired=True, overshoot_mult=1.5,
+                )
 
         # 2d) Matched-step anchor against Phase A geometry
         nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0

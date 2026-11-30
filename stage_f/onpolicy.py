@@ -141,23 +141,35 @@ def pixel_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
 
 
 def flat_quietness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
-                        dx: float = 30.0, max_deg: float = 3.0, eps: float = 0.03) -> torch.Tensor:
-    """Strictly <max_deg macro-slope masked paired 1-pixel Laplacian RMS matching (zero cliff dulling).
-    Isolates truly flat mesa tops, valley floors, and smooth volcanic aprons via sigma=4 real slope."""
+                        dx: float = 30.0, max_deg: float = 3.0, eps: float = 0.03,
+                        unpaired: bool = False, overshoot_mult: float = 1.0) -> torch.Tensor:
+    """Strictly <max_deg macro-slope masked 1-pixel Laplacian RMS matching (zero cliff dulling).
+    When `unpaired=True`, computes `<max_deg` flat masks independently on `h_gen` and `h_real` so shifted
+    synthetic coarse rollouts (e.g. G2->30m) stay immune to spatial phase shifts. `overshoot_mult > 1`
+    penalizes noisy chatter (`rms_g > rms_r`) more heavily than slight smoothing."""
     hg = h_gen.float()
     hr = h_real.float().detach()
     B = hg.shape[0]
     sl = slice(8, -8)
 
     with torch.no_grad():
-        hs = _gauss_2d(hr, 4.0)
-        ps = F.pad(hs[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
-        gx = 0.5 * (ps[:, 1:-1, 2:] - ps[:, 1:-1, :-2]) / float(dx)
-        gy = 0.5 * (ps[:, 2:, 1:-1] - ps[:, :-2, 1:-1]) / float(dx)
         tan_max = math.tan(math.radians(float(max_deg)))
-        fl = ((gx * gx + gy * gy) < (tan_max * tan_max))[:, sl, sl].float()
-        cnt = fl.sum(dim=(1, 2))
-        valid = cnt >= 128.0
+
+        def _flat_mask(h):
+            hs = _gauss_2d(h, 4.0)
+            ps = F.pad(hs[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+            gx = 0.5 * (ps[:, 1:-1, 2:] - ps[:, 1:-1, :-2]) / float(dx)
+            gy = 0.5 * (ps[:, 2:, 1:-1] - ps[:, :-2, 1:-1]) / float(dx)
+            fl = ((gx * gx + gy * gy) < (tan_max * tan_max))[:, sl, sl].float()
+            return fl, fl.sum(dim=(1, 2))
+
+        fl_r, cnt_r = _flat_mask(hr)
+        if unpaired:
+            fl_g, cnt_g = _flat_mask(hg.detach())
+            valid = (cnt_r >= 128.0) & (cnt_g >= 128.0)
+        else:
+            fl_g, cnt_g = fl_r, cnt_r
+            valid = cnt_r >= 128.0
 
     if not bool(valid.any()):
         return torch.zeros((), device=hg.device, dtype=torch.float32)
@@ -168,11 +180,11 @@ def flat_quietness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
 
     lg = _lap(hg)
     lr = _lap(hr)
-    denom = cnt.clamp(min=1.0)
-    rms_g = torch.sqrt((lg * lg * fl).sum(dim=(1, 2)) / denom + 1e-8)
-    rms_r = torch.sqrt((lr * lr * fl).sum(dim=(1, 2)) / denom + 1e-8)
-    diff = (torch.log(rms_g + float(eps)) - torch.log(rms_r + float(eps))).abs()
-    return (diff * valid.float()).sum() / float(B)
+    rms_g = torch.sqrt((lg * lg * fl_g).sum(dim=(1, 2)) / cnt_g.clamp(min=1.0) + 1e-8)
+    rms_r = torch.sqrt((lr * lr * fl_r).sum(dim=(1, 2)) / cnt_r.clamp(min=1.0) + 1e-8)
+    d = torch.log(rms_g + float(eps)) - torch.log(rms_r + float(eps))
+    err = torch.where(d > 0.0, float(overshoot_mult) * d, -d)
+    return (err * valid.float()).sum() / float(B)
 
 
 def r3gan_d_loss(disc_fn, feats_r: torch.Tensor, feats_f: torch.Tensor,
