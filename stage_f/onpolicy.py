@@ -99,43 +99,81 @@ class DemGradDiscHead(nn.Module):
         return [self.head_px(h_px), self.head_fine(h_fine), self.head_coarse(h_coarse)]
 
 
+def _laplacian(x: torch.Tensor, sl: slice = slice(8, -8)) -> torch.Tensor:
+    p = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+    return (p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2] + p[:, 1:-1, 2:] - 4.0 * x)[:, sl, sl]
+
+
+def _macro_slope2(h: torch.Tensor, dx: float) -> torch.Tensor:
+    hs = _gauss_2d(h, 4.0)
+    ps = F.pad(hs[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+    gx = 0.5 * (ps[:, 1:-1, 2:] - ps[:, 1:-1, :-2]) / float(dx)
+    gy = 0.5 * (ps[:, 2:, 1:-1] - ps[:, :-2, 1:-1]) / float(dx)
+    return gx * gx + gy * gy
+
+
 def pixel_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
                          scale_ref: float | torch.Tensor = 1.0,
-                         deficit_mult: float = 1.8) -> torch.Tensor:
+                         deficit_mult: float = 1.8,
+                         dx: float = 0.0, min_deg: float = 0.0,
+                         unpaired: bool = False) -> torch.Tensor:
     """Scale-invariant 1-pixel edge, fine-octave, and sharp crest-peak matching (unpaired-safe!).
-    Asymmetrically penalizes softening below real LiDAR (`deficit_mult=1.8`) so 1-step & 2-pass rollouts
-    preserve >=98% of real 1-pixel rock grit and cliff-lip sharpness without phase-locking to truth."""
+    When `min_deg > 0`, restricts sharpness strictly to macro slopes >= `min_deg` (using `dx` m pixel
+    spacing) so flat ground stays solely under `flat_quietness_loss`."""
     hg = h_gen.float()
     hr = h_real.float().detach()
+    B = hg.shape[0]
     if torch.is_tensor(scale_ref):
         eps = scale_ref.float().view(-1).clamp(min=0.02) * 0.15
     else:
         eps = max(float(scale_ref), 0.02) * 0.15
 
     sl = slice(8, -8)
-    # 1) Finest 1-2 px octave (sigma=1.0)
     f1_g = (hg - _gauss_2d(hg, 1.0))[:, sl, sl]
     f1_r = (hr - _gauss_2d(hr, 1.0))[:, sl, sl]
-    s1_g = torch.sqrt((f1_g * f1_g).mean(dim=(1, 2)) + 1e-8)
-    s1_r = torch.sqrt((f1_r * f1_r).mean(dim=(1, 2)) + 1e-8)
+    lg = _laplacian(hg, sl)
+    lr = _laplacian(hr, sl)
 
-    # 2) Discrete 1-pixel Laplacian RMS (razor edges & rock grit)
-    def _lap(x):
-        p = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
-        return (p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2] + p[:, 1:-1, 2:] - 4.0 * x)[:, sl, sl]
+    if float(min_deg) > 0.0:
+        if float(dx) <= 0.0:
+            raise ValueError(f"dx must be > 0 when min_deg > 0 (got dx={dx})")
+        with torch.no_grad():
+            tan_min2 = math.tan(math.radians(float(min_deg))) ** 2
+            st_r = (_macro_slope2(hr, dx)[:, sl, sl] >= tan_min2).float()
+            cnt_r = st_r.sum(dim=(1, 2))
+            if unpaired:
+                st_g = (_macro_slope2(hg.detach(), dx)[:, sl, sl] >= tan_min2).float()
+                cnt_g = st_g.sum(dim=(1, 2))
+                valid = (cnt_r >= 128.0) & (cnt_g >= 128.0)
+            else:
+                st_g, cnt_g = st_r, cnt_r
+                valid = cnt_r >= 128.0
+        if not bool(valid.any()):
+            return torch.zeros((), device=hg.device, dtype=torch.float32)
+        dg = cnt_g.clamp(min=1.0)
+        dr = cnt_r.clamp(min=1.0)
+        s1_g = torch.sqrt((f1_g * f1_g * st_g).sum(dim=(1, 2)) / dg + 1e-8)
+        s1_r = torch.sqrt((f1_r * f1_r * st_r).sum(dim=(1, 2)) / dr + 1e-8)
+        sl_g = torch.sqrt((lg * lg * st_g).sum(dim=(1, 2)) / dg + 1e-8)
+        sl_r = torch.sqrt((lr * lr * st_r).sum(dim=(1, 2)) / dr + 1e-8)
+        c4_g = ((lg.abs().pow(4) * st_g).sum(dim=(1, 2)) / dg + 1e-10).pow(0.25)
+        c4_r = ((lr.abs().pow(4) * st_r).sum(dim=(1, 2)) / dr + 1e-10).pow(0.25)
+        v = valid.float()
+    else:
+        s1_g = torch.sqrt((f1_g * f1_g).mean(dim=(1, 2)) + 1e-8)
+        s1_r = torch.sqrt((f1_r * f1_r).mean(dim=(1, 2)) + 1e-8)
+        sl_g = torch.sqrt((lg * lg).mean(dim=(1, 2)) + 1e-8)
+        sl_r = torch.sqrt((lr * lr).mean(dim=(1, 2)) + 1e-8)
+        c4_g = (lg.abs().pow(4).mean(dim=(1, 2)) + 1e-10).pow(0.25)
+        c4_r = (lr.abs().pow(4).mean(dim=(1, 2)) + 1e-10).pow(0.25)
+        v = torch.ones((B,), device=hg.device, dtype=torch.float32)
 
-    lg = _lap(hg)
-    lr = _lap(hr)
-    sl_g = torch.sqrt((lg * lg).mean(dim=(1, 2)) + 1e-8)
-    sl_r = torch.sqrt((lr * lr).mean(dim=(1, 2)) + 1e-8)
-
-    # 3) Sharp crest peaks (L4 norm of |laplacian|, smooth differentiable proxy for p98 crest peaks)
-    c4_g = (lg.abs().pow(4).mean(dim=(1, 2)) + 1e-10).pow(0.25)
-    c4_r = (lr.abs().pow(4).mean(dim=(1, 2)) + 1e-10).pow(0.25)
+    denom = v.sum().clamp(min=1.0)
 
     def _asym_log(g_val, r_val):
         d = torch.log(g_val + eps) - torch.log(r_val + eps)
-        return torch.where(d < 0.0, float(deficit_mult) * (-d), d).mean()
+        err = torch.where(d < 0.0, float(deficit_mult) * (-d), d)
+        return (err * v).sum() / denom
 
     return 0.35 * _asym_log(s1_g, s1_r) + 0.40 * _asym_log(sl_g, sl_r) + 0.25 * _asym_log(c4_g, c4_r)
 
@@ -143,14 +181,12 @@ def pixel_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
 def flat_quietness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
                         dx: float = 30.0, max_deg: float = 3.0, eps: float = 0.03,
                         unpaired: bool = False, overshoot_mult: float = 1.0,
-                        min_deg: float = 0.0) -> torch.Tensor:
+                        min_deg: float = 0.0, local_w: float = 0.5) -> torch.Tensor:
     """Strictly [min_deg, max_deg) macro-slope masked 1-pixel Laplacian RMS matching (zero cliff dulling).
-    When `unpaired=True`, computes [min_deg, max_deg) masks independently on `h_gen` and `h_real` so shifted
-    synthetic coarse rollouts (e.g. G2->30m) stay immune to spatial phase shifts. `overshoot_mult > 1`
-    penalizes noisy chatter (`rms_g > rms_r`) more heavily than slight smoothing."""
+    Normalizes by valid flat tile count (`valid.sum()`) and adds an 8x8-block localized hotspot term
+    (`local_w`) so noisy flat pockets cannot hide inside tile-wide averages."""
     hg = h_gen.float()
     hr = h_real.float().detach()
-    B = hg.shape[0]
     sl = slice(8, -8)
 
     with torch.no_grad():
@@ -158,11 +194,7 @@ def flat_quietness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
         tan_min2 = math.tan(math.radians(float(min_deg))) ** 2 if float(min_deg) > 0.0 else 0.0
 
         def _flat_mask(h):
-            hs = _gauss_2d(h, 4.0)
-            ps = F.pad(hs[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
-            gx = 0.5 * (ps[:, 1:-1, 2:] - ps[:, 1:-1, :-2]) / float(dx)
-            gy = 0.5 * (ps[:, 2:, 1:-1] - ps[:, :-2, 1:-1]) / float(dx)
-            sl2 = gx * gx + gy * gy
+            sl2 = _macro_slope2(h, dx)
             if tan_min2 > 0.0:
                 fl = ((sl2 >= tan_min2) & (sl2 < tan_max2))[:, sl, sl].float()
             else:
@@ -180,17 +212,49 @@ def flat_quietness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
     if not bool(valid.any()):
         return torch.zeros((), device=hg.device, dtype=torch.float32)
 
-    def _lap(x):
-        p = F.pad(x[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
-        return (p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2] + p[:, 1:-1, 2:] - 4.0 * x)[:, sl, sl]
-
-    lg = _lap(hg)
-    lr = _lap(hr)
+    lg = _laplacian(hg, sl)
+    lr = _laplacian(hr, sl)
     rms_g = torch.sqrt((lg * lg * fl_g).sum(dim=(1, 2)) / cnt_g.clamp(min=1.0) + 1e-8)
     rms_r = torch.sqrt((lr * lr * fl_r).sum(dim=(1, 2)) / cnt_r.clamp(min=1.0) + 1e-8)
     d = torch.log(rms_g + float(eps)) - torch.log(rms_r + float(eps))
     err = torch.where(d > 0.0, float(overshoot_mult) * d, -d)
-    return (err * valid.float()).sum() / float(B)
+    v = valid.float()
+    loss_glob = (err * v).sum() / v.sum().clamp(min=1.0)
+
+    if float(local_w) <= 0.0:
+        return loss_glob
+
+    blk_cov_g = F.avg_pool2d(fl_g[:, None], 8, 8)[:, 0]
+    blk_cov_r = F.avg_pool2d(fl_r[:, None], 8, 8)[:, 0]
+    blk_rms_g = torch.sqrt(F.avg_pool2d((lg * lg * fl_g)[:, None], 8, 8)[:, 0] / blk_cov_g.clamp(min=1e-4) + 1e-8)
+    blk_rms_r = torch.sqrt(F.avg_pool2d((lr * lr * fl_r)[:, None], 8, 8)[:, 0] / blk_cov_r.clamp(min=1e-4) + 1e-8)
+
+    loss_loc = torch.zeros((), device=hg.device, dtype=torch.float32)
+    if unpaired:
+        bm_g = (blk_cov_g >= 0.5).float()
+        bm_r = (blk_cov_r >= 0.5).float()
+        bc_g = bm_g.sum(dim=(1, 2))
+        bc_r = bm_r.sum(dim=(1, 2))
+        bvalid = valid & (bc_g >= 2.0) & (bc_r >= 2.0)
+        if bool(bvalid.any()):
+            hot_g = ((blk_rms_g.pow(4) * bm_g).sum(dim=(1, 2)) / bc_g.clamp(min=1.0) + 1e-10).pow(0.25)
+            hot_r = ((blk_rms_r.pow(4) * bm_r).sum(dim=(1, 2)) / bc_r.clamp(min=1.0) + 1e-10).pow(0.25)
+            bd = torch.log(hot_g + float(eps)) - torch.log(hot_r + float(eps))
+            berr = torch.where(bd > 0.0, float(overshoot_mult) * bd, -bd)
+            bv = bvalid.float()
+            loss_loc = (berr * bv).sum() / bv.sum().clamp(min=1.0)
+    else:
+        bmask = (blk_cov_r >= 0.5).float()
+        bcnt = bmask.sum(dim=(1, 2))
+        bvalid = valid & (bcnt >= 2.0)
+        if bool(bvalid.any()):
+            bd = torch.log(blk_rms_g + float(eps)) - torch.log(blk_rms_r + float(eps))
+            berr = torch.where(bd > 0.0, float(overshoot_mult) * bd, -bd)
+            err_loc = ((berr.pow(4) * bmask).sum(dim=(1, 2)) / bcnt.clamp(min=1.0) + 1e-10).pow(0.25)
+            bv = bvalid.float()
+            loss_loc = (err_loc * bv).sum() / bv.sum().clamp(min=1.0)
+
+    return loss_glob + float(local_w) * loss_loc
 
 
 def r3gan_d_loss(disc_fn, feats_r: torch.Tensor, feats_f: torch.Tensor,
