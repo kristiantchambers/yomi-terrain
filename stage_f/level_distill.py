@@ -439,7 +439,7 @@ def main():
                 idx_syn = torch.nonzero(do_syn_c, as_tuple=False).squeeze(1)
                 idx_syn_g = idx_syn.to(dev, non_blocking=True)
                 c30_in = c30.clone()
-                c30_syn = OP.synthesize_lv30_c30_gpu(lv30_net, lv30_meta, c30[idx_syn_g], gen, amp=a.amp, c_mean=cm[idx_syn_g])
+                c30_syn = OP.synthesize_lv30_c30_gpu(lv30_net, lv30_meta, c30[idx_syn_g], gen, amp=a.amp, c_mean=cm[idx_syn_g], fam_oh=cv[idx_syn_g, 6:26])
                 c30_in[idx_syn_g] = c30_syn
                 # Recompute D8 drainage on synthesized c30 (NEVER leak GT coarse drainage!) & real residual vs syn coarse
                 import level_data as LD

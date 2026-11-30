@@ -442,7 +442,8 @@ def load_frozen_lv30(ckpt_path: str | Path, meta_path: str | Path | None, dev: t
 @torch.no_grad()
 def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
                             gen: torch.Generator, amp: bool = True,
-                            c_mean: torch.Tensor | None = None) -> torch.Tensor:
+                            c_mean: torch.Tensor | None = None,
+                            fam_oh: torch.Tensor | None = None) -> torch.Tensor:
     """Coarsen c30 [B, 96, 96] @ 30 m -> 12x12 @ 240 m -> reflect-pad 64x64 -> lv30 student 256x256 -> center crop [96, 96].
     Pass true elevation `c_mean` (m above sea level) whenever `c30` is pre-centered so water_coast_mask_t never floods inland tiles."""
     if str(HERE) not in sys.path:
@@ -473,6 +474,8 @@ def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
     wc = I30.water_coast_mask_t(s240_64 + elev_m)
     csp = torch.nan_to_num(torch.stack([skel0, skel_hp, lsc, zeros, zeros, zeros, wc], dim=1), nan=0.0)
     cv = torch.zeros((B, int(lv30_meta["cond_dim"])), device=dev, dtype=torch.float32)
+    if fam_oh is not None and fam_oh.shape[1] >= 20 and cv.shape[1] >= 26:
+        cv[:, 6:26] = fam_oh[:, :20].to(dev, dtype=torch.float32)
     # Request sharp bare-earth LiDAR style (is_lidar=1, is_lidar_told=1)
     cv[:, 26] = 1.0
     cv[:, 27] = 1.0
