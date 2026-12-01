@@ -60,9 +60,15 @@ def load_weights(path):
     sd = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(sd, dict):
         if "ema" in sd and isinstance(sd["ema"], dict):
-            return sd["ema"].get("0.05", sd["ema"]) if "0.05" in sd["ema"] else sd["ema"]
-        if "net" in sd and isinstance(sd["net"], dict):
-            return sd["net"]
+            em = sd["ema"]
+            if "0.05" in em and isinstance(em["0.05"], dict):
+                sd = em["0.05"]
+            elif "0.1" in em and isinstance(em["0.1"], dict):
+                sd = em["0.1"]
+            else:
+                sd = em
+        elif "net" in sd and isinstance(sd["net"], dict):
+            sd = sd["net"]
     return {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
 
 
@@ -379,11 +385,35 @@ def main():
                 do_syn_c = torch.ones(B, dtype=torch.bool)
                 is_syn = torch.ones(B, device=dev, dtype=torch.bool)
                 if use_hybrid:
-                    ph_list, rs_list = [], []
+                    from concurrent.futures import ThreadPoolExecutor
+                    cv_np = cv_c.numpy()
+                    fams_syn = []
                     for j in range(B):
-                        hp_j, pr_j, _ = HH.compute_physics_prior_res_30(s_np[j], family="", seed=42 + j, return_full=True)
-                        ph_list.append(pr_j)
-                        rs_list.append(HH.extract_river_sdf_from_dem(hp_j, acc_thresh=110.0, width_px=2.0))
+                        if float(cv_np[j, 25]) > 0.5:
+                            fi = int(np.argmax(cv_np[j, 6:25]))
+                            fams_syn.append(I.FAMILIES[fi] if float(cv_np[j, 6 + fi]) > 0.5 else "")
+                        else:
+                            fams_syn.append("")
+                    wo_list = [
+                        (int(torch.randint(-5000, 5000, (), generator=gen)), int(torch.randint(-5000, 5000, (), generator=gen)))
+                        for _ in range(B)
+                    ]
+                    sd_list = [int(torch.randint(1, 1_000_000, (), generator=gen)) for _ in range(B)]
+
+                    def _syn_hy(j):
+                        hp_j, pr_j, _ = HH.compute_physics_prior_res_30(
+                            s_np[j], family=fams_syn[j], world_origin_240=wo_list[j], seed=sd_list[j],
+                            return_full=True, prior_mode="v1",
+                        )
+                        return pr_j, HH.extract_river_sdf_from_dem(hp_j, acc_thresh=110.0, width_px=2.0)
+
+                    if B > 1:
+                        with ThreadPoolExecutor(max_workers=min(B, 8)) as ex:
+                            hy_res = list(ex.map(_syn_hy, range(B)))
+                    else:
+                        hy_res = [_syn_hy(0)]
+                    ph_list = [r[0] for r in hy_res]
+                    rs_list = [r[1] for r in hy_res]
                     s24_deg_arg = s24_syn
                     isdeg_arg = torch.ones(B)
                     ph_arg = torch.from_numpy(np.stack(ph_list, axis=0)).to(dev, non_blocking=True)
@@ -736,7 +766,8 @@ def main():
                         "am": rec["amount_median"], "w20": rec["within_20"], "of": rec["lidar_windows"],
                         "flats": rec["flats_median"], "sm": rec["smoothest_q"], "rg": rec["roughest_q"],
                         "o35": rec["over35_drawn"], "o35_t": rec["over35_truth"], "kid": rec["kid"],
-                        "seam": rec.get("seam_probe"), "dial": rec.get("dial_probe"), "sec": rec["seconds"],
+                        "seam": rec.get("seam_probe"), "dial": rec.get("dial_probe"),
+                        "spline": rec.get("spline_probe"), "sec": rec["seconds"],
                     }), flush=True)
             save()
             LT.push_files(a.push, pushed, sync=(dmd_done == a.dmd_steps))

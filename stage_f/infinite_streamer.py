@@ -56,6 +56,35 @@ TILE = 256
 STRIDE = 192
 RAMP = TILE - STRIDE  # 64-px linear tent overlap!
 
+_INTERP_U256 = (np.arange(128, 384, dtype=np.float64) + 0.5) / 8.0 - 0.5
+_INTERP_YY256, _INTERP_XX256 = np.meshgrid(_INTERP_U256, _INTERP_U256, indexing="ij")
+
+
+def _interp64_to_256_center(arr64: np.ndarray) -> np.ndarray:
+    """Exact mirror of PyTorch F.interpolate(arr64, (512, 512), mode='bilinear', align_corners=False)[128:384, 128:384]."""
+    return ndimage.map_coordinates(
+        np.asarray(arr64, dtype=np.float64), [_INTERP_YY256, _INTERP_XX256], order=1, mode="nearest"
+    ).astype(np.float32)
+
+
+def _unwrap_torch_sd(ck) -> dict:
+    """Unwrap EMA/net state dict and strip torch.compile `_orig_mod.` prefixes cleanly."""
+    sd = ck
+    if isinstance(ck, dict):
+        if "ema" in ck and isinstance(ck["ema"], dict):
+            em = ck["ema"]
+            if "0.1" in em and isinstance(em["0.1"], dict):
+                sd = em["0.1"]
+            elif "0.05" in em and isinstance(em["0.05"], dict):
+                sd = em["0.05"]
+            else:
+                sd = em
+        elif "model" in ck and isinstance(ck["model"], dict):
+            sd = ck["model"]
+        elif "net" in ck and isinstance(ck["net"], dict):
+            sd = ck["net"]
+    return {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
+
 
 # ---- World-Coordinate Deterministic Gaussian Noise (Bit-Identical Across Overlapping Streamed Tiles!) ----
 
@@ -249,9 +278,14 @@ class InfiniteTerrainStreamer:
         earth_source: EarthGeoTIFFSource | None = None,
         world_rivers: list[dict] | None = None,
         seed: int = 42,
-        mode_30m: str = "sota_physics",    # "sota_physics" | "hybrid_ane" | "hybrid_neural"
+        mode_30m: str = "sota_physics",    # "sota_physics" | "hybrid_ane" | "hybrid_neural" | "hybrid_torch"
         g2_dir: Path | str = REPO / "build/g2_v3_weights",
         lv30_dir: Path | str = REPO / "build/lv30_teacher16",
+        lv30_weights: Path | str | None = None,
+        lv30_steps: int = 16,
+        lv30_guide: float = 1.0,
+        lv30_guide_weights: Path | str | None = None,
+        hydro_mode_30m: str = "auto",      # "auto" | "none" (only affects 11-ch hybrid 30 m models)
         hybrid30_ane_dir: Path | str | None = None,
         lv75_ane_dir: Path | str = REPO / "build/exports/lv75_v5_pure_s1_dyn",
         lv_walk_ane_dir: Path | str = REPO / "build/exports/lv_walk_v5_s1_dyn",
@@ -270,6 +304,9 @@ class InfiniteTerrainStreamer:
         self.earth = earth_source
         self.seed = int(seed)
         self.mode_30m = str(mode_30m)
+        self.lv30_steps = int(lv30_steps)
+        self.lv30_guide = float(lv30_guide)
+        self.hydro_mode_30m = str(hydro_mode_30m)
         self.g2_steps = int(g2_steps)
         self.g2_guide = float(g2_guide)
         self.sdedit_sigma = float(sdedit_sigma)
@@ -294,6 +331,8 @@ class InfiniteTerrainStreamer:
 
         self._g2_dir = Path(g2_dir)
         self._lv30_dir = Path(lv30_dir)
+        self._lv30_weights = Path(lv30_weights) if lv30_weights else None
+        self._lv30_guide_weights = Path(lv30_guide_weights) if lv30_guide_weights else None
         self._hybrid30_ane_dir = Path(hybrid30_ane_dir) if hybrid30_ane_dir else None
         self._lv75_ane_dir = Path(lv75_ane_dir)
         self._lv_walk_ane_dir = Path(lv_walk_ane_dir)
@@ -302,6 +341,7 @@ class InfiniteTerrainStreamer:
         self._g2_net = None
         self._g2_meta = None
         self._lv30_net = None
+        self._lv30_guide_net = None
         self._lv30_meta = None
         self._hybrid30_ane: ANELevelModel | None = None
         self._lv75_ane: ANELevelModel | None = None
@@ -317,7 +357,7 @@ class InfiniteTerrainStreamer:
 
         # Telemetry
         self.stats = collections.defaultdict(list)
-        HH.warmup_jit()
+        HH.warmup_jit(prior_mode=("v4" if self.mode_30m in ("sota_physics", "physics_only") else "v1"))
 
     # ---- Dynamic artist river editing (instant O(1) cache invalidation!) ----
 
@@ -355,22 +395,55 @@ class InfiniteTerrainStreamer:
                 if self._hybrid30_ane_dir is None:
                     raise ValueError("mode_30m='hybrid_ane' requires hybrid30_ane_dir")
                 self._hybrid30_ane = ANELevelModel(self._hybrid30_ane_dir)
-        elif self.mode_30m == "hybrid_neural":
+        elif self.mode_30m in ("hybrid_neural", "hybrid_torch"):
             if self._lv30_net is None:
                 import torch
-                self._lv30_meta = json.loads((self._lv30_dir / "meta.json").read_text())
-                sd = torch.load(self._lv30_dir / "teacher-175k-ema0.1.pt", map_location="cpu", weights_only=True)
-                sd = sd.get("ema", sd.get("model", sd)) if isinstance(sd, dict) else sd
+                wpath = self._lv30_weights
+                if wpath is not None and not wpath.is_file():
+                    wpath = self._lv30_dir / wpath
+                if wpath is None:
+                    for cand in ("best.pt", "ema.pt", "ema-0.1.pt", "teacher-175k-ema0.1.pt"):
+                        if (self._lv30_dir / cand).is_file():
+                            wpath = self._lv30_dir / cand
+                            break
+                if wpath is None or not wpath.is_file():
+                    raise FileNotFoundError(f"Could not find lv30 weights in {self._lv30_dir} (lv30_weights={self._lv30_weights})")
+                meta_p = self._lv30_dir / "meta.json"
+                if not meta_p.is_file() and (wpath.parent / "meta.json").is_file():
+                    meta_p = wpath.parent / "meta.json"
+                self._lv30_meta = json.loads(meta_p.read_text())
+                sd = _unwrap_torch_sd(torch.load(wpath, map_location="cpu", weights_only=False))
+                sp_sl = tuple(self._lv30_meta["sp_slice"]) if self._lv30_meta.get("sp_slice") is not None else None
+                al = tuple(self._lv30_meta["attn_levels"]) if self._lv30_meta.get("attn_levels") is not None else None
                 net = LN.LevelUNet(
                     cin=int(self._lv30_meta.get("spatial_in", 8)),
                     ch=tuple(self._lv30_meta["ch"]),
                     td=int(self._lv30_meta["td"]),
                     blocks=tuple(self._lv30_meta["blocks"]),
                     cond_dim=int(self._lv30_meta["cond_dim"]),
-                    attn_levels=tuple(self._lv30_meta.get("attn_levels", (3, 4))),
+                    attn=bool(self._lv30_meta.get("attn", True)),
+                    attn_levels=al,
+                    sp_slice=sp_sl,
                 )
                 net.load_state_dict(sd, strict=True)
                 self._lv30_net = net.to(self.dev).eval()
+                if self._lv30_guide_weights is not None and self.lv30_guide != 1.0:
+                    gpath = self._lv30_guide_weights
+                    if not gpath.is_file():
+                        gpath = self._lv30_dir / gpath
+                    gsd = _unwrap_torch_sd(torch.load(gpath, map_location="cpu", weights_only=False))
+                    gnet = LN.LevelUNet(
+                        cin=int(self._lv30_meta.get("spatial_in", 8)),
+                        ch=tuple(self._lv30_meta["ch"]),
+                        td=int(self._lv30_meta["td"]),
+                        blocks=tuple(self._lv30_meta["blocks"]),
+                        cond_dim=int(self._lv30_meta["cond_dim"]),
+                        attn=bool(self._lv30_meta.get("attn", True)),
+                        attn_levels=al,
+                        sp_slice=sp_sl,
+                    )
+                    gnet.load_state_dict(gsd, strict=True)
+                    self._lv30_guide_net = gnet.to(self.dev).eval()
 
     def _ensure_lv75(self):
         if self._lv75_ane is None:
@@ -495,18 +568,15 @@ class InfiniteTerrainStreamer:
         cy_m = (ty * STRIDE + TILE * 0.5) * 30.0
         fam = self.family_at(cx_m, cy_m)
 
-        # 1) 2026 Seamless Physics Prior (Numba-JIT: Osher-Rudin caprock shock + joints + karst + river splines!)
-        t0 = time.perf_counter()
-        h_phys, phys_res, _ = HH.compute_physics_prior_res_30(
-            s240, family=fam, world_origin_240=(ox240, oy240), seed=self.seed,
-            return_full=True, world_rivers=(self._packed_rivers if len(self._packed_rivers) > 0 else None),
-            river_depth_mult=self.river_depth_mult,
-            prior_mode=("v4" if self.mode_30m in ("sota_physics", "physics_only") else "v1"),
-        )
-        dt_phys = (time.perf_counter() - t0) * 1000.0
-        self.stats["phys_30_ms"].append(dt_phys)
-
+        # 1) Pure-physics mode OR 11-ch Hybrid Neural (`prior_mode="v1"`, ~18 ms/tile) OR 8-ch SDEdit (`v4`)!
         if self.mode_30m in ("sota_physics", "physics_only"):
+            t0 = time.perf_counter()
+            h_phys, _, _ = HH.compute_physics_prior_res_30(
+                s240, family=fam, world_origin_240=(ox240, oy240), seed=self.seed,
+                return_full=True, world_rivers=(self._packed_rivers if len(self._packed_rivers) > 0 else None),
+                river_depth_mult=self.river_depth_mult, prior_mode="v4",
+            )
+            self.stats["phys_30_ms"].append((time.perf_counter() - t0) * 1000.0)
             h30 = h_phys.astype(np.float32)
             # Keep strictly open ocean glassy flat
             h_ref_c = L30.up240_np(s240.astype(np.float64))[128:384, 128:384]
@@ -514,14 +584,34 @@ class InfiniteTerrainStreamer:
             self.cache_30.put(key, h30)
             return h30
 
-        # 2) Neural 30 m Synthesis fused with 2026 Physics Prior!
+        # 2) Neural 30 m Synthesis fused with Seamless Physics Prior!
         self._ensure_lv30()
+        m = self._lv30_meta if self._lv30_meta is not None else self._hybrid30_ane.meta
+        is_hybrid_11ch = bool(m.get("hybrid_hydro", False) or int(m.get("spatial_in", 8)) >= 11)
+
+        t0 = time.perf_counter()
+        if is_hybrid_11ch:
+            # 11-ch lv30-hybrid ALWAYS runs fast v1 prior (world_rivers=None -> ~18 ms/tile matching training!);
+            # explicit world river splines feed strictly through Ch 9 (river_sdf) + Ch 10 (hydro_told=1)!
+            need_full = (self.hydro_mode_30m == "auto") and (len(self._packed_rivers) == 0)
+            h_phys, phys_res, _ = HH.compute_physics_prior_res_30(
+                s240, family=fam, world_origin_240=(ox240, oy240), seed=self.seed,
+                return_full=need_full, world_rivers=None, prior_mode="v1",
+            )
+        else:
+            h_phys, phys_res, _ = HH.compute_physics_prior_res_30(
+                s240, family=fam, world_origin_240=(ox240, oy240), seed=self.seed,
+                return_full=True, world_rivers=(self._packed_rivers if len(self._packed_rivers) > 0 else None),
+                river_depth_mult=self.river_depth_mult, prior_mode="v4",
+            )
+        dt_phys = (time.perf_counter() - t0) * 1000.0
+        self.stats["phys_30_ms"].append(dt_phys)
+
         px0 = tx * STRIDE
         py0 = ty * STRIDE
         s240_64 = s240.astype(np.float64)
         s_mean = float(s240_64.mean())
         sk_pad = L30.up240_np(s240_64 - s_mean)
-        m = self._lv30_meta if self._lv30_meta is not None else self._hybrid30_ane.meta
         hp_c = float(m.get("hp_cells", 8.0))
         bd_c = float(m.get("band_cells", 20.0))
         sf = float(m.get("s_floor", 0.2))
@@ -533,21 +623,21 @@ class InfiniteTerrainStreamer:
         s_pad = np.sqrt(np.maximum(ndimage.gaussian_filter(hp_pad * hp_pad, bd_c, mode="mirror"), sf * sf))
         sl = slice(128, 384)
         sk_w = sk_pad[sl, sl]
-        hp_w = np.clip(hp_pad[sl, sl] / hp_div, -30.0, 30.0)
+        hp_w = np.clip(hp_pad[sl, sl] / hp_div, -30.0, 30.0).astype(np.float32)
         sc_w = a0 * (s_pad[sl, sl] ** beta)
-        lsc_w = np.clip(np.log(np.maximum(sc_w, 1e-6)) / 3.0, -4.0, 4.0)
-        sk0_w = np.clip((sk_w - sk_w.mean()) / skel_div, -30.0, 30.0)
+        lsc_w = np.clip(np.log(np.maximum(sc_w, 1e-6)) / 3.0, -4.0, 4.0).astype(np.float32)
+        sk0_w = np.clip((sk_w - sk_w.mean()) / skel_div, -30.0, 30.0).astype(np.float32)
 
-        # Drainage channel from s240
+        # Full-grid 64x64 -> 512x512 align_corners=False bilinear drainage & water/coast mask cropped to [128:384]
         area240 = L30.area240_m2(s240_64)
         log_a = np.log10(np.maximum(area240, 1.0))
-        # Bilinear upsample center 32x32 @ 240m -> 256x256 @ 30m
-        dr_w = np.clip(ndimage.zoom(log_a[16:48, 16:48], 8.0, order=1) / 10.0, 0.0, 2.0)
+        dr_w = np.clip(_interp64_to_256_center(log_a) / 10.0, 0.0, 2.0).astype(np.float32)
 
-        # Water/coast mask matching lv30_inputs.water_coast_mask_t
+        # Water/coast mask matching lv30_inputs.water_coast_mask_t (Ch 6 = blur_plane = 0.0, Ch 7 = wat_w!)
         w240 = ndimage.gaussian_filter((s240_64 <= 0.5).astype(np.float64), 1.0, mode="mirror")
-        wat_w = np.clip(ndimage.zoom(w240[16:48, 16:48], 8.0, order=1), 0.0, 1.0)
+        wat_w = np.clip(_interp64_to_256_center(w240), 0.0, 1.0).astype(np.float32)
         ones_w = np.ones((TILE, TILE), dtype=np.float32)
+        zeros_w = np.zeros((TILE, TILE), dtype=np.float32)
 
         fam_list = m.get("families", L30.FAMILIES)
         fam_idx = fam_list.index(fam) if fam in fam_list else -1
@@ -557,27 +647,60 @@ class InfiniteTerrainStreamer:
         )
         z30 = _world_randn_jit(px0, py0, TILE, TILE, np.uint64(self.seed * 1000033 + 30))
 
+        # Build exact 11-ch hybrid planes (Ch 8 = phys_norm clamped [-6,6], Ch 9 = river_sdf, Ch 10 = hydro_told)
+        if is_hybrid_11ch:
+            phys_norm = np.clip(phys_res / np.maximum(sc_w * y_scale, 1e-4), -6.0, 6.0).astype(np.float32)
+            if self.hydro_mode_30m == "none":
+                riv_sdf = zeros_w
+                htold_w = zeros_w
+            elif len(self._packed_rivers) > 0:
+                riv_sdf, _ = HH.rasterize_world_rivers_for_tile(px0 * 30.0, py0 * 30.0, 30.0, (TILE, TILE), self._packed_rivers)
+                htold_w = ones_w
+            else:
+                riv_sdf = HH.extract_river_sdf_from_dem(h_phys, acc_thresh=110.0, width_px=2.0)
+                htold_w = ones_w
+
         t1 = time.perf_counter()
         if self.mode_30m == "hybrid_ane":
-            # Direct 1-step 11-ch Hybrid 30 m ANE execution!
-            phys_norm = np.clip(phys_res / np.maximum(sc_w * y_scale, 1e-4), -12.0, 12.0).astype(np.float32)
-            if len(self._packed_rivers) > 0:
-                riv_sdf, _ = HH.rasterize_world_rivers_for_tile(px0 * 30.0, py0 * 30.0, 30.0, (TILE, TILE), self._packed_rivers)
-            else:
-                riv_sdf = HH.extract_river_sdf_from_dem(h_phys, acc_thresh=75.0, width_px=1.8)
-            x_raw = np.stack([
-                z30 * self._hybrid30_ane.sigma,
-                sk0_w, hp_w, lsc_w, dr_w, ones_w, wat_w, ones_w,
-                phys_norm, riv_sdf, ones_w,
-            ], axis=0)[None]
+            # Direct 1-step Core ML ANE execution (supports 11-ch lv30-hybrid & 8-ch lv30 exports!)
+            planes = [z30 * self._hybrid30_ane.sigma, sk0_w, hp_w, lsc_w, dr_w, ones_w, zeros_w, wat_w]
+            if is_hybrid_11ch:
+                planes.extend([phys_norm, riv_sdf, htold_w])
+            x_raw = np.stack(planes, axis=0)[None]
             y_pred = self._hybrid30_ane.predict(x_raw, cv[None])
+            self.stats["ane_30_ms"].append(self._hybrid30_ane.last_ms)
+            h30 = (sk_w + s_mean + y_pred * (sc_w * y_scale)).astype(np.float32)
+        elif is_hybrid_11ch:
+            # Direct PyTorch 11-ch lv30-hybrid execution (1-step distilled student OR multi-step Karras Heun teacher!)
+            import torch
+            csp = np.stack([
+                sk0_w, hp_w, lsc_w, dr_w, ones_w, zeros_w, wat_w,
+                phys_norm, riv_sdf, htold_w,
+            ], axis=0).astype(np.float32)
+            csp_t = torch.from_numpy(csp)[None].to(self.dev)
+            cv_t = torch.from_numpy(cv)[None].to(self.dev)
+            z_t = torch.from_numpy(z30)[None, None].to(self.dev)
+            with torch.no_grad():
+                if bool(m.get("distilled", False)) or self.lv30_steps <= 1:
+                    smax = torch.full((1,), LN.SMAX, device=self.dev)
+                    y_t = LN.denoise(self._lv30_net, z_t * LN.SMAX, smax, csp_t, cv_t).float()
+                    if int(m.get("student_steps", 1)) >= 2 and self.lv30_steps >= 2:
+                        ms = float(m.get("mid_sigma", 1.8))
+                        z2 = _world_randn_jit(px0, py0, TILE, TILE, np.uint64(self.seed * 1000033 + 100033))
+                        z2_t = torch.from_numpy(z2)[None, None].to(self.dev)
+                        y_t = LN.denoise(self._lv30_net, y_t + z2_t * ms, torch.full((1,), ms, device=self.dev), csp_t, cv_t).float()
+                    y_pred = y_t[0, 0].cpu().numpy()
+                else:
+                    y_pred = LN.sample(
+                        self._lv30_net, csp_t, cv_t, steps=self.lv30_steps, seed=self.seed,
+                        noise=z_t, guide=self.lv30_guide, guide_net=self._lv30_guide_net, amp=False,
+                    )[0, 0].cpu().numpy()
             h30 = (sk_w + s_mean + y_pred * (sc_w * y_scale)).astype(np.float32)
         else:
-            # Physics-Anchored SDEdit Diffusion on locked lv30_teacher16 (MPS):
-            # Starts from normalized 2026 physics prior `y_phys` at `sdedit_sigma`, preserving 100% of
-            # caprock rims, karst dolines, and continuous river splines while synthesizing sharp 30 m bare-earth LiDAR detail!
+            # Physics-Anchored SDEdit Diffusion on 8-ch lv30_teacher16 (MPS/CPU):
+            # Starts from normalized 2026 physics prior `y_phys` at `sdedit_sigma`, preserving caprock rims & splines!
             import torch
-            csp = np.stack([sk0_w, hp_w, lsc_w, dr_w, ones_w, wat_w, ones_w], axis=0).astype(np.float32)
+            csp = np.stack([sk0_w, hp_w, lsc_w, dr_w, ones_w, zeros_w, wat_w], axis=0).astype(np.float32)
             y_phys = np.clip(phys_res / np.maximum(sc_w * y_scale, 1e-4), -12.0, 12.0).astype(np.float32)
             csp_t = torch.from_numpy(csp)[None].to(self.dev)
             cv_t = torch.from_numpy(cv)[None].to(self.dev)

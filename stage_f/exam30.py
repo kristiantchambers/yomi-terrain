@@ -218,12 +218,15 @@ def draw_window(net, meta, s240, area240, fam, clim, steps, dev, seed=11,
     skel_div = float(meta.get("skel_div", I.SKEL_DIV))
     hp_div = float(meta.get("hp_div", I.HP_DIV))
     skel0 = (skel_w - skel_w.mean((-2, -1), keepdim=True)) / skel_div
+    hp_norm = (hp_w[0] / hp_div).clamp(-30.0, 30.0)
+    lsc_norm = (torch.log(sc_w[0].clamp(min=1e-6)) / 3.0).clamp(-4.0, 4.0)
 
-    sp_list = [skel0[0], hp_w[0] / hp_div, torch.log(sc_w[0]) / 3.0, dr_w[0], ones[0], blur_map[0], wc_w[0]]
+    sp_list = [skel0[0], hp_norm, lsc_norm, dr_w[0], ones[0], blur_map[0], wc_w[0]]
     if meta.get("hybrid_hydro", False) or int(meta.get("spatial_in", 8)) >= 11:
         s240_b_np = s240_b[0].detach().cpu().numpy()
         h_phys, phys_res, _ = HH.compute_physics_prior_res_30(
             s240_b_np, family=fam, world_origin_240=world_origin_240, seed=hydro_seed,
+            prior_mode="v1",
         )
         phys_res_t = torch.from_numpy(phys_res).to(dev)
         phys_norm = (phys_res_t / (sc_w[0] * float(meta["y_scale"]))).clamp(-6.0, 6.0)
@@ -273,7 +276,7 @@ def draw_window(net, meta, s240, area240, fam, clim, steps, dev, seed=11,
     return ground
 
 
-def run_seam_probe(net, meta, seam_s240, seam_fam, seam_clim, steps, dev, seed=11, guide=1.0, guide_net=None, amp=False, mid_sigma=1.8):
+def run_seam_probe(net, meta, seam_s240, seam_fam, seam_clim, steps, dev, seed=11, guide=1.0, guide_net=None, amp=False, mid_sigma=1.8, hydro_mode="auto"):
     """H5 Fix: Exact live runtime seam test: 2x2 windows on stride=192 (448x448 @ 30 m) blended with tent(256),
     each window running its OWN tile_mean and independent 64x64 D8 drainage, sharing one global noise field."""
     # seam_s240 is 88x88 @ 240 m (covers 448/8 + 2*16 = 56 + 32 = 88 coarse cells!)
@@ -292,7 +295,7 @@ def run_seam_probe(net, meta, seam_s240, seam_fam, seam_clim, steps, dev, seed=1
             sub_z = g_noise[wi * S:wi * S + I.WIN, wj * S:wj * S + I.WIN]
             g = draw_window(net, meta, sub_s240, sub_area, seam_fam, seam_clim, steps, dev,
                             seed=seed, is_lidar=1.0, mid_sigma=mid_sigma, guide=guide, guide_net=guide_net, amp=amp,
-                            noise_override=sub_z, world_origin_240=(c0_j, c0_i), hydro_seed=seed)
+                            noise_override=sub_z, hydro_mode=hydro_mode, world_origin_240=(c0_j, c0_i), hydro_seed=seed)
             acc[wi * S:wi * S + I.WIN, wj * S:wj * S + I.WIN] += g * t2
             wsum[wi * S:wi * S + I.WIN, wj * S:wj * S + I.WIN] += t2
     blended = acc / np.maximum(wsum, 1e-12)
@@ -306,7 +309,7 @@ def run_seam_probe(net, meta, seam_s240, seam_fam, seam_clim, steps, dev, seed=1
             "seam_ratio": round(seam_step / max(int_step, 1e-6), 3)}
 
 
-def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, amp=False, mid_sigma=None):
+def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, amp=False, mid_sigma=None, hydro_mode="auto"):
     """Run full exam30 evaluation + source_probe + dial_probe + soft_skel_probe + seam_probe."""
     ms = float(meta.get("mid_sigma", 1.8) if mid_sigma is None else mid_sigma)
     z = np.load(FIX, allow_pickle=True)
@@ -323,7 +326,7 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
         k = it["idx"]
         s240, ar, truth = z[f"s240_{k}"], z[f"area_{k}"], z[f"g30_{k}"].astype(np.float64)
         g = draw_window(net, meta, s240, ar, it["family"], it["climate"], steps, dev, is_lidar=1.0,
-                        mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp)
+                        mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp, hydro_mode=hydro_mode)
         drawn_map[it["name"]] = g.astype(np.float32)
         ws = window_scores(g, truth)
         all_patches.extend(ws.pop("_patches"))
@@ -350,8 +353,11 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
 
     rec = {
         "steps": steps,
+        "hydro_mode": hydro_mode,
         "lidar_windows": len(lid_scores),
         "amount_median": round(float(np.median(ams)), 3),
+        "lap_1px_median": round(float(np.median([w["lap_1px"] for w in lid_scores])), 3) if lid_scores else None,
+        "crest_p98_median": round(float(np.median([w["crest_p98"] for w in lid_scores])), 3) if lid_scores else None,
         "within_20": sum(0.8 <= a <= 1.2 for a in ams),
         "patch_slope": p_slope,
         "smoothest_q": smooth_q,
@@ -363,6 +369,7 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
         "over45_truth": round(float(np.median([w["over45_truth"] for w in lid_scores])), 2),
         "bands_median": bands_med,
         "kid": kid,
+        "windows": lid_scores,
     }
 
     # Source probe (H1 kill gate!): is_lidar=0 vs is_lidar=1 on held-out non-lidar global sites (Guilin, Everest, Alps, Sahara)
@@ -370,8 +377,8 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
     for it in sel_cop:
         k = it["idx"]
         s240, ar, truth = z[f"s240_{k}"], z[f"area_{k}"], z[f"g30_{k}"].astype(np.float64)
-        g0 = draw_window(net, meta, s240, ar, it["family"], it["climate"], steps, dev, is_lidar=0.0, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp)
-        g1 = draw_window(net, meta, s240, ar, it["family"], it["climate"], steps, dev, is_lidar=1.0, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp)
+        g0 = draw_window(net, meta, s240, ar, it["family"], it["climate"], steps, dev, is_lidar=0.0, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp, hydro_mode=hydro_mode)
+        g1 = draw_window(net, meta, s240, ar, it["family"], it["climate"], steps, dev, is_lidar=1.0, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp, hydro_mode=hydro_mode)
         drawn_map[it["name"] + "_lid0"] = g0.astype(np.float32)
         drawn_map[it["name"] + "_lid1"] = g1.astype(np.float32)
         src_probe[it["tag"]] = {
@@ -393,7 +400,7 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
             for it in probe_items:
                 k = it["idx"]
                 g = draw_window(net, meta, z[f"s240_{k}"], z[f"area_{k}"], it["family"], it["climate"], steps, dev,
-                                is_lidar=1.0, amount_val=av, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp)
+                                is_lidar=1.0, amount_val=av, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp, hydro_mode=hydro_mode)
                 truth = z[f"g30_{k}"].astype(np.float64)
                 ams_d.append(float(hp240(g)[16:-16, 16:-16].std() / max(hp240(truth)[16:-16, 16:-16].std(), 0.05)))
                 o35_d.append(float((slope_deg(g)[16:-16, 16:-16] > 35).mean() * 100))
@@ -405,7 +412,7 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
         for it in sel_lid[:4]:
             k = it["idx"]
             g = draw_window(net, meta, z[f"s240_{k}"], z[f"area_{k}"], it["family"], it["climate"], steps, dev,
-                            blur_s=0.45, is_lidar=1.0, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp)
+                            blur_s=0.45, is_lidar=1.0, mid_sigma=ms, guide=guide, guide_net=guide_net, amp=amp, hydro_mode=hydro_mode)
             truth = z[f"g30_{k}"].astype(np.float64)
             soft_ams.append(float(hp240(g)[16:-16, 16:-16].std() / max(hp240(truth)[16:-16, 16:-16].std(), 0.05)))
         rec["soft_skel_045_amount"] = round(float(np.median(soft_ams)), 3)
@@ -413,7 +420,7 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
         # Exact live runtime seam probe (stride=192 + tent(256) + independent 64x64 D8)
         if "seam_s240" in z.files:
             rec["seam_probe"] = run_seam_probe(net, meta, z["seam_s240"], "canyon", [11.8, 8.1, 311.0],
-                                               steps, dev, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=ms)
+                                               steps, dev, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=ms, hydro_mode=hydro_mode)
 
         # Artist river-spline obedience probe for Hybrid Physics x Neural models
         if (meta.get("hybrid_hydro", False) or int(meta.get("spatial_in", 8)) >= 11) and sel_lid:
@@ -539,8 +546,13 @@ def main():
     ap.add_argument("--build-fixture", action="store_true")
     ap.add_argument("--eval", default="", help="Run dir containing meta.json & weights to evaluate")
     ap.add_argument("--weights", default="ema-0.1.pt")
+    ap.add_argument("--guide", type=float, default=1.0)
+    ap.add_argument("--guide-weights", default="")
+    ap.add_argument("--hydro-mode", default="auto", choices=("auto", "none"))
     ap.add_argument("--steps", type=int, default=36)
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--out-json", default="")
+    ap.add_argument("--out-grounds", default="")
     a = ap.parse_args()
     if a.build_fixture:
         build_fixture()
@@ -559,8 +571,25 @@ def main():
             sd = sd["ema"].get("0.1", sd["ema"].get("0.05", sd["net"])) if isinstance(sd["ema"], dict) else sd["ema"]
         sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
         net.load_state_dict(sd, strict=True)
-        rec, _ = evaluate(net, meta, dev, steps=a.steps, quick=a.quick)
-        print(json.dumps(rec, indent=1))
+        guide_net = None
+        if a.guide_weights and a.guide != 1.0:
+            guide_net = LN.LevelUNet(cin=meta["spatial_in"], cond_dim=meta["cond_dim"], ch=tuple(meta["ch"]),
+                                     blocks=tuple(meta["blocks"]), td=int(meta["td"]), attn=bool(meta["attn"]),
+                                     attn_levels=al, sp_slice=sp_sl).to(dev).eval()
+            gsd = torch.load(rdir / a.guide_weights, map_location="cpu", weights_only=False)
+            if isinstance(gsd, dict) and "net" in gsd and "ema" in gsd:
+                gsd = gsd["ema"].get("0.1", gsd["ema"].get("0.05", gsd["net"])) if isinstance(gsd["ema"], dict) else gsd["ema"]
+            gsd = {k.replace("_orig_mod.", ""): v for k, v in gsd.items()}
+            guide_net.load_state_dict(gsd, strict=True)
+        rec, grounds = evaluate(net, meta, dev, steps=a.steps, quick=a.quick,
+                                guide=a.guide, guide_net=guide_net, hydro_mode=a.hydro_mode)
+        if a.out_json:
+            Path(a.out_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.out_json).write_text(json.dumps(rec, indent=1) + "\n")
+        if a.out_grounds:
+            Path(a.out_grounds).parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(a.out_grounds, **grounds)
+        print(json.dumps({k: v for k, v in rec.items() if k != "windows"}, indent=1))
 
 
 if __name__ == "__main__":

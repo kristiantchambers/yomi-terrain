@@ -253,6 +253,7 @@ def export_ane_step(tnet, sigma, hw, out_dir, stem, quant="none"):
             ml.predict({"x": x_16, "cond_vec": cv_16})
             ts.append((time.perf_counter() - t1) * 1e3)
         rel_rms = float(np.sqrt(np.mean((got - ref) ** 2)) / max(np.sqrt(np.mean(ref ** 2)), 1e-6))
+        max_abs = float(np.abs(got - ref).max())
         if rel_rms > 0.05:
             raise SystemExit(f"ANE FP16 parity failed for {stem}: rel_rms={rel_rms:.5f} > 0.05")
         dst = out_dir / f"{stem}.mlmodelc"
@@ -263,7 +264,8 @@ def export_ane_step(tnet, sigma, hw, out_dir, stem, quant="none"):
         return {
             "stem": stem, "sigma": float(sigma), "hw": hw, "quant": quant, "output": oname,
             "ops_ane_pct": round(plan["ops_ane_pct"], 1), "off_ane": len(off),
-            "fp16_rel_rms": round(rel_rms, 5), "ms_median": round(float(np.median(ts)), 1),
+            "fp16_rel_rms": round(rel_rms, 5), "fp16_max_abs": round(max_abs, 6),
+            "ms_median": round(float(np.median(ts)), 1),
             "convert_s": round(time.time() - t0, 1),
         }
     finally:
@@ -300,11 +302,14 @@ def export_onnx_step(tnet, sigma, hw, out_dir, stem):
         got4 = sess.run(["out"], {"x": x4, "cond_vec": cv4})[0]
         rel1 = float(np.sqrt(np.mean((got1 - ref1) ** 2)) / max(np.sqrt(np.mean(ref1 ** 2)), 1e-6))
         rel4 = float(np.sqrt(np.mean((got4 - ref4) ** 2)) / max(np.sqrt(np.mean(ref4 ** 2)), 1e-6))
+        max1 = float(np.abs(got1 - ref1).max())
+        max4 = float(np.abs(got4 - ref4).max())
         if not (np.isfinite(got1).all() and np.isfinite(got4).all() and rel1 < 1e-3 and rel4 < 1e-3):
             raise SystemExit(f"ONNX parity failed for {stem}: rel1={rel1:.6f} rel4={rel4:.6f}")
         return {
             "path": onnx_path.name, "size_mb": round(onnx_path.stat().st_size / 1e6, 2),
             "rel_rms_b1": round(rel1, 6), "rel_rms_b4": round(rel4, 6),
+            "max_abs_b1": round(max1, 6), "max_abs_b4": round(max4, 6),
         }
     finally:
         tnet.set_ane_mode(False)
@@ -332,7 +337,8 @@ def main():
     wpath = run / a.weights
     ck = torch.load(wpath, map_location="cpu", weights_only=False)
     if isinstance(ck, dict) and "net" in ck and "ema" in ck:
-        sd = ck["ema"].get("0.05", ck["ema"]) if isinstance(ck["ema"], dict) else ck["ema"]
+        em = ck["ema"]
+        sd = em.get("0.05", em.get("0.1", em)) if isinstance(em, dict) else em
         step = ck.get("step")
     elif isinstance(ck, dict) and "ema" in ck and isinstance(ck["ema"], dict):
         sd, step = ck["ema"], ck.get("step")

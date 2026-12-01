@@ -431,10 +431,11 @@ def load_frozen_lv30(ckpt_path: str | Path, meta_path: str | Path | None, dev: t
                 break
     sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
     attn_levels = tuple(meta["attn_levels"]) if meta.get("attn_levels") is not None else None
+    sp_slice = tuple(meta["sp_slice"]) if meta.get("sp_slice") is not None else None
     net = LN.LevelUNet(
         cin=int(meta["spatial_in"]), cond_dim=int(meta["cond_dim"]),
         ch=tuple(meta["ch"]), blocks=tuple(meta["blocks"]), td=int(meta["td"]),
-        attn=bool(meta["attn"]), attn_levels=attn_levels,
+        attn=bool(meta["attn"]), attn_levels=attn_levels, sp_slice=sp_slice,
     ).to(dev)
     net.load_state_dict(sd, strict=True)
     net.eval().requires_grad_(False)
@@ -474,7 +475,36 @@ def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
     lsc = (torch.log(sc_w) / 3.0).clamp(-4.0, 4.0)
     zeros = torch.zeros_like(skel0)
     wc = I30.water_coast_mask_t(s240_64 + elev_m)
-    csp = torch.nan_to_num(torch.stack([skel0, skel_hp, lsc, zeros, zeros, zeros, wc], dim=1), nan=0.0)
+    sp_planes = [skel0, skel_hp, lsc, zeros, zeros, zeros, wc]
+    if lv30_meta.get("hybrid_hydro", False) or int(lv30_meta.get("spatial_in", 8)) >= 11:
+        from concurrent.futures import ThreadPoolExecutor
+        import hybrid_hydro as HH
+        s_abs_np = (s240_64 + elev_m).detach().cpu().numpy()
+        fam_names = [""] * B
+        if fam_oh is not None and fam_oh.shape[1] >= 20:
+            fo_np = fam_oh[:, :20].detach().cpu().numpy()
+            for j in range(B):
+                if float(fo_np[j, 19]) > 0.5:
+                    fi = int(np.argmax(fo_np[j, :19]))
+                    if float(fo_np[j, fi]) > 0.5:
+                        fam_names[j] = I30.FAMILIES[fi]
+
+        def _hy_res(j):
+            _, pr_j, _ = HH.compute_physics_prior_res_30(
+                s_abs_np[j], family=fam_names[j], seed=42 + j, return_full=False, prior_mode="v1",
+            )
+            return pr_j
+
+        if B > 1:
+            with ThreadPoolExecutor(max_workers=min(B, 8)) as ex:
+                pr_np = np.stack(list(ex.map(_hy_res, range(B))), axis=0)
+        else:
+            pr_np = _hy_res(0)[None]
+        pr_t = torch.from_numpy(pr_np).to(dev, non_blocking=True)
+        phys_norm = (pr_t / (sc_w * float(lv30_meta["y_scale"]))).clamp(-6.0, 6.0)
+        # Keep river_sdf=0, hydro_told=0 cleanly (reflect-padded s240_64 mirrors watersheds)
+        sp_planes.extend([phys_norm, zeros, zeros])
+    csp = torch.nan_to_num(torch.stack(sp_planes, dim=1), nan=0.0)
     cv = torch.zeros((B, int(lv30_meta["cond_dim"])), device=dev, dtype=torch.float32)
     if fam_oh is not None and fam_oh.shape[1] >= 20 and cv.shape[1] >= 26:
         cv[:, 6:26] = fam_oh[:, :20].to(dev, dtype=torch.float32)
@@ -521,10 +551,11 @@ def load_frozen_lv75(ckpt_path: str | Path, meta_path: str | Path | None, dev: t
                 break
     sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
     attn_levels = tuple(meta["attn_levels"]) if meta.get("attn_levels") is not None else None
+    sp_slice = tuple(meta["sp_slice"]) if meta.get("sp_slice") is not None else None
     net = LN.LevelUNet(
         cin=int(meta["spatial_in"]), cond_dim=int(meta["cond_dim"]),
         ch=tuple(meta["ch"]), blocks=tuple(meta["blocks"]), td=int(meta["td"]),
-        attn=bool(meta["attn"]), attn_levels=attn_levels,
+        attn=bool(meta["attn"]), attn_levels=attn_levels, sp_slice=sp_slice,
     ).to(dev)
     net.load_state_dict(sd, strict=True)
     net.eval().requires_grad_(False)
