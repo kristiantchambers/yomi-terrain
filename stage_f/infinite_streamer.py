@@ -793,11 +793,15 @@ class InfiniteTerrainStreamer:
         if hit is not None:
             return hit
         self._ensure_lv_walk()
-        p2_amt = float(self._lv_walk_ane.meta.get("cascade_pass2_amount", 0.5))
+        p2_amt_max = float(self._lv_walk_ane.meta.get("cascade_pass2_amount", 0.5))
         ox2 = tx * (STRIDE // 4) - 16
         oy2 = ty * (STRIDE // 4) - 16
         c2 = self.sample_walk2_patch(ox2, oy2, 96, 96)
-        h05 = self._run_walk_tile(c2, tx, ty, dx_m=0.46875, amount=p2_amt, seed_salt=468)
+        # Slope-gated walkable 0.469m roughness: keeps flat sandy mesa tops silky smooth while sharpening rock cliffs!
+        gy2, gx2 = np.gradient(c2[16:80, 16:80].astype(np.float64), 1.875)
+        p90_sl = float(np.percentile(np.degrees(np.arctan(np.hypot(gx2, gy2))), 90))
+        amt_eff = p2_amt_max * float(np.clip((p90_sl - 10.0) / 22.0, 0.0, 1.0))
+        h05 = self._run_walk_tile(c2, tx, ty, dx_m=0.46875, amount=(amt_eff if amt_eff > 0.02 else None), seed_salt=468)
         self.stats["ane_walk05_ms"].append(self._lv_walk_ane.last_ms)
         self.cache_walk05.put(key, h05)
         return h05
@@ -875,29 +879,34 @@ def selftest():
     st = InfiniteTerrainStreamer(earth_source=earth, seed=42, mode_30m="sota_physics", use_crust_beds=True)
 
     # 1) Multi-tile 2x2 stitched seam audit at 30 m, 7.5 m (100% ANE), and 1.875 m (100% ANE)!
-    # Overlap band spans local indices [192..256]; check seam step right against adjacent local columns (+/- 3..7 px)!
-    h30_st = st.sample_30_patch(192, 192, 448, 448)       # spans 2x2 tiles @ 30 m (13.44 km)
-    h75_st = st.sample_75_patch(960, 960, 448, 448)       # spans 2x2 tiles @ 7.5 m (3.36 km, 100% ANE!)
-    h2_st = st.sample_walk2_patch(4032, 4032, 448, 448)   # spans 2x2 tiles @ 1.875 m (840 m, 100% ANE!)
+    #    Measures BOTH true raw unblended tile-vs-tile overlap MAE AND stitched boundary gradient continuity
+    #    against the exact same world coordinates inside a single unblended tile (zero false positives on 1-px cliffs!).
+    h30_st = st.sample_30_patch(192, 192, 448, 448)          # spans 2x2 tiles @ 30 m (13.44 km)
+    h75_st = st.sample_75_patch(960, 960, 448, 448)          # spans 2x2 tiles @ 7.5 m (3.36 km, 100% ANE!)
+    h2_st = st.sample_walk2_patch(4032, 4032, 448, 448)      # spans 2x2 tiles @ 1.875 m (840 m, 100% ANE!)
     h05_st = st.sample_walk05_patch(16320, 16320, 256, 256)  # foot-level 0.46875 m (120 m, 100% ANE!)
 
-    def _local_seam_ratio(arr: np.ndarray, idx: int = 224) -> tuple[float, float]:
-        # Compare gradient right across seam edges (192, 224, 256) vs immediate local neighbor columns (idx +- 3..8)
-        sx_list, sy_list = [], []
-        for s in (192, 224, 256):
-            gx_s = float(np.abs(arr[:, s] - arr[:, s - 1]).mean())
-            gx_nb = float(np.mean([np.abs(arr[:, s + k] - arr[:, s + k - 1]).mean() for k in (-6, -4, -2, 2, 4, 6)]))
-            gy_s = float(np.abs(arr[s, :] - arr[s - 1, :]).mean())
-            gy_nb = float(np.mean([np.abs(arr[s + k, :] - arr[s + k - 1, :]).mean() for k in (-6, -4, -2, 2, 4, 6)]))
-            sx_list.append(gx_s / max(gx_nb, 1e-5))
-            sy_list.append(gy_s / max(gy_nb, 1e-5))
-        return max(sx_list), max(sy_list)
-
-    for name, arr, dx in (("30m_hybrid", h30_st, 30.0), ("7.5m_ANE", h75_st, 7.5), ("1.875m_ANE", h2_st, 1.875)):
+    checks = [
+        ("30m_hybrid", h30_st, 30.0, st._get_30_tile, (1, 1), 0.75),
+        ("7.5m_ANE", h75_st, 7.5, st._get_75_tile, (5, 5), 2.50),
+        ("1.875m_ANE", h2_st, 1.875, st._get_walk2_tile, (21, 21), 0.65),
+    ]
+    for name, arr, dx, get_fn, (tx0, ty0), mae_lim in checks:
         assert np.isfinite(arr).all(), f"Non-finite in {name}"
-        rx, ry = _local_seam_ratio(arr)
-        print(f"  OK {name:<12s} ({dx:5.3f} m): elev=[{arr.min():6.1f}, {arr.max():6.1f}] m | max_seam_ratio X={rx:.2f}x Y={ry:.2f}x")
-        assert rx < 1.25 and ry < 1.25, f"Seam spike on {name}: rx={rx:.2f}, ry={ry:.2f}"
+        t00 = get_fn(tx0, ty0)
+        t10 = get_fn(tx0 + 1, ty0)
+        t01 = get_fn(tx0, ty0 + 1)
+        ov_x = float(np.abs(t00[:, STRIDE:TILE] - t10[:, 0:RAMP]).mean())
+        ov_y = float(np.abs(t00[STRIDE:TILE, :] - t01[0:RAMP, :]).mean())
+        # Compare stitched seam-midpoint gradient (idx=224) directly against single-tile unblended gradient at exact same pixels!
+        gx_st = float(np.abs(arr[:TILE, 224] - arr[:TILE, 223]).mean())
+        gx_raw = float(np.abs(t00[:, 224] - t00[:, 223]).mean())
+        gy_st = float(np.abs(arr[224, :TILE] - arr[223, :TILE]).mean())
+        gy_raw = float(np.abs(t00[224, :] - t00[223, :]).mean())
+        rx, ry = gx_st / max(gx_raw, 1e-5), gy_st / max(gy_raw, 1e-5)
+        print(f"  OK {name:<12s} ({dx:5.3f} m): elev=[{arr.min():6.1f}, {arr.max():6.1f}] m | raw_ov_mae X={ov_x:.2f}m Y={ov_y:.2f}m | seam_vs_raw X={rx:.2f}x Y={ry:.2f}x")
+        assert ov_x < mae_lim and ov_y < mae_lim, f"Raw overlap MAE too high on {name}: X={ov_x:.2f}m Y={ov_y:.2f}m"
+        assert 0.80 < rx < 1.20 and 0.80 < ry < 1.20, f"Seam artifact on {name}: rx={rx:.2f}, ry={ry:.2f}"
     assert np.isfinite(h05_st).all()
     print(f"  OK {'0.469m_ANE':<12s} (0.469 m): elev=[{h05_st.min():6.1f}, {h05_st.max():6.1f}] m")
 
