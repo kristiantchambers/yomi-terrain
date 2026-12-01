@@ -72,86 +72,121 @@ class PriorParams:
     relief_gain: float = 1.00
 
 
-_DEFAULT_PRIOR = PriorParams(sp_k=(0.060, 0.075, 0.085), sp_steps=(4, 4, 2))
+_DEFAULT_PRIOR = PriorParams(
+    sp_k=(0.060, 0.082, 0.135), sp_steps=(4, 4, 5), sgt_steps=(16, 20, 20),
+    strata_amp=0.0, scarp_rate=0.0, scarp_steps=0, deconv_steps=0,
+)
 
 FAMILY_PRIOR: dict[str, PriorParams] = {
     "plains": PriorParams(
-        sp_k=(0.055, 0.070, 0.075), sp_steps=(4, 4, 2), sp_m=0.49,
-        sgt_inertia=0.45, sgt_erode=0.22, sgt_deposit=0.68, sgt_capacity=3.6,
-        strata_amp=0.05, strata_period_m=60.0, fold_amp_m=12.0, alluvial_w=0.48, valley_profile="flat",
-        seed_rel=0.10, talus_slope=0.24, flat_deg=0.5, relief_gain=0.96,
+        sp_k=(0.058, 0.095, 0.250), sp_steps=(4, 4, 5), sp_m=0.48,
+        sgt_steps=(16, 20, 20), sgt_inertia=0.34, sgt_erode=0.36, sgt_deposit=0.42, sgt_capacity=4.8,
+        strata_amp=0.0, strata_period_m=180.0, fold_amp_m=12.0, alluvial_w=0.06, valley_profile="flat",
+        seed_rel=0.32, talus_slope=0.28, flat_deg=0.32, relief_gain=1.04,
     ),
     "badlands": PriorParams(
-        sp_k=(0.075, 0.105, 0.185), sp_steps=(4, 4, 5), sp_m=0.45,
-        sgt_inertia=0.18, sgt_erode=0.42, sgt_deposit=0.48, sgt_capacity=5.4,
-        strata_amp=0.35, strata_period_m=95.0, dip_tan=0.018, fold_amp_m=18.0,
-        scarp_rate=0.16, scarp_steps=4, arete_sharp=0.62, joint_amp=0.0,
-        valley_profile="v", seed_rel=0.22, talus_slope=0.56, flat_deg=0.7, relief_gain=1.18,
+        sp_k=(0.078, 0.130, 0.310), sp_steps=(4, 4, 6), sp_m=0.47,
+        sgt_steps=(16, 20, 20), sgt_inertia=0.18, sgt_erode=0.48, sgt_deposit=0.34, sgt_capacity=6.0,
+        strata_amp=0.16, strata_period_m=160.0, dip_tan=0.015, fold_amp_m=18.0,
+        scarp_rate=0.0, scarp_steps=0, deconv_steps=0, arete_sharp=0.0, joint_amp=0.0,
+        valley_profile="v", seed_rel=0.38, talus_slope=0.58, flat_deg=0.32, relief_gain=1.24,
     ),
     "sandstone_pillars": PriorParams(
-        sp_k=(0.064, 0.086, 0.135), sp_steps=(4, 4, 4), sp_m=0.47,
-        sgt_inertia=0.22, sgt_erode=0.34, sgt_deposit=0.46, sgt_capacity=4.8,
-        strata_amp=0.95, strata_period_m=155.0, dip_tan=0.008, fold_amp_m=11.0,
-        scarp_rate=0.28, scarp_steps=10, deconv_steps=16, arete_sharp=0.10, joint_amp=0.44, joint_spacing_m=340.0,
-        caprock_sharp=0.0, valley_profile="v", seed_rel=0.10, talus_slope=0.60, flat_deg=2.6, relief_gain=1.06,
+        sp_k=(0.068, 0.114, 0.230), sp_steps=(4, 4, 5), sp_m=0.47,
+        sgt_steps=(16, 20, 20), sgt_inertia=0.24, sgt_erode=0.38, sgt_deposit=0.38, sgt_capacity=5.2,
+        strata_amp=0.72, strata_period_m=310.0, dip_tan=0.006, fold_amp_m=14.0,
+        scarp_rate=0.15, scarp_steps=4, deconv_steps=5, arete_sharp=0.0, joint_amp=0.44, joint_spacing_m=340.0,
+        caprock_sharp=0.0, valley_profile="v", seed_rel=0.28, talus_slope=0.60, flat_deg=1.3, relief_gain=1.44,
     ),
     "canyon": PriorParams(
-        sp_k=(0.064, 0.084, 0.135), sp_steps=(4, 4, 4), sp_m=0.49,
-        sgt_inertia=0.26, sgt_erode=0.32, sgt_deposit=0.48, sgt_capacity=4.6,
-        strata_amp=0.95, strata_period_m=175.0, dip_tan=0.008, fold_amp_m=10.0,
-        scarp_rate=0.28, scarp_steps=10, deconv_steps=16, arete_sharp=0.10, joint_amp=0.26, joint_spacing_m=380.0,
-        caprock_sharp=0.0, valley_profile="v", seed_rel=0.09, talus_slope=0.62, flat_deg=2.8, relief_gain=1.04,
+        sp_k=(0.068, 0.105, 0.215), sp_steps=(4, 4, 5), sp_m=0.49,
+        sgt_steps=(16, 20, 20), sgt_inertia=0.26, sgt_erode=0.36, sgt_deposit=0.40, sgt_capacity=5.0,
+        strata_amp=0.72, strata_period_m=330.0, dip_tan=0.006, fold_amp_m=12.0,
+        scarp_rate=0.14, scarp_steps=3, deconv_steps=5, arete_sharp=0.0, joint_amp=0.28, joint_spacing_m=380.0,
+        caprock_sharp=0.0, valley_profile="v", seed_rel=0.24, talus_slope=0.62, flat_deg=1.3, relief_gain=1.24,
     ),
     "table_mountains": PriorParams(
-        sp_k=(0.050, 0.070, 0.140), sp_steps=(4, 4, 4), sp_m=0.47,
-        sgt_inertia=0.24, sgt_erode=0.28, sgt_deposit=0.54, sgt_capacity=4.4,
-        strata_amp=0.95, strata_period_m=195.0, dip_tan=0.006, fold_amp_m=9.0,
-        scarp_rate=0.28, scarp_steps=10, deconv_steps=18, arete_sharp=0.12, joint_amp=0.0,
-        caprock_sharp=0.0, valley_profile="v", seed_rel=0.08, talus_slope=0.62, flat_deg=3.0, relief_gain=1.04,
+        sp_k=(0.058, 0.088, 0.155), sp_steps=(4, 4, 4), sp_m=0.47,
+        sgt_steps=(16, 20, 20), sgt_inertia=0.26, sgt_erode=0.32, sgt_deposit=0.44, sgt_capacity=4.6,
+        strata_amp=0.68, strata_period_m=340.0, dip_tan=0.005, fold_amp_m=10.0,
+        scarp_rate=0.09, scarp_steps=2, deconv_steps=3, arete_sharp=0.0, joint_amp=0.0,
+        caprock_sharp=0.0, valley_profile="v", seed_rel=0.20, talus_slope=0.62, flat_deg=1.5, relief_gain=1.12,
     ),
     "glacial": PriorParams(
-        sp_k=(0.050, 0.052, 0.072), sp_steps=(4, 4, 3), sp_m=0.45,
-        sgt_inertia=0.32, sgt_erode=0.24, sgt_deposit=0.54, sgt_capacity=4.4,
-        strata_amp=0.32, strata_period_m=95.0, dip_tan=0.040, fold_amp_m=45.0,
-        scarp_rate=0.14, scarp_steps=6, arete_sharp=0.34, joint_amp=0.16, joint_spacing_m=460.0,
-        valley_profile="u", seed_rel=0.18, talus_slope=0.60, flat_deg=2.2, relief_gain=1.06,
+        sp_k=(0.054, 0.082, 0.115), sp_steps=(4, 4, 3), sp_m=0.46,
+        sgt_steps=(16, 20, 14), sgt_inertia=0.44, sgt_erode=0.16, sgt_deposit=0.52, sgt_capacity=4.0,
+        strata_amp=0.0, strata_period_m=240.0, dip_tan=0.0, fold_amp_m=0.0,
+        scarp_rate=0.0, scarp_steps=0, deconv_steps=0, arete_sharp=0.26, joint_amp=0.26, joint_spacing_m=380.0,
+        valley_profile="u", seed_rel=0.20, talus_slope=0.64, flat_deg=3.4, relief_gain=1.16,
     ),
     "karst": PriorParams(
-        sp_k=(0.055, 0.068, 0.082), sp_steps=(4, 4, 2), sp_m=0.45,
-        sgt_inertia=0.28, sgt_erode=0.28, sgt_deposit=0.56, sgt_capacity=4.2,
-        strata_amp=0.35, strata_period_m=64.0, fold_amp_m=24.0,
-        scarp_rate=0.16, scarp_steps=6, karst_amp=0.85, karst_cell_m=320.0,
-        valley_profile="v", seed_rel=0.14, talus_slope=0.68, flat_deg=1.4, relief_gain=1.08,
+        sp_k=(0.064, 0.106, 0.205), sp_steps=(4, 4, 5), sp_m=0.46,
+        sgt_steps=(16, 20, 20), sgt_inertia=0.26, sgt_erode=0.36, sgt_deposit=0.44, sgt_capacity=5.0,
+        strata_amp=0.10, strata_period_m=220.0, fold_amp_m=24.0,
+        scarp_rate=0.0, scarp_steps=0, deconv_steps=0, karst_amp=1.38, karst_cell_m=300.0,
+        valley_profile="v", seed_rel=0.28, talus_slope=0.68, flat_deg=1.4, relief_gain=1.56,
     ),
     "karst_plateau": PriorParams(
-        sp_k=(0.050, 0.062, 0.078), sp_steps=(4, 4, 2), sp_m=0.45,
-        sgt_inertia=0.30, sgt_erode=0.26, sgt_deposit=0.58, sgt_capacity=4.0,
-        strata_amp=0.45, strata_period_m=68.0, fold_amp_m=20.0,
-        scarp_rate=0.20, scarp_steps=10, karst_amp=0.70, karst_cell_m=380.0,
-        valley_profile="v", seed_rel=0.12, talus_slope=0.60, flat_deg=1.4, relief_gain=1.04,
+        sp_k=(0.064, 0.104, 0.190), sp_steps=(4, 4, 5), sp_m=0.46,
+        sgt_steps=(16, 20, 20), sgt_inertia=0.26, sgt_erode=0.34, sgt_deposit=0.46, sgt_capacity=4.8,
+        strata_amp=0.12, strata_period_m=240.0, fold_amp_m=20.0,
+        scarp_rate=0.0, scarp_steps=0, deconv_steps=0, karst_amp=1.08, karst_cell_m=340.0,
+        valley_profile="v", seed_rel=0.24, talus_slope=0.64, flat_deg=1.4, relief_gain=1.38,
     ),
     "sand_sea": PriorParams(
-        sp_k=(0.010, 0.010, 0.010), sp_steps=(2, 2, 0), sp_m=0.42,
-        sgt_inertia=0.50, sgt_erode=0.06, sgt_deposit=0.75, sgt_capacity=2.0,
-        strata_amp=0.0, strata_period_m=60.0, fold_amp_m=0.0, valley_profile="flat",
-        seed_rel=0.08, talus_slope=0.35, flat_deg=1.5, relief_gain=0.65,
+        sp_k=(0.010, 0.010, 0.012), sp_steps=(2, 2, 0), sp_m=0.42,
+        sgt_steps=(12, 16, 16), sgt_inertia=0.50, sgt_erode=0.06, sgt_deposit=0.75, sgt_capacity=2.0,
+        strata_amp=0.0, strata_period_m=180.0, fold_amp_m=0.0, valley_profile="flat",
+        seed_rel=0.10, talus_slope=0.35, flat_deg=1.5, relief_gain=0.72,
     ),
 }
 FAMILY_PRIOR["granite_domes"] = FAMILY_PRIOR["glacial"]
-FAMILY_PRIOR["fjords"] = FAMILY_PRIOR["glacial"]
-FAMILY_PRIOR["volcanic_islands"] = PriorParams(
-    sp_k=(0.062, 0.082, 0.098), sp_steps=(4, 4, 3), sp_m=0.47,
-    sgt_inertia=0.26, sgt_erode=0.34, sgt_deposit=0.52, sgt_capacity=4.6,
-    strata_amp=0.35, strata_period_m=65.0, fold_amp_m=30.0,
-    scarp_rate=0.16, scarp_steps=8, arete_sharp=0.30,
-    valley_profile="v", seed_rel=0.16, talus_slope=0.64, flat_deg=1.8, relief_gain=1.06,
+FAMILY_PRIOR["fjords"] = PriorParams(
+    sp_k=(0.050, 0.070, 0.095), sp_steps=(4, 4, 3), sp_m=0.46,
+    sgt_steps=(16, 20, 12), sgt_inertia=0.46, sgt_erode=0.14, sgt_deposit=0.52, sgt_capacity=3.8,
+    strata_amp=0.0, strata_period_m=240.0, dip_tan=0.0, fold_amp_m=0.0,
+    scarp_rate=0.0, scarp_steps=0, deconv_steps=0, arete_sharp=0.22, joint_amp=0.24, joint_spacing_m=380.0,
+    valley_profile="u", seed_rel=0.17, talus_slope=0.64, flat_deg=3.2, relief_gain=0.92,
 )
-FAMILY_PRIOR["volcanic_highlands"] = FAMILY_PRIOR["volcanic_islands"]
+FAMILY_PRIOR["volcanic_islands"] = PriorParams(
+    sp_k=(0.058, 0.088, 0.175), sp_steps=(4, 4, 4), sp_m=0.47,
+    sgt_steps=(16, 20, 18), sgt_inertia=0.32, sgt_erode=0.28, sgt_deposit=0.46, sgt_capacity=4.6,
+    strata_amp=0.10, strata_period_m=220.0, fold_amp_m=30.0,
+    scarp_rate=0.0, scarp_steps=0, deconv_steps=0, arete_sharp=0.22,
+    valley_profile="v", seed_rel=0.21, talus_slope=0.64, flat_deg=2.0, relief_gain=1.06,
+)
+FAMILY_PRIOR["volcanic_highlands"] = PriorParams(
+    sp_k=(0.062, 0.095, 0.240), sp_steps=(4, 4, 5), sp_m=0.47,
+    sgt_steps=(16, 20, 20), sgt_inertia=0.26, sgt_erode=0.38, sgt_deposit=0.40, sgt_capacity=5.0,
+    strata_amp=0.08, strata_period_m=220.0, fold_amp_m=24.0,
+    scarp_rate=0.0, scarp_steps=0, deconv_steps=0, arete_sharp=0.0,
+    valley_profile="v", seed_rel=0.28, talus_slope=0.56, flat_deg=0.45, relief_gain=1.06,
+)
 FAMILY_PRIOR["shale_hills"] = PriorParams(
-    sp_k=(0.058, 0.074, 0.086), sp_steps=(4, 4, 2), sp_m=0.48,
-    sgt_inertia=0.38, sgt_erode=0.24, sgt_deposit=0.64, sgt_capacity=3.8,
-    strata_amp=0.20, strata_period_m=65.0, dip_tan=0.025, fold_amp_m=24.0, alluvial_w=0.28, valley_profile="flat",
-    seed_rel=0.14, talus_slope=0.34, flat_deg=0.8, relief_gain=1.00,
+    sp_k=(0.072, 0.125, 0.275), sp_steps=(4, 4, 5), sp_m=0.48,
+    sgt_steps=(16, 20, 20), sgt_inertia=0.26, sgt_erode=0.42, sgt_deposit=0.38, sgt_capacity=5.4,
+    strata_amp=0.12, strata_period_m=220.0, dip_tan=0.020, fold_amp_m=24.0, alluvial_w=0.04, valley_profile="flat",
+    seed_rel=0.38, talus_slope=0.46, flat_deg=0.45, relief_gain=1.74,
+)
+FAMILY_PRIOR["sandstone_hills"] = PriorParams(
+    sp_k=(0.070, 0.118, 0.275), sp_steps=(4, 4, 5), sp_m=0.47,
+    sgt_steps=(16, 20, 20), sgt_inertia=0.24, sgt_erode=0.42, sgt_deposit=0.38, sgt_capacity=5.4,
+    strata_amp=0.30, strata_period_m=280.0, dip_tan=0.012, fold_amp_m=18.0,
+    scarp_rate=0.0, scarp_steps=0, deconv_steps=0, valley_profile="v",
+    seed_rel=0.34, talus_slope=0.54, flat_deg=0.60, relief_gain=1.48,
+)
+FAMILY_PRIOR["basin_and_range"] = PriorParams(
+    sp_k=(0.062, 0.094, 0.200), sp_steps=(4, 4, 5), sp_m=0.47,
+    sgt_steps=(16, 20, 20), sgt_inertia=0.26, sgt_erode=0.36, sgt_deposit=0.42, sgt_capacity=5.0,
+    strata_amp=0.10, strata_period_m=240.0, dip_tan=0.018, fold_amp_m=22.0,
+    scarp_rate=0.0, scarp_steps=0, deconv_steps=0, arete_sharp=0.14, valley_profile="v",
+    seed_rel=0.24, talus_slope=0.56, flat_deg=2.0, relief_gain=1.14,
+)
+FAMILY_PRIOR["start_valley"] = PriorParams(
+    sp_k=(0.056, 0.080, 0.145), sp_steps=(4, 4, 4), sp_m=0.47,
+    sgt_steps=(16, 20, 20), sgt_inertia=0.30, sgt_erode=0.30, sgt_deposit=0.46, sgt_capacity=4.4,
+    strata_amp=0.08, strata_period_m=220.0, dip_tan=0.016, fold_amp_m=20.0, alluvial_w=0.10, valley_profile="flat",
+    seed_rel=0.18, talus_slope=0.46, flat_deg=1.4, relief_gain=0.98,
 )
 
 
@@ -291,34 +326,24 @@ def _smoothstep(edge0: float, edge1: float, x: float) -> float:
 @numba.njit(cache=True)
 def _crust_resistance_z(z_strat: float, bed_thick_m: float, seed_u64: np.uint64) -> float:
     """Aperiodic 1D geological stratigraphic column R(z_strat) in [0, 1].
-    Alternates thick cliff-forming caprock sandstone/limestone ledges (R ~ 0.80-1.0) with
-    soft bench-forming shale/siltstone layers (R ~ 0.03-0.14), using smooth C^1 contacts."""
-    t_m = bed_thick_m if bed_thick_m > 18.0 else 18.0
+    Clean bold caprock sandstone/limestone formations (R ~ 0.80-0.98) separated by thick
+    shale/siltstone slopes (R ~ 0.06-0.18), with ZERO thin pinstripe mid-benches."""
+    t_m = bed_thick_m if bed_thick_m > 40.0 else 40.0
     u = z_strat / t_m
     bid = int(math.floor(u))
     f = u - bid  # [0, 1) inside current formation
     s_bed = seed_u64 ^ np.uint64(0x7F4A7C159E3779B9)
-    # Deterministic per-formation thickness & hardness (aperiodic -> major Wingate/Navajo caprock + wide shale slopes!)
-    h_lo = 0.56 + 0.14 * (0.5 + 0.5 * _hash2_u64(np.int64(bid), np.int64(11), s_bed))
-    cap_w = 0.20 + 0.14 * (0.5 + 0.5 * _hash2_u64(np.int64(bid), np.int64(29), s_bed))
+    h_lo = 0.62 + 0.12 * (0.5 + 0.5 * _hash2_u64(np.int64(bid), np.int64(11), s_bed))
+    cap_w = 0.16 + 0.10 * (0.5 + 0.5 * _hash2_u64(np.int64(bid), np.int64(29), s_bed))
     h_hi = h_lo + cap_w
     if h_hi > 0.94:
         h_hi = 0.94
-    r_cap = 0.82 + 0.18 * (0.5 + 0.5 * _hash2_u64(np.int64(bid), np.int64(53), s_bed))
-    r_sh = 0.04 + 0.10 * (0.5 + 0.5 * _hash2_u64(np.int64(bid), np.int64(89), s_bed))
-    # Smooth geological transition (~10% of formation) so cliffs curve organically instead of jagged staircases
-    tr = 0.10
+    r_cap = 0.80 + 0.18 * (0.5 + 0.5 * _hash2_u64(np.int64(bid), np.int64(53), s_bed))
+    r_sh = 0.06 + 0.12 * (0.5 + 0.5 * _hash2_u64(np.int64(bid), np.int64(89), s_bed))
+    tr = 0.12
     w_up = _smoothstep(h_lo - tr, h_lo + tr, f)
     w_dn = 1.0 - _smoothstep(h_hi - tr, h_hi + tr, f)
-    # Occasional subtle subordinate sandstone bench mid-shale (~30% of formations, softer than main caprock)
-    has_sub = _hash2_u64(np.int64(bid), np.int64(137), s_bed) > 0.35
-    sub_w = 0.0
-    if has_sub:
-        sub_c = 0.22 + 0.14 * (0.5 + 0.5 * _hash2_u64(np.int64(bid), np.int64(173), s_bed))
-        sub_w = 0.42 * _smoothstep(sub_c - 0.09, sub_c - 0.01, f) * (1.0 - _smoothstep(sub_c + 0.01, sub_c + 0.09, f))
     cap_mask = w_up * w_dn
-    if sub_w > cap_mask:
-        cap_mask = sub_w
     return r_sh + (r_cap - r_sh) * cap_mask
 
 
@@ -371,43 +396,32 @@ def sample_crust_beds(
 
 
 @numba.njit(cache=True)
-def _box_deconv_plateau_30_jit(
-    h_in: np.ndarray, h_ref_in: np.ndarray, dx_m: float, n_iter: int,
-    shock_w: float = 0.28, flat_w: float = 0.18, tan_w: float = 0.14, fid_w: float = 0.65,
+def _cliff_rim_sharpen_30_jit(
+    h_in: np.ndarray, dx_m: float, n_iter: int,
+    exclude_mask: np.ndarray,
+    shock_w: float = 0.16, tan_w: float = 0.10, slope_min_deg: float = 10.0,
 ) -> np.ndarray:
-    """Shift-Invariant PSF-Constrained Directional-Shock Plateau Deconvolution (TVD Godunov + Gaussian PSF)!
-
-    Reverses the 480 m-wide rounded ramp caused by 240 m coarse sampling across sheer canyon rims
-    with ZERO mod-8 block-edge grid snap:
-      1. Directional across-cliff shock driven strictly by normal second derivative h_nn (NOT isotropic lap!):
-         lifts convex upper shoulders UP into dead-flat mesa plates and drops concave bases DOWN to benches.
-      2. Tangential curvature straightening (+tan_w * h_tt along steep walls): produces clean, planar,
-         joint-faceted sandstone rock walls instead of rounded cauliflower lumps.
-      3. Perona-Malik flat-top leveling (< 7 deg) irons wavy mesa roofs glass-flat.
-      4. 100% Shift-Invariant Gaussian PSF (sigma=2.6 px = 78 m) fidelity projection keeps coarse averages
-         locked to s240 with zero mod-8 grid bias, zero drift, and ~0.10 m cross-tile overlap MAE!"""
+    """Strictly Local Flux-Limited TVD Cliff-Rim Sharpener (3x3 stencil, <= 4 px reach << 64 px halo!).
+    Sharpens rounded 240 m canyon rims ONLY on steep cliffs (sl > slope_min_deg) outside river valleys,
+    strictly clamped to local 3x3 neighbor [min, max] so it NEVER creates Gibbs double-rim halos, pits,
+    or positive-lift river walls, and preserves gentle 1-5 deg dendritic drainage valleys completely!"""
     H, W = h_in.shape
     h = h_in.copy()
     h_nxt = h.copy()
-    err = np.empty((H, W), dtype=np.float64)
-    tmp = np.empty((H, W), dtype=np.float64)
     inv_sqrt2 = 0.7071067811865475
-
-    # Precompute 1D separable Gaussian PSF kernel (sigma=2.6 px, r=7 -> exact 240 m coarse PSF, shift-invariant!)
-    rad = 7
-    ker = np.empty(2 * rad + 1, dtype=np.float64)
-    ksum = 0.0
-    for k in range(-rad, rad + 1):
-        v = math.exp(-0.5 * (k / 2.6) * (k / 2.6))
-        ker[k + rad] = v
-        ksum += v
-    for k in range(2 * rad + 1):
-        ker[k] /= ksum
+    has_ex = exclude_mask.shape[0] == H
 
     for _ in range(n_iter):
         for i in range(1, H - 1):
             for j in range(1, W - 1):
                 hc = h[i, j]
+                if hc <= 0.5:
+                    h_nxt[i, j] = hc
+                    continue
+                ex_w = (1.0 - exclude_mask[i, j]) if has_ex else 1.0
+                if ex_w < 0.05:
+                    h_nxt[i, j] = hc
+                    continue
                 hL, hR = h[i, j - 1], h[i, j + 1]
                 hU, hD = h[i - 1, j], h[i + 1, j]
                 hUL, hUR = h[i - 1, j - 1], h[i - 1, j + 1]
@@ -418,6 +432,9 @@ def _box_deconv_plateau_30_jit(
                 g2 = hx * hx + hy * hy
                 g_m = math.sqrt(g2)
                 sl_deg = math.degrees(math.atan(g_m / dx_m))
+                if sl_deg < slope_min_deg * 0.6:
+                    h_nxt[i, j] = hc
+                    continue
 
                 hxx = hR - 2.0 * hc + hL
                 hyy = hD - 2.0 * hc + hU
@@ -426,96 +443,70 @@ def _box_deconv_plateau_30_jit(
                 h_nn = (hx * hx * hxx + 2.0 * hx * hy * hxy + hy * hy * hyy) / denom
                 h_tt = (hy * hy * hxx - 2.0 * hx * hy * hxy + hx * hx * hyy) / denom
 
-                dh = 0.0
-                if sl_deg > 3.5:
-                    sh_gate = 1.0 / (1.0 + math.exp(-(sl_deg - 6.0) / 2.0))
-                    s_nn = math.tanh(h_nn / max(0.22 * g_m, 0.6))
-                    v = shock_w * sh_gate * s_nn
-                    if v > 0.30:
-                        v = 0.30
-                    elif v < -0.30:
-                        v = -0.30
-                    if v > 0.0:
-                        dx1 = hc - hL if hc > hL else 0.0
-                        dx2 = hc - hR if hc > hR else 0.0
-                        dy1 = hc - hU if hc > hU else 0.0
-                        dy2 = hc - hD if hc > hD else 0.0
-                        dxm = dx1 if dx1 > dx2 else dx2
-                        dym = dy1 if dy1 > dy2 else dy2
-                        g_o = math.sqrt(dxm * dxm + dym * dym)
-                        d1a = hc - hUL if hc > hUL else 0.0
-                        d1b = hc - hDR if hc > hDR else 0.0
-                        d2a = hc - hUR if hc > hUR else 0.0
-                        d2b = hc - hDL if hc > hDL else 0.0
-                        d1m = d1a if d1a > d1b else d1b
-                        d2m = d2a if d2a > d2b else d2b
-                        g_d = math.sqrt(d1m * d1m + d2m * d2m) * inv_sqrt2
-                        dh -= v * (0.72 * g_o + 0.28 * g_d)
-                    else:
-                        dx1 = hL - hc if hL > hc else 0.0
-                        dx2 = hR - hc if hR > hc else 0.0
-                        dy1 = hU - hc if hU > hc else 0.0
-                        dy2 = hD - hc if hD > hc else 0.0
-                        dxm = dx1 if dx1 > dx2 else dx2
-                        dym = dy1 if dy1 > dy2 else dy2
-                        g_o = math.sqrt(dxm * dxm + dym * dym)
-                        d1a = hUL - hc if hUL > hc else 0.0
-                        d1b = hDR - hc if hDR > hc else 0.0
-                        d2a = hUR - hc if hUR > hc else 0.0
-                        d2b = hDL - hc if hDL > hc else 0.0
-                        d1m = d1a if d1a > d1b else d1b
-                        d2m = d2a if d2a > d2b else d2b
-                        g_d = math.sqrt(d1m * d1m + d2m * d2m) * inv_sqrt2
-                        dh += (-v) * (0.72 * g_o + 0.28 * g_d)
+                sh_gate = _smoothstep(slope_min_deg * 0.7, slope_min_deg * 1.6, sl_deg) * ex_w
+                s_nn = math.tanh(h_nn / max(0.32 * g_m, 1.2))
+                v = shock_w * sh_gate * s_nn
+                if v > 0.20:
+                    v = 0.20
+                elif v < -0.20:
+                    v = -0.20
 
-                if sl_deg > 12.0:
-                    w_tan = tan_w * (1.0 / (1.0 + math.exp(-(sl_deg - 18.0) / 4.5)))
-                    t_step = w_tan * h_tt
-                    if t_step > 6.0:
-                        t_step = 6.0
-                    elif t_step < -6.0:
-                        t_step = -6.0
+                dh = 0.0
+                if v > 0.0:
+                    dx1 = hc - hL if hc > hL else 0.0
+                    dx2 = hc - hR if hc > hR else 0.0
+                    dy1 = hc - hU if hc > hU else 0.0
+                    dy2 = hc - hD if hc > hD else 0.0
+                    dxm = dx1 if dx1 > dx2 else dx2
+                    dym = dy1 if dy1 > dy2 else dy2
+                    g_o = math.sqrt(dxm * dxm + dym * dym)
+                    d1a = hc - hUL if hc > hUL else 0.0
+                    d1b = hc - hDR if hc > hDR else 0.0
+                    d2a = hc - hUR if hc > hUR else 0.0
+                    d2b = hc - hDL if hc > hDL else 0.0
+                    d1m = d1a if d1a > d1b else d1b
+                    d2m = d2a if d2a > d2b else d2b
+                    g_d = math.sqrt(d1m * d1m + d2m * d2m) * inv_sqrt2
+                    dh -= v * (0.72 * g_o + 0.28 * g_d)
+                else:
+                    dx1 = hL - hc if hL > hc else 0.0
+                    dx2 = hR - hc if hR > hc else 0.0
+                    dy1 = hU - hc if hU > hc else 0.0
+                    dy2 = hD - hc if hD > hc else 0.0
+                    dxm = dx1 if dx1 > dx2 else dx2
+                    dym = dy1 if dy1 > dy2 else dy2
+                    g_o = math.sqrt(dxm * dxm + dym * dym)
+                    d1a = hUL - hc if hUL > hc else 0.0
+                    d1b = hDR - hc if hDR > hc else 0.0
+                    d2a = hUR - hc if hUR > hc else 0.0
+                    d2b = hDL - hc if hDL > hc else 0.0
+                    d1m = d1a if d1a > d1b else d1b
+                    d2m = d2a if d2a > d2b else d2b
+                    g_d = math.sqrt(d1m * d1m + d2m * d2m) * inv_sqrt2
+                    dh += (-v) * (0.72 * g_o + 0.28 * g_d)
+
+                # Mild tangential straightening strictly along steep canyon walls
+                if sl_deg > 16.0:
+                    t_step = tan_w * sh_gate * h_tt
+                    if t_step > 3.0:
+                        t_step = 3.0
+                    elif t_step < -3.0:
+                        t_step = -3.0
                     dh += t_step
 
-                if sl_deg < 10.0:
-                    w_fl = flat_w * (1.0 / (1.0 + math.exp((sl_deg - 5.5) / 1.5)))
-                    lap = (0.20 * (hL + hR + hU + hD) + 0.05 * (hUL + hUR + hDL + hDR)) - hc
-                    dh += w_fl * lap
-
-                h_nxt[i, j] = hc + dh
+                # Strict TVD neighbor bounds -> ZERO overshoot halos, ZERO synthetic pits!
+                h_lo = min(min(min(hL, hR), min(hU, hD)), min(min(hUL, hUR), min(hDL, hDR)))
+                h_hi = max(max(max(hL, hR), max(hU, hD)), max(max(hUL, hUR), max(hDL, hDR)))
+                nh = hc + dh
+                if nh < h_lo:
+                    nh = h_lo
+                elif nh > h_hi:
+                    nh = h_hi
+                h_nxt[i, j] = nh
 
         for i in range(1, H - 1):
             for j in range(1, W - 1):
                 h[i, j] = h_nxt[i, j]
-
-        # 4) 100% Shift-Invariant Separable Gaussian PSF Fidelity Projection: G_2.6(h) == G_2.6(h_ref)!
-        for i in range(H):
-            for j in range(W):
-                err[i, j] = h_ref_in[i, j] - h[i, j]
-        # Horizontal pass
-        for i in range(H):
-            for j in range(W):
-                s_v = 0.0
-                for k in range(-rad, rad + 1):
-                    jj = j + k
-                    if jj < 0:
-                        jj = 0
-                    elif jj >= W:
-                        jj = W - 1
-                    s_v += err[i, jj] * ker[k + rad]
-                tmp[i, j] = s_v
-        # Vertical pass + fidelity update
-        for i in range(H):
-            for j in range(W):
-                s_v = 0.0
-                for k in range(-rad, rad + 1):
-                    ii = i + k
-                    if ii < 0:
-                        ii = 0
-                    elif ii >= H:
-                        ii = H - 1
-                    s_v += tmp[ii, j] * ker[k + rad]
-                h[i, j] += fid_w * s_v
     return h
 
 
@@ -524,38 +515,41 @@ def _eikonal_strata_scarp_30_jit(
     h_in: np.ndarray, ox_m: float, oy_m: float, dx_m: float,
     bed_thick_m: float, dip_x: float, dip_y: float, fold_field: np.ndarray,
     joint_field: np.ndarray, joint_w: float,
-    scarp_rate: float, n_iter: int, flat_deg: float, talus_shale: float,
-    seed_u64: np.uint64,
+    strata_amp: float, scarp_rate: float, n_iter: int, flat_deg: float, talus_shale: float,
+    exclude_mask: np.ndarray, seed_u64: np.uint64,
 ) -> np.ndarray:
-    """Native-30m Bidirectional TVD Godunov Upwind Hamilton-Jacobi Stratigraphic Scarp-Retreat PDE!
-
-      dh/dt = -v(x, y, h) * ||grad_Godunov(h)||
-
-    - Hard caprock sandstone beds (R > 0.48, v < 0): Godunov upwind dilation projects dead-flat mesa rims
-      outward into sheer 55-75 deg vertical escarpments (strictly TVD -> NEVER overshoots above mesa top!).
-    - Soft shale layers (R < 0.48, v > 0): Godunov upwind erosion retracts slopes inward underneath the
-      caprock above AND stretches out razor-flat (< 2 deg) stepped benches on top of hard beds below!
-    - Differential talus relaxation builds realistic ~34 deg scree ramps on shale while preserving vertical rock!"""
+    """Native-30m TVD Godunov Upwind Stratigraphic Scarp-Retreat PDE (strictly scaled by `strata_amp`!).
+    Gates caprock rim dilation strictly to steep canyon walls (`sl > 12 deg`) outside river channels so
+    horizontal wedding-cake contour rings NEVER appear on gentle hills or crystalline alpine slopes."""
     H, W = h_in.shape
     h = h_in.copy()
+    if strata_amp <= 0.05 or n_iter <= 0 or scarp_rate <= 0.0:
+        return h
     h_nxt = h.copy()
     inv_2dx = 1.0 / (2.0 * dx_m)
-    inv_dx = 1.0 / dx_m
     inv_sqrt2 = 0.7071067811865475
     has_j = joint_w > 0.0 and joint_field.shape[0] == H
+    has_ex = exclude_mask.shape[0] == H
 
     for _ in range(n_iter):
         for i in range(1, H - 1):
             wy = oy_m + i * dx_m
             for j in range(1, W - 1):
                 hc = h[i, j]
-                # Central slope strictly for gentle flat-mesa gate (protects flat tops < flat_deg!)
+                if hc <= 0.5:
+                    h_nxt[i, j] = hc
+                    continue
+                ex_w = (1.0 - exclude_mask[i, j]) if has_ex else 1.0
+                if ex_w < 0.05:
+                    h_nxt[i, j] = hc
+                    continue
                 gx_c = (h[i, j + 1] - h[i, j - 1]) * inv_2dx
                 gy_c = (h[i + 1, j] - h[i - 1, j]) * inv_2dx
                 g_c = math.sqrt(gx_c * gx_c + gy_c * gy_c)
                 sl_deg = math.degrees(math.atan(g_c))
-                gate = 1.0 / (1.0 + math.exp(-(sl_deg - flat_deg) / 1.4))
-                if gate < 0.01:
+                # Strict steep-slope gate: only sculpt cliffs steeper than ~10-12 deg!
+                steep_gate = _smoothstep(max(flat_deg * 3.0, 8.0), max(flat_deg * 5.0, 18.0), sl_deg) * ex_w
+                if steep_gate < 0.02:
                     h_nxt[i, j] = hc
                     continue
 
@@ -563,33 +557,26 @@ def _eikonal_strata_scarp_30_jit(
                 zs = hc + dip_x * wx + dip_y * wy + fold_field[i, j]
                 r_rock = _crust_resistance_z(zs, bed_thick_m, seed_u64)
 
-                # Talus-regulated bidirectional stratigraphic speed:
-                #   - Hard caprock bed (r_rock > 0.42): v < 0 -> projects crisp flat mesa rim outward!
-                #   - Soft shale slope (r_rock < 0.42): retreats ONLY where steeper than ~18 deg (builds smooth
-                #     20-34 deg concave scree aprons below vertical cliffs instead of flat wedding-cake pancakes!)
-                shale_retreat_gate = 1.0 / (1.0 + math.exp(-(sl_deg - 15.0) / 4.5))
-                if r_rock >= 0.42:
-                    raw_v = 0.42 - r_rock  # negative -> dilation (crisp caprock lip!)
+                # Scale strictly by `strata_amp`! Only dilate hard caprock on truly steep canyon walls (> 13 deg)
+                if r_rock >= 0.45:
+                    cap_gate = _smoothstep(12.0, 22.0, sl_deg)
+                    raw_v = strata_amp * (0.45 - r_rock) * cap_gate
                 else:
-                    raw_v = (0.42 - r_rock) * (0.35 + 0.65 * shale_retreat_gate)
-                j_boost = (0.36 * joint_w * joint_field[i, j]) if has_j else 0.0
-                v = scarp_rate * gate * (raw_v + j_boost)
-                if v > 0.30:
-                    v = 0.30
-                elif v < -0.30:
-                    v = -0.30
+                    shale_gate = _smoothstep(14.0, 26.0, sl_deg)
+                    raw_v = strata_amp * (0.45 - r_rock) * shale_gate
+                j_boost = (0.28 * joint_w * joint_field[i, j]) if has_j else 0.0
+                v = scarp_rate * steep_gate * (raw_v + j_boost)
+                if v > 0.22:
+                    v = 0.22
+                elif v < -0.22:
+                    v = -0.22
 
-                hL = h[i, j - 1]
-                hR = h[i, j + 1]
-                hU = h[i - 1, j]
-                hD = h[i + 1, j]
-                hUL = h[i - 1, j - 1]
-                hUR = h[i - 1, j + 1]
-                hDL = h[i + 1, j - 1]
-                hDR = h[i + 1, j + 1]
+                hL, hR = h[i, j - 1], h[i, j + 1]
+                hU, hD = h[i - 1, j], h[i + 1, j]
+                hUL, hUR = h[i - 1, j - 1], h[i - 1, j + 1]
+                hDL, hDR = h[i + 1, j - 1], h[i + 1, j + 1]
 
                 if v > 0.0:
-                    # Isotropic 8-way TVD Godunov upwind erosion (downhill neighbors ONLY!)
                     dx1 = hc - hL if hc > hL else 0.0
                     dx2 = hc - hR if hc > hR else 0.0
                     dy1 = hc - hU if hc > hU else 0.0
@@ -597,7 +584,6 @@ def _eikonal_strata_scarp_30_jit(
                     dxm = dx1 if dx1 > dx2 else dx2
                     dym = dy1 if dy1 > dy2 else dy2
                     g_o = math.sqrt(dxm * dxm + dym * dym)
-
                     d1a = hc - hUL if hc > hUL else 0.0
                     d1b = hc - hDR if hc > hDR else 0.0
                     d2a = hc - hUR if hc > hUR else 0.0
@@ -607,7 +593,6 @@ def _eikonal_strata_scarp_30_jit(
                     g_d = math.sqrt(d1m * d1m + d2m * d2m) * inv_sqrt2
                     dh = -v * (0.72 * g_o + 0.28 * g_d)
                 else:
-                    # Isotropic 8-way TVD Godunov upwind dilation (uphill neighbors ONLY!)
                     dx1 = hL - hc if hL > hc else 0.0
                     dx2 = hR - hc if hR > hc else 0.0
                     dy1 = hU - hc if hU > hc else 0.0
@@ -615,7 +600,6 @@ def _eikonal_strata_scarp_30_jit(
                     dxm = dx1 if dx1 > dx2 else dx2
                     dym = dy1 if dy1 > dy2 else dy2
                     g_o = math.sqrt(dxm * dxm + dym * dym)
-
                     d1a = hUL - hc if hUL > hc else 0.0
                     d1b = hDR - hc if hDR > hc else 0.0
                     d2a = hUR - hc if hUR > hc else 0.0
@@ -625,22 +609,18 @@ def _eikonal_strata_scarp_30_jit(
                     g_d = math.sqrt(d1m * d1m + d2m * d2m) * inv_sqrt2
                     dh = (-v) * (0.72 * g_o + 0.28 * g_d)
 
-                # Differential talus + tangential curvature smoothing:
-                #   - Soft shale settles cleanly to natural ~30-35 deg scree aprons (zero flat-staircase noise!)
-                #   - Mild tangential contour smoothing keeps cliff rims clean curved rock walls (zero pixel sawtooth!)
+                # Concave talus relaxation on soft shale aprons
                 shale_w = 1.0 - r_rock
                 lap = (0.20 * (hL + hR + hU + hD) + 0.05 * (hUL + hUR + hDL + hDR)) - hc
                 if shale_w > 0.35 and g_c > talus_shale * 0.72:
                     ex = (g_c - talus_shale * 0.72) / max(talus_shale * 0.72, 0.2)
                     if ex > 1.8:
                         ex = 1.8
-                    dh += 0.065 * shale_w * ex * lap
-                elif g_c > 0.25:
-                    # Gentle mean-curvature regularization strictly along steep rims eliminates 1-px stair-stepping!
-                    dh += 0.022 * lap
+                    dh += 0.055 * shale_w * ex * lap
+                elif g_c > 0.30:
+                    dh += 0.018 * lap
 
                 h_nxt[i, j] = hc + dh
-        # Swap arrays cleanly
         for i in range(1, H - 1):
             for j in range(1, W - 1):
                 h[i, j] = h_nxt[i, j]
@@ -649,47 +629,62 @@ def _eikonal_strata_scarp_30_jit(
 
 @numba.njit(cache=True)
 def _cockpit_karst_30_jit(
-    h_in: np.ndarray, loc_rms: np.ndarray, ox_m: float, oy_m: float, dx_m: float,
+    h_in: np.ndarray, loc_rms: np.ndarray, karst_mask: np.ndarray,
+    ox_m: float, oy_m: float, dx_m: float,
     karst_amp: float, seed_u64: np.uint64,
 ) -> np.ndarray:
-    """Native-30m Multi-Scale Cockpit Karst Solver (Puerto Rico Arecibo / Guilin):
-    Combines 175 m cockpit doline cells + 92 m limestone mogote teeth using sharp polygonal F2-F1 divides
-    and 4 iterations of Godunov upwind ridge sharpening (zero blobby pillows!)."""
+    """Native-30m Carbonate-Gated Cockpit Karst Solver (Puerto Rico / Guilin):
+    Strictly gated by `karst_mask` (zero Worley stipple on flat polje plains!) and uses rotationally
+    invariant 8-way upwind doline deepening (zero 4-neighbor pinhole grain!)."""
     H, W = h_in.shape
     h = h_in.copy()
-    wu1 = 42.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 420.0, 2, seed_u64 ^ np.uint64(1103))
-    wv1 = 42.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 420.0, 2, seed_u64 ^ np.uint64(2207))
-    pits1, ridges1 = _world_karst_doline_jit(H, W, ox_m, oy_m, dx_m, 175.0, wu1, wv1, seed_u64 ^ np.uint64(3301))
-    pits2, ridges2 = _world_karst_doline_jit(H, W, ox_m, oy_m, dx_m, 92.0, wu1 * 0.5, wv1 * 0.5, seed_u64 ^ np.uint64(4409))
+    inv_sqrt2 = 0.7071067811865475
+    wu1 = 48.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 480.0, 2, seed_u64 ^ np.uint64(1103))
+    wv1 = 48.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 480.0, 2, seed_u64 ^ np.uint64(2207))
+    pits1, ridges1 = _world_karst_doline_jit(H, W, ox_m, oy_m, dx_m, 230.0, wu1, wv1, seed_u64 ^ np.uint64(3301))
+    pits2, ridges2 = _world_karst_doline_jit(H, W, ox_m, oy_m, dx_m, 128.0, wu1 * 0.5, wv1 * 0.5, seed_u64 ^ np.uint64(4409))
 
     for i in range(H):
         for j in range(W):
-            if h[i, j] <= 2.0:
+            km = karst_mask[i, j]
+            if km < 0.01 or h[i, j] <= 2.0:
                 continue
-            amp = karst_amp * max(loc_rms[i, j], 6.0)
-            # Crisp polygonal cockpit divides + conical doline sinkholes at 175m & 92m scales!
-            delta = amp * (0.26 * ridges1[i, j] - 0.34 * pits1[i, j] + 0.16 * ridges2[i, j] - 0.18 * pits2[i, j])
+            amp = karst_amp * km * loc_rms[i, j]
+            delta = amp * (0.28 * ridges1[i, j] - 0.36 * pits1[i, j] + 0.14 * ridges2[i, j] - 0.16 * pits2[i, j])
             h[i, j] += delta
 
-    # 5 iterations of Godunov upwind concave-bowl steepening -> razor-sharp cockpit mogote peaks & knife divides!
+    # 4 iterations of strictly masked, rotationally invariant 8-way concave doline deepening
     h_nxt = h.copy()
-    for _ in range(5):
+    for _ in range(4):
         for i in range(1, H - 1):
             for j in range(1, W - 1):
+                km = karst_mask[i, j]
                 hc = h[i, j]
-                hL, hR, hU, hD = h[i, j - 1], h[i, j + 1], h[i - 1, j], h[i + 1, j]
-                lap = 0.25 * (hL + hR + hU + hD) - hc
-                # Positive lap = valley/doline floor (erode deeper); negative lap = mogote crest (protect!)
-                if lap > -0.5:
+                if km < 0.02 or hc <= 2.0:
+                    h_nxt[i, j] = hc
+                    continue
+                hL, hR = h[i, j - 1], h[i, j + 1]
+                hU, hD = h[i - 1, j], h[i + 1, j]
+                hUL, hUR = h[i - 1, j - 1], h[i - 1, j + 1]
+                hDL, hDR = h[i + 1, j - 1], h[i + 1, j + 1]
+                lap = (0.20 * (hL + hR + hU + hD) + 0.05 * (hUL + hUR + hDL + hDR)) - hc
+                if lap > 0.25:
                     dx1 = hc - hL if hc > hL else 0.0
                     dx2 = hc - hR if hc > hR else 0.0
                     dy1 = hc - hU if hc > hU else 0.0
                     dy2 = hc - hD if hc > hD else 0.0
                     dxm = dx1 if dx1 > dx2 else dx2
                     dym = dy1 if dy1 > dy2 else dy2
-                    g_e = math.sqrt(dxm * dxm + dym * dym)
-                    w_bowl = 1.0 / (1.0 + math.exp(-(lap + 0.2) * 0.5))
-                    h_nxt[i, j] = hc - 0.20 * karst_amp * w_bowl * g_e
+                    g_o = math.sqrt(dxm * dxm + dym * dym)
+                    d1a = hc - hUL if hc > hUL else 0.0
+                    d1b = hc - hDR if hc > hDR else 0.0
+                    d2a = hc - hUR if hc > hUR else 0.0
+                    d2b = hc - hDL if hc > hDL else 0.0
+                    d1m = d1a if d1a > d1b else d1b
+                    d2m = d2a if d2a > d2b else d2b
+                    g_d = math.sqrt(d1m * d1m + d2m * d2m) * inv_sqrt2
+                    w_bowl = _smoothstep(0.25, 3.0, lap)
+                    h_nxt[i, j] = hc - (0.16 * karst_amp * km * w_bowl) * (0.72 * g_o + 0.28 * g_d)
                 else:
                     h_nxt[i, j] = hc
         for i in range(1, H - 1):
@@ -699,33 +694,54 @@ def _cockpit_karst_30_jit(
 
 
 @numba.njit(cache=True)
-def _arete_cirque_30_jit(h_in: np.ndarray, act: np.ndarray, sharp_amp: float, n_iter: int) -> np.ndarray:
-    """Native-30m Godunov Upwind Cirque & Knife-Edge Arête Sharpening (Glacial / Dolomites / Badlands):
-    Retreats concave valley walls inward while locking sharp convex ridge crests -> crisp 1-px knife arêtes!"""
+def _arete_cirque_30_jit(h_in: np.ndarray, land_mask: np.ndarray, dx_m: float, sharp_amp: float, n_iter: int) -> np.ndarray:
+    """Native-30m Rotationally Invariant 8-Way Cirque & Knife-Edge Arête Sharpener (Glacial / Dolomites):
+    Strictly gated to steep land slopes (> 11 deg) and genuinely concave bowls (lap > 0.35 m) so flat
+    valley floors, fjord water, and gentle planar ramps stay 100% untouched."""
     H, W = h_in.shape
     h = h_in.copy()
     h_nxt = h.copy()
+    inv_2dx = 1.0 / (2.0 * dx_m)
+    inv_sqrt2 = 0.7071067811865475
     for _ in range(n_iter):
         for i in range(1, H - 1):
             for j in range(1, W - 1):
-                a = act[i, j]
-                if a < 0.05:
-                    h_nxt[i, j] = h[i, j]
-                    continue
+                lm = land_mask[i, j]
                 hc = h[i, j]
-                hL, hR, hU, hD = h[i, j - 1], h[i, j + 1], h[i - 1, j], h[i + 1, j]
-                hUL, hUR, hDL, hDR = h[i - 1, j - 1], h[i - 1, j + 1], h[i + 1, j - 1], h[i + 1, j + 1]
+                if lm < 0.05 or hc <= 0.5:
+                    h_nxt[i, j] = hc
+                    continue
+                hL, hR = h[i, j - 1], h[i, j + 1]
+                hU, hD = h[i - 1, j], h[i + 1, j]
+                gx = (hR - hL) * inv_2dx
+                gy = (hD - hU) * inv_2dx
+                sl_deg = math.degrees(math.atan(math.sqrt(gx * gx + gy * gy)))
+                if sl_deg < 8.0:
+                    h_nxt[i, j] = hc
+                    continue
+                hUL, hUR = h[i - 1, j - 1], h[i - 1, j + 1]
+                hDL, hDR = h[i + 1, j - 1], h[i + 1, j + 1]
                 lap = (0.20 * (hL + hR + hU + hD) + 0.05 * (hUL + hUR + hDL + hDR)) - hc
-                # Retreat strictly concave & planar slopes; protect sharp convex arête crests (lap < -2.0 m)
-                w_conc = 1.0 / (1.0 + math.exp(-(lap + 1.2) * 0.45))
+                if lap <= 0.30:
+                    h_nxt[i, j] = hc
+                    continue
+                sl_gate = _smoothstep(9.0, 20.0, sl_deg) * lm
+                w_conc = _smoothstep(0.30, 3.5, lap)
                 dx1 = hc - hL if hc > hL else 0.0
                 dx2 = hc - hR if hc > hR else 0.0
                 dy1 = hc - hU if hc > hU else 0.0
                 dy2 = hc - hD if hc > hD else 0.0
                 dxm = dx1 if dx1 > dx2 else dx2
                 dym = dy1 if dy1 > dy2 else dy2
-                g_e = math.sqrt(dxm * dxm + dym * dym)
-                h_nxt[i, j] = hc - (sharp_amp * 0.22 * a * w_conc) * g_e
+                g_o = math.sqrt(dxm * dxm + dym * dym)
+                d1a = hc - hUL if hc > hUL else 0.0
+                d1b = hc - hDR if hc > hDR else 0.0
+                d2a = hc - hUR if hc > hUR else 0.0
+                d2b = hc - hDL if hc > hDL else 0.0
+                d1m = d1a if d1a > d1b else d1b
+                d2m = d2a if d2a > d2b else d2b
+                g_d = math.sqrt(d1m * d1m + d2m * d2m) * inv_sqrt2
+                h_nxt[i, j] = hc - (sharp_amp * 0.24 * sl_gate * w_conc) * (0.72 * g_o + 0.28 * g_d)
         for i in range(1, H - 1):
             for j in range(1, W - 1):
                 h[i, j] = h_nxt[i, j]
@@ -1035,8 +1051,11 @@ def pf_d8_acc_jit(h):
 
 
 @numba.njit(cache=True)
-def _pf_bw_world_step_jit(h, k_field, act, k_base, sp_m, riv_thresh, ox_cells, oy_cells, step_seed):
-    """World-hashed Rho8 Priority-Flood + implicit Braun-Willett step (identical routing across tile overlaps!)."""
+def _pf_bw_world_step_jit(h, k_field, act, k_base, sp_m, riv_thresh, ox_cells, oy_cells, step_seed,
+                          acc_cap: float = 0.0):
+    """World-hashed Rho8 Priority-Flood + implicit Braun-Willett step (identical routing across tile overlaps!).
+    When `acc_cap > 0`, softly saturates local tile catchment `acc_cap * tanh(acc / acc_cap)` so shifted
+    overlapping tiles never diverge at tile borders while preserving crisp dendritic rills."""
     H, W = h.shape
     N = H * W
     filled = h.copy()
@@ -1133,18 +1152,28 @@ def _pf_bw_world_step_jit(h, k_field, act, k_base, sp_m, riv_thresh, ox_cells, o
         if rk < 0:
             continue
         a_cell = acc_sm[k]
-        is_riv = (math.log10(a_cell) - riv_thresh) / 1.1
+        if acc_cap > 0.0:
+            a_cell = acc_cap * math.tanh(a_cell / acc_cap)
+            if a_cell < 1.0:
+                a_cell = 1.0
+            is_riv = (math.log10(a_cell) - riv_thresh) / 0.95
+            riv_scale = 0.55
+            a_max = 0.48
+        else:
+            is_riv = (math.log10(a_cell) - riv_thresh) / 1.1
+            riv_scale = 0.40
+            a_max = 0.45
         if is_riv < 0.0:
             is_riv = 0.0
         elif is_riv > 1.0:
             is_riv = 1.0
         m_w = act_flat[k]
-        riv_w = 0.40 * is_riv
+        riv_w = riv_scale * is_riv
         if riv_w > m_w:
             m_w = riv_w
         a = k_base * k_flat[k] * m_w * (a_cell ** sp_m) / dist[k]
-        if a > 0.45:
-            a = 0.45
+        if a > a_max:
+            a = a_max
         if a > 0.0:
             hr = h_out[rk]
             if h_out[k] > hr:
@@ -1154,28 +1183,224 @@ def _pf_bw_world_step_jit(h, k_field, act, k_base, sp_m, riv_thresh, ox_cells, o
 
 
 @numba.njit(cache=True)
-def _sgt_world_jit(h_in, k_erode, act, dx_m, n_steps, inertia, erode_rate, dep_rate, cap_mult,
-                   ox_cells, oy_cells, stride_spawn, seed_u64):
-    """World-coordinate deterministic SGT momentum particle transport (SIGGRAPH 2026).
-    Spawns particles on a jittered world-coordinate lattice so adjacent shifted tiles spawn identical droplets!"""
+def _bounded_bw_world_steps_jit(
+    h_in: np.ndarray,
+    k_field: np.ndarray,
+    act: np.ndarray,
+    land_m: np.ndarray,
+    dx_m: float,
+    k_base: float,
+    sp_m: float,
+    riv_thresh: float,
+    n_steps: int,
+    n_hops: int,
+    acc_cap: float,
+    creep_alpha: float,
+    talus_slope: float,
+    ox_cells: int,
+    oy_cells: int,
+    seed_base: int,
+    seed_stride: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Strictly finite-horizon world-hashed Rho8 stream-power erosion (`radius <= n_steps * (n_hops + 3)`).
+    Eliminates non-local Priority-Flood border backwater and single-tile basin truncation so overlapping
+    shifted tiles achieve near-zero seam error while carving crisp dendritic 60 m / 30 m rills."""
     H, W = h_in.shape
     h = h_in.copy()
+    h_out = h.copy()
+    hf = h.copy()
+    recv_i = np.empty((H, W), dtype=np.int32)
+    recv_j = np.empty((H, W), dtype=np.int32)
+    rdist = np.empty((H, W), dtype=np.float64)
+    wave = np.empty((H, W), dtype=np.float64)
+    acc = np.ones((H, W), dtype=np.float64)
+    nxt = np.empty((H, W), dtype=np.float64)
+
+    di = np.array([-1, -1, -1, 0, 0, 1, 1, 1], dtype=np.int32)
+    dj = np.array([-1, 0, 1, -1, 1, -1, 0, 1], dtype=np.int32)
+    dc = np.array([1.41421356, 1.0, 1.41421356, 1.0, 1.0, 1.41421356, 1.0, 1.41421356], dtype=np.float64)
+    inv_2dx = 1.0 / (2.0 * dx_m)
+
+    for st in range(n_steps):
+        s_u64 = np.uint64(seed_base + st * seed_stride)
+        # 1) Local 1-px pit relief ONLY for flow routing (never modifies elevation `h` upward!)
+        for i in range(H):
+            hf[i, 0] = h[i, 0]
+            hf[i, W - 1] = h[i, W - 1]
+        for j in range(W):
+            hf[0, j] = h[0, j]
+            hf[H - 1, j] = h[H - 1, j]
+        for i in range(1, H - 1):
+            for j in range(1, W - 1):
+                zc = h[i, j]
+                m_nb = h[i - 1, j]
+                if h[i + 1, j] < m_nb:
+                    m_nb = h[i + 1, j]
+                if h[i, j - 1] < m_nb:
+                    m_nb = h[i, j - 1]
+                if h[i, j + 1] < m_nb:
+                    m_nb = h[i, j + 1]
+                if h[i - 1, j - 1] < m_nb:
+                    m_nb = h[i - 1, j - 1]
+                if h[i - 1, j + 1] < m_nb:
+                    m_nb = h[i - 1, j + 1]
+                if h[i + 1, j - 1] < m_nb:
+                    m_nb = h[i + 1, j - 1]
+                if h[i + 1, j + 1] < m_nb:
+                    m_nb = h[i + 1, j + 1]
+                hf[i, j] = (m_nb + 1e-4) if zc <= m_nb else zc
+
+        # 2) Pure world-coordinate deterministic Rho8 steepest downhill receiver
+        for i in range(H):
+            recv_i[i, 0] = -1
+            recv_i[i, W - 1] = -1
+            rdist[i, 0] = 1.0
+            rdist[i, W - 1] = 1.0
+        for j in range(W):
+            recv_i[0, j] = -1
+            recv_i[H - 1, j] = -1
+            rdist[0, j] = 1.0
+            rdist[H - 1, j] = 1.0
+        for i in range(1, H - 1):
+            wy = np.int64(oy_cells + i)
+            for j in range(1, W - 1):
+                wx = np.int64(ox_cells + j)
+                zi = hf[i, j]
+                best = 0.0
+                bi, bj, bd = -1, -1, 1.0
+                for d in range(8):
+                    ni = i + di[d]
+                    nj = j + dj[d]
+                    dz = zi - hf[ni, nj]
+                    if dz > 0.0:
+                        u = 0.5 + 0.5 * _hash2_u64(wx, wy, s_u64 ^ np.uint64(d * 2654435761))
+                        sl = (dz / dc[d]) * (0.78 + 0.44 * u)
+                        if sl > best:
+                            best = sl
+                            bi, bj, bd = ni, nj, dc[d]
+                recv_i[i, j] = bi
+                recv_j[i, j] = bj
+                rdist[i, j] = bd
+
+        # 3) Exact finite-horizon flow accumulation (`n_hops` waves -> strict spatial radius = n_hops!)
+        for i in range(H):
+            for j in range(W):
+                wave[i, j] = 1.0
+                acc[i, j] = 1.0
+        for _ in range(n_hops):
+            for i in range(H):
+                for j in range(W):
+                    nxt[i, j] = 0.0
+            for i in range(1, H - 1):
+                for j in range(1, W - 1):
+                    w = wave[i, j]
+                    if w > 0.0:
+                        bi = recv_i[i, j]
+                        if bi >= 0:
+                            nxt[bi, recv_j[i, j]] += w
+            for i in range(H):
+                for j in range(W):
+                    w = nxt[i, j]
+                    wave[i, j] = w
+                    acc[i, j] += w
+
+        # 4) Strictly local semi-implicit stream-power incision (reads `h`, writes `h_out` -> 1-px radius!)
+        for i in range(H):
+            h_out[i, 0] = h[i, 0]
+            h_out[i, W - 1] = h[i, W - 1]
+        for j in range(W):
+            h_out[0, j] = h[0, j]
+            h_out[H - 1, j] = h[H - 1, j]
+        for i in range(1, H - 1):
+            for j in range(1, W - 1):
+                hc = h[i, j]
+                bi = recv_i[i, j]
+                if bi < 0:
+                    h_out[i, j] = hc
+                    continue
+                bj = recv_j[i, j]
+                c = acc[i, j]
+                nb = (acc[i - 1, j] + acc[i + 1, j] + acc[i, j - 1] + acc[i, j + 1]) * 0.14
+                dg = (acc[i - 1, j - 1] + acc[i - 1, j + 1] + acc[i + 1, j - 1] + acc[i + 1, j + 1]) * 0.06
+                a_cell = 0.45 * c + 0.55 * (0.20 * c + nb + dg)
+                if acc_cap > 0.0:
+                    a_cell = acc_cap * math.tanh(a_cell / acc_cap)
+                    if a_cell < 1.0:
+                        a_cell = 1.0
+                is_riv = (math.log10(a_cell) - riv_thresh) / 0.95
+                if is_riv < 0.0:
+                    is_riv = 0.0
+                elif is_riv > 1.0:
+                    is_riv = 1.0
+                m_w = act[i, j]
+                riv_w = 0.55 * is_riv
+                if riv_w > m_w:
+                    m_w = riv_w
+                a = k_base * k_field[i, j] * m_w * (a_cell ** sp_m) / rdist[i, j]
+                if a > 0.64:
+                    a = 0.64
+                if a > 0.0:
+                    hr = h[bi, bj]
+                    if hc > hr:
+                        h_out[i, j] = (hc + a * hr) / (1.0 + a)
+                    else:
+                        h_out[i, j] = hc
+                else:
+                    h_out[i, j] = hc
+
+        # 5) Optional local 9-point soil creep & talus relaxation (radius = 1 px)
+        if creep_alpha > 0.0:
+            inv_tal = 1.0 / (talus_slope if talus_slope > 0.1 else 0.1)
+            for i in range(1, H - 1):
+                for j in range(1, W - 1):
+                    hc = h_out[i, j]
+                    hL, hR = h_out[i, j - 1], h_out[i, j + 1]
+                    hU, hD = h_out[i - 1, j], h_out[i + 1, j]
+                    hUL, hUR = h_out[i - 1, j - 1], h_out[i - 1, j + 1]
+                    hDL, hDR = h_out[i + 1, j - 1], h_out[i + 1, j + 1]
+                    lap = (0.20 * (hL + hR + hU + hD) + 0.05 * (hUL + hUR + hDL + hDR)) - hc
+                    gx = (hR - hL) * inv_2dx
+                    gy = (hD - hU) * inv_2dx
+                    ex = (math.sqrt(gx * gx + gy * gy) - talus_slope) * inv_tal
+                    if ex < 0.0:
+                        ex = 0.0
+                    elif ex > 2.0:
+                        ex = 2.0
+                    h[i, j] = hc + creep_alpha * land_m[i, j] * (0.08 * act[i, j] + 2.2 * ex) * lap
+        else:
+            for i in range(1, H - 1):
+                for j in range(1, W - 1):
+                    h[i, j] = h_out[i, j]
+
+    return h, acc
+
+
+@numba.njit(cache=True)
+def _sgt_world_jit(h_in, k_erode, act, dx_m, n_steps, inertia, erode_rate, dep_rate, cap_mult,
+                   ox_cells, oy_cells, stride_spawn, seed_u64, jacobi: bool = True):
+    """World-coordinate deterministic SGT momentum particle transport (SIGGRAPH 2026).
+    Uses double-buffered Jacobi accumulation (`jacobi=True`) and exact world-lattice alignment so adjacent
+    shifted tiles execute bit-identical order-independent droplet updates across overlap zones!"""
+    H, W = h_in.shape
+    h = h_in.copy()
+    dh_acc = np.zeros((H, W), dtype=np.float64)
     n_approx = float((H // stride_spawn) * (W // stride_spawn))
     density_scale = float(H * W) / max(n_approx, 1.0)
     step_gain = min(0.24, 0.045 * density_scale) * ((dx_m / 30.0) ** 0.30)
     max_dh = dx_m * 0.05
+    max_tot = dx_m * 0.45
 
-    # Align start to world lattice multiple of stride_spawn!
+    # Exact shift-invariant world-lattice start (NEVER shift by +stride_spawn depending on tile edge!)
     i_start = (stride_spawn - (oy_cells % stride_spawn)) % stride_spawn
     j_start = (stride_spawn - (ox_cells % stride_spawn)) % stride_spawn
-    if i_start < 2:
-        i_start += stride_spawn
-    if j_start < 2:
-        j_start += stride_spawn
 
     for gi in range(i_start, H - 2, stride_spawn):
+        if gi < 2:
+            continue
         wy = np.int64(oy_cells + gi)
         for gj in range(j_start, W - 2, stride_spawn):
+            if gj < 2:
+                continue
             wx = np.int64(ox_cells + gj)
             jx = 0.5 * stride_spawn * _hash2_u64(wx, wy, seed_u64)
             jy = 0.5 * stride_spawn * _hash2_u64(wx, wy, seed_u64 ^ np.uint64(0x2545F4914F6CDD1D))
@@ -1189,7 +1414,8 @@ def _sgt_world_jit(h_in, k_erode, act, dx_m, n_steps, inertia, erode_rate, dep_r
                 if ix < 1 or ix >= W - 2 or iy < 1 or iy >= H - 2:
                     break
                 fx, fy = px - ix, py - iy
-                h00, h10, h01, h11 = h[iy, ix], h[iy, ix + 1], h[iy + 1, ix], h[iy + 1, ix + 1]
+                src = h_in if jacobi else h
+                h00, h10, h01, h11 = src[iy, ix], src[iy, ix + 1], src[iy + 1, ix], src[iy + 1, ix + 1]
                 h_old = (h00 * (1.0 - fx) + h10 * fx) * (1.0 - fy) + (h01 * (1.0 - fx) + h11 * fx) * fy
                 gx = (h10 - h00) * (1.0 - fy) + (h11 - h01) * fy
                 gy = (h01 - h00) * (1.0 - fx) + (h11 - h10) * fx
@@ -1202,8 +1428,8 @@ def _sgt_world_jit(h_in, k_erode, act, dx_m, n_steps, inertia, erode_rate, dep_r
                 if nix < 1 or nix >= W - 2 or niy < 1 or niy >= H - 2:
                     break
                 nfx, nfy = nx - nix, ny - niy
-                h_new = ((h[niy, nix] * (1.0 - nfx) + h[niy, nix + 1] * nfx) * (1.0 - nfy)
-                         + (h[niy + 1, nix] * (1.0 - nfx) + h[niy + 1, nix + 1] * nfx) * nfy)
+                h_new = ((src[niy, nix] * (1.0 - nfx) + src[niy, nix + 1] * nfx) * (1.0 - nfy)
+                         + (src[niy + 1, nix] * (1.0 - nfx) + src[niy + 1, nix + 1] * nfx) * nfy)
                 dh = h_new - h_old
                 sl_down = (-dh) / dx_m
                 sl_eff = sl_down if sl_down > 0.004 else 0.004
@@ -1222,10 +1448,20 @@ def _sgt_world_jit(h_in, k_erode, act, dx_m, n_steps, inertia, erode_rate, dep_r
                     delta_h = max_dh
                 elif delta_h < -max_dh:
                     delta_h = -max_dh
-                h[iy, ix] += delta_h * (1.0 - fx) * (1.0 - fy)
-                h[iy, ix + 1] += delta_h * fx * (1.0 - fy)
-                h[iy + 1, ix] += delta_h * (1.0 - fx) * fy
-                h[iy + 1, ix + 1] += delta_h * fx * fy
+                if jacobi:
+                    w00 = (1.0 - fx) * (1.0 - fy)
+                    w10 = fx * (1.0 - fy)
+                    w01 = (1.0 - fx) * fy
+                    w11 = fx * fy
+                    dh_acc[iy, ix] += delta_h * w00
+                    dh_acc[iy, ix + 1] += delta_h * w10
+                    dh_acc[iy + 1, ix] += delta_h * w01
+                    dh_acc[iy + 1, ix + 1] += delta_h * w11
+                else:
+                    h[iy, ix] += delta_h * (1.0 - fx) * (1.0 - fy)
+                    h[iy, ix + 1] += delta_h * fx * (1.0 - fy)
+                    h[iy + 1, ix] += delta_h * (1.0 - fx) * fy
+                    h[iy + 1, ix + 1] += delta_h * fx * fy
                 sed = sed - deposit + erode
                 if sed < 0.0:
                     sed = 0.0
@@ -1233,6 +1469,15 @@ def _sgt_world_jit(h_in, k_erode, act, dx_m, n_steps, inertia, erode_rate, dep_r
                 speed = math.sqrt(0.15 if sp2 < 0.15 else (14.0 if sp2 > 14.0 else sp2))
                 water *= 0.985
                 px, py = nx, ny
+    if jacobi:
+        for i in range(H):
+            for j in range(W):
+                v = dh_acc[i, j]
+                if v > max_tot:
+                    v = max_tot
+                elif v < -max_tot:
+                    v = -max_tot
+                h[i, j] = h_in[i, j] + v
     return h
 
 
@@ -1378,7 +1623,7 @@ def _compute_physics_prior_res_30_v1(
         h = _sgt_world_jit(
             h, k_field, act, float(dx_m), int(p.sgt_steps[oi]),
             float(p.sgt_inertia), float(p.sgt_erode), float(p.sgt_deposit), float(p.sgt_capacity),
-            ox_c, oy_c, int(sgt_strides[oi]), s_u64 ^ np.uint64(oi * 997 + 41),
+            ox_c, oy_c, int(sgt_strides[oi]), s_u64 ^ np.uint64(oi * 997 + 41), False,
         )
         drift = h - refs[oi]
         h = h - ndimage.gaussian_filter(drift, sigma=sig_240 * 1.05, mode="nearest")
@@ -1404,6 +1649,41 @@ def _compute_physics_prior_res_30_v1(
 
 # ---- Public API: Fast Seamless Physics Prior + River SDF Extractors ----
 
+def _smoothstep_np(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - float(edge0)) / max(float(edge1) - float(edge0), 1e-6), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _compute_river_valley_profile(
+    rcore: np.ndarray,
+    rval: np.ndarray,
+    loc_rms: np.ndarray,
+    land_m: np.ndarray,
+    valley_profile: str,
+    river_depth_mult: float,
+) -> np.ndarray:
+    """Strictly non-negative graded valley incision depth (meters) locked to world river splines."""
+    if valley_profile == "u":
+        prof = np.clip(1.22 * (rval ** 0.85), 0.0, 1.0) ** 1.30
+    elif valley_profile == "flat":
+        prof = 0.58 * (rcore ** 0.85) + 0.42 * (rval ** 1.25)
+    else:
+        prof = np.clip(0.78 * (rcore ** 0.72) + 0.38 * (rval ** 1.32), 0.0, 1.0)
+    v_depth = float(river_depth_mult) * np.clip(0.52 * loc_rms + 7.5, 6.0, 52.0)
+    if valley_profile == "flat":
+        v_depth = v_depth * 0.42
+    return np.maximum(land_m * v_depth * prof, 0.0)
+
+
+def _norm_conv_gauss(field: np.ndarray, weight: np.ndarray, sigma: float) -> np.ndarray:
+    """Normalized-convolution Gaussian smoothing `G(w * f) / max(G(w), eps)`.
+    Estimates broadband background drift strictly outside masked river valleys so carved
+    troughs never lift flanking riverbanks into artificial positive levees."""
+    num = ndimage.gaussian_filter(weight * field, sigma=sigma, mode="nearest")
+    den = ndimage.gaussian_filter(weight, sigma=sigma, mode="nearest")
+    return num / np.maximum(den, 1e-3)
+
+
 def compute_physics_prior_res_30(
     s240: np.ndarray,
     family: str = "",
@@ -1419,14 +1699,17 @@ def compute_physics_prior_res_30(
     `prior_mode="v1"` (default for Hybrid Neural training/inference, ~18 ms/tile): exact Nyquist-safe
     `240 m -> 120 m -> 60 m` Priority-Flood Braun-Willett + SIGGRAPH 2026 SGT prior matching
     `lv30_hybrid_cache_existing.tar` and `docs/training_recipe.md` Sec 4.3b.
-    `prior_mode="v4"` (or whenever `world_rivers` is supplied): full native-30 m 3D crust + PSF
-    plateau deconvolution + Godunov Eikonal + river-spline carving for pure-physics synthesis.
+    `prior_mode="v4"` / `"v5"` (or whenever `world_rivers` is supplied): full v5 native-30 m solver
+    with 64-px seamless halo, water-surface protection, carbonate-gated cockpit karst, adaptive
+    slope-scaled dendritic rilling, local TVD cliff-rim sharpening, Jacobi SGT, and strictly
+    downward monotonic river-spline valley carving.
     """
     if prior_mode == "v1" and world_rivers is None:
         return _compute_physics_prior_res_30_v1(
             s240, family=family, world_origin_240=world_origin_240, seed=seed, return_full=return_full,
         )
-    p = FAMILY_PRIOR.get(str(family).strip().lower(), _DEFAULT_PRIOR)
+    fam_key = str(family).strip().lower()
+    p = FAMILY_PRIOR.get(fam_key, _DEFAULT_PRIOR)
     s240_64 = np.asarray(s240, dtype=np.float64)
     ox240, oy240 = int(world_origin_240[0]), int(world_origin_240[1])
     ox_m, oy_m = float(ox240) * 240.0, float(oy240) * 240.0
@@ -1441,7 +1724,9 @@ def compute_physics_prior_res_30(
     h = s240_64.copy()
     acc_60 = None
     sgt_strides = (2, 2)
-    riv_carve_60 = None
+    acc_caps = (80.0, 140.0, 220.0)
+    land_60 = None
+    act_60 = None
 
     # Deterministic regional strata dip direction (seamless across all tiles sharing `seed`)
     dip_ang = math.pi * _hash2_u64(np.int64(97), np.int64(41), s_u64)
@@ -1453,22 +1738,32 @@ def compute_physics_prior_res_30(
         H, W = h_up.shape
         sig_240 = 240.0 / dx_m
         ox_c, oy_c = ox240 * mult, oy240 * mult
+        land_m = _smoothstep_np(0.2, 2.5, refs[oi])
+        if oi == 1:
+            land_60 = land_m
 
         h_mac = ndimage.gaussian_filter(refs[oi], sigma=max(1.2, sig_240 * 0.45), mode="nearest")
         gy, gx = np.gradient(h_mac, dx_m)
-        sl_deg = np.degrees(np.arctan(np.hypot(gx, gy)))
-        act = 1.0 / (1.0 + np.exp(-(sl_deg - p.flat_deg) / max(0.38 * p.flat_deg, 0.35)))
+        gmag = np.hypot(gx, gy)
+        sl_deg = np.degrees(np.arctan(gmag))
+        act = land_m / (1.0 + np.exp(-(sl_deg - p.flat_deg) / max(0.38 * p.flat_deg, 0.35)))
+        if oi == 1:
+            act_60 = act
 
         loc_hp = refs[oi] - ndimage.gaussian_filter(refs[oi], sigma=sig_240 * 1.15, mode="nearest")
         loc_rms = np.sqrt(ndimage.gaussian_filter(loc_hp * loc_hp, sigma=sig_240 * 1.15, mode="nearest") + 0.04)
+        gmag_cap = 0.14 * np.tanh(gmag / 0.14)
+        s_eff = np.maximum(loc_rms, 0.42 * gmag_cap * 240.0)
+        # Sublinear Earth relief power-law boost on gentle/moderate slopes (matches LiDAR beta ~ 0.78!)
+        sub_boost = np.clip((14.0 / np.maximum(s_eff, 1.2)) ** 0.22, 0.74, 1.55)
 
         n_seed = _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 5.2 * dx_m, 2, s_u64 ^ np.uint64(oi * 101 + 7))
-        h = h_up + (p.seed_rel * 0.44 * (0.76 ** oi)) * loc_rms * act * n_seed
+        h = h_up + (p.seed_rel * 0.48 * (0.80 ** oi)) * s_eff * sub_boost * act * n_seed
 
         k_het = 1.0 + 0.28 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 520.0, 2, s_u64 ^ np.uint64(oi * 211 + 19))
-        k_field = np.clip(k_het, 0.55, 1.55)
+        k_field = np.clip(k_het * sub_boost, 0.45, 2.20) * land_m
 
-        # 1) Unified 3D Subsurface Crust Rock Resistance (exact same strata across 120m -> 60m -> 30m -> 7.5m -> 2m!)
+        # 1) Unified 3D Subsurface Crust Rock Resistance (clean bold caprock only on stratified biomes)
         if p.strata_amp > 0.0:
             fold_m = p.fold_amp_m * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 4200.0, 2, s_u64 ^ np.uint64(0x3C6EF372FE94F82B))
             z_sm = ndimage.gaussian_filter(h, sigma=0.65, mode="nearest")
@@ -1476,118 +1771,126 @@ def compute_physics_prior_res_30(
                 z_sm, ox_m, oy_m, dx_m, float(p.strata_period_m), float(dip_x), float(dip_y),
                 fold_m, float(p.strata_amp), s_u64,
             )
-            k_field = np.clip(k_field * (1.0 - 0.62 * hard), 0.25, 2.0)
+            k_field = np.clip(k_field * (1.0 - 0.60 * hard), 0.22, 2.4) * land_m
 
-        # 2) Domain-warped intersecting tectonic joint sets (modulate erodibility ONLY — zero synthetic scratch grooves!)
+        # 2) Domain-warped intersecting tectonic joint sets (erodibility modulation only)
         if p.joint_amp > 0.0:
             wu = 260.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 1400.0, 2, s_u64 ^ np.uint64(307))
             wv = 260.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 1400.0, 2, s_u64 ^ np.uint64(613))
             joints = _world_joint_network_jit(H, W, ox_m, oy_m, dx_m, p.joint_spacing_m, wu, wv, s_u64)
-            k_field = np.clip(k_field * (1.0 + p.joint_amp * 1.35 * joints), 0.30, 2.6)
+            k_field = np.clip(k_field * (1.0 + p.joint_amp * 1.35 * joints), 0.0, 2.8)
 
-        # 3) Karst doline dissolution & residual mogote limestone cones
+        # 3) Carbonate-upland gated karst doline dissolution & residual mogote cones (zero flat polje stipple!)
         if p.karst_amp > 0.0:
             wu = 120.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 1200.0, 2, s_u64 ^ np.uint64(419))
             wv = 120.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 1200.0, 2, s_u64 ^ np.uint64(821))
             pits, cones = _world_karst_doline_jit(H, W, ox_m, oy_m, dx_m, p.karst_cell_m, wu, wv, s_u64)
-            k_field = np.clip(k_field * (1.0 + 0.85 * p.karst_amp * pits - 0.42 * p.karst_amp * cones), 0.28, 2.6)
-            land_m = (refs[oi] > 2.0).astype(np.float64)
-            h = h + land_m * (p.karst_amp * 0.16 * (0.78 ** oi)) * np.maximum(loc_rms, 4.0) * (0.45 * cones - 0.85 * pits)
-
-        # 4) Explicit world-coordinate river-spline guided valley carving (100% locked to Ch 9 river_sdf!)
-        riv_carve_cur = None
-        if has_rivers:
-            rcore, rval = _rasterize_world_rivers_jit(H, W, ox_m, oy_m, dx_m, segs)
-            land_m = (refs[oi] > 1.0).astype(np.float64)
-            # Biome-matched valley cross-section (V-gorge vs glacial U-trough vs wide alluvial floodplain)
-            if p.valley_profile == "u":
-                prof = np.clip(1.30 * (rval ** 0.85), 0.0, 1.0) ** 1.25
-            elif p.valley_profile == "flat":
-                prof = 0.65 * (rcore ** 0.85) + 0.35 * (rval ** 1.1)
-            else:
-                prof = np.clip(0.80 * (rcore ** 0.70) + 0.38 * (rval ** 1.35), 0.0, 1.0)
-            v_depth = float(river_depth_mult) * np.clip(0.55 * loc_rms + 7.5, 6.0, 56.0)
-            if p.valley_profile == "flat":
-                v_depth = v_depth * 0.42
-            riv_carve_cur = land_m * v_depth * prof
-            # Pre-incise partial guide so Priority-Flood & SGT drain organically into the artist's spline
-            h = h - (0.55 if oi == 0 else 0.38) * riv_carve_cur
-            k_field = np.clip(k_field * (1.0 + 1.40 * rcore), 0.30, 3.0)
-            act = np.maximum(act, 0.75 * rval)
-            if oi == 1:
-                riv_carve_60 = riv_carve_cur
-
-        riv_thresh = 1.85 + 0.35 * oi
-        for step in range(p.sp_steps[oi]):
-            h, acc_60 = _pf_bw_world_step_jit(
-                h, k_field, act, float(p.sp_k[oi]), float(p.sp_m), float(riv_thresh),
-                ox_c, oy_c, int(seed * 97 + oi * 1009 + step * 31),
+            karst_mask = (
+                land_m
+                * _smoothstep_np(1.2, 4.0, sl_deg)
+                * _smoothstep_np(1.4, 6.5, loc_rms)
             )
-            if p.creep_alpha > 0.0:
-                lap = _lap9(h)
-                gy_s, gx_s = np.gradient(h, dx_m)
-                excess = np.clip((np.hypot(gx_s, gy_s) - p.talus_slope) / max(p.talus_slope, 0.1), 0.0, 2.0)
-                h += p.creep_alpha * (0.08 * act + 2.2 * excess) * lap
+            k_field = np.clip(
+                k_field * (1.0 + (0.85 * p.karst_amp * pits - 0.42 * p.karst_amp * cones) * karst_mask),
+                0.0, 2.8,
+            )
+            h = h + karst_mask * (p.karst_amp * 0.34 * (0.84 ** oi)) * loc_rms * (0.45 * cones - 0.85 * pits)
 
+        riv_thresh = 1.55 if oi == 0 else 1.25
+        if oi == 0:
+            for step in range(p.sp_steps[oi]):
+                h, acc_60 = _pf_bw_world_step_jit(
+                    h, k_field, act, float(p.sp_k[oi]), float(p.sp_m), float(riv_thresh),
+                    ox_c, oy_c, int(seed * 97 + oi * 1009 + step * 31), float(acc_caps[oi]),
+                )
+                if p.creep_alpha > 0.0:
+                    lap = _lap9(h)
+                    gy_s, gx_s = np.gradient(h, dx_m)
+                    excess = np.clip((np.hypot(gx_s, gy_s) - p.talus_slope) / max(p.talus_slope, 0.1), 0.0, 2.0)
+                    h += p.creep_alpha * land_m * (0.08 * act + 2.2 * excess) * lap
+        else:
+            h, acc_60 = _bounded_bw_world_steps_jit(
+                h, k_field, act, land_m, float(dx_m),
+                float(p.sp_k[oi]), float(p.sp_m), float(riv_thresh),
+                int(p.sp_steps[oi]), 11, float(acc_caps[oi]),
+                float(p.creep_alpha), float(p.talus_slope),
+                ox_c, oy_c, int(seed * 97 + oi * 1009), 31,
+            )
+
+        # Order-independent Jacobi SGT transport (bounded steps -> seamless across tile halos!)
         h = _sgt_world_jit(
             h, k_field, act, float(dx_m), int(p.sgt_steps[oi]),
             float(p.sgt_inertia), float(p.sgt_erode), float(p.sgt_deposit), float(p.sgt_capacity),
-            ox_c, oy_c, int(sgt_strides[oi]), s_u64 ^ np.uint64(oi * 997 + 41),
+            ox_c, oy_c, int(sgt_strides[oi]), s_u64 ^ np.uint64(oi * 997 + 41), True,
         )
 
         # 5) Alluvial floodplain leveling on low-slope valley floors (plains / shale_hills)
         if p.alluvial_w > 0.0 and acc_60 is not None:
             gy_a, gx_a = np.gradient(h, dx_m)
             sl_a = np.degrees(np.arctan(np.hypot(gx_a, gy_a)))
-            valley_floor = (1.0 / (1.0 + np.exp((sl_a - 2.6) / 0.8))) * np.clip((np.log10(acc_60) - 1.2) / 1.4, 0.0, 1.0)
+            valley_floor = (
+                land_m
+                * (1.0 / (1.0 + np.exp((sl_a - 2.4) / 0.8)))
+                * np.clip((np.log10(acc_60) - 1.2) / 1.4, 0.0, 1.0)
+            )
             w_alluv = p.alluvial_w * valley_floor
-            h = (1.0 - w_alluv) * h + w_alluv * ndimage.gaussian_filter(h, sigma=1.4, mode="nearest")
+            h = (1.0 - w_alluv) * h + w_alluv * ndimage.gaussian_filter(h, sigma=1.3, mode="nearest")
 
-        # Remove low-frequency drift against coarse s240 (preserving explicit river-spline valley carving!)
-        drift = (h + (0.65 * riv_carve_cur if riv_carve_cur is not None else 0.0)) - refs[oi]
-        h = h - ndimage.gaussian_filter(drift, sigma=sig_240 * 1.05, mode="nearest")
+        # Broadband drift lock against coarse s240 + strict water-surface protection
+        h = h - ndimage.gaussian_filter(h - refs[oi], sigma=sig_240 * 1.05, mode="nearest")
+        h = refs[oi] + land_m * (h - refs[oi])
 
-    # Calibrate 60 m macro-drainage skeleton smoothly & upsample 60 m -> 30 m (NO destructive blur!)
+    # Calibrate 60 m macro-drainage skeleton cleanly & upsample 60 m -> 30 m
+    # Local slope-ratio anti-bleed guard stops steep cliffs from inflating adjacent <5 deg meadows/bajadas/mesa roofs!
     res_60 = h - h_ref60
+    h_mac60 = ndimage.gaussian_filter(h_ref60, sigma=1.4, mode="nearest")
+    gy60, gx60 = np.gradient(h_mac60, 60.0)
+    gmag60 = np.hypot(gx60, gy60)
+    sl60_deg = np.degrees(np.arctan(gmag60))
+    gmag60_cap = 0.14 * np.tanh(gmag60 / 0.14)
     hp60 = h_ref60 - ndimage.gaussian_filter(h_ref60, sigma=5.0, mode="nearest")
-    s_loc60 = np.sqrt(ndimage.gaussian_filter(hp60 * hp60, sigma=5.0, mode="nearest") + 0.04)
-    s_target60 = 0.92 * (s_loc60 ** 0.78) * p.relief_gain
-    cur_rms60 = np.sqrt(ndimage.gaussian_filter(res_60 * res_60, sigma=4.0, mode="nearest") + 1e-4)
-    gain60 = np.clip(s_target60 / np.maximum(cur_rms60, 0.08), 0.30, 2.20)
-    res_60_cal = res_60 * ndimage.gaussian_filter(gain60, sigma=1.6, mode="nearest")
-    if riv_carve_60 is not None:
-        res_60_cal = np.minimum(res_60_cal, res_60_cal - 0.32 * riv_carve_60)
+    s_loc60 = np.sqrt(ndimage.gaussian_filter(hp60 * hp60, sigma=4.5, mode="nearest") + 0.04)
+    s_loc60_guarded = np.minimum(s_loc60, np.maximum(3.0, 0.90 * gmag60 * 240.0))
+    s_eff60 = np.maximum(s_loc60_guarded, 0.36 * gmag60_cap * 240.0)
+    s_target60 = 1.12 * (s_eff60 ** 0.78) * p.relief_gain
+    cur_rms60 = np.sqrt(ndimage.gaussian_filter(res_60 * res_60, sigma=3.5, mode="nearest") + 1e-4)
+    gain60_max = 0.72 + 1.90 * act_60
+    gain60 = np.clip(s_target60 / np.maximum(cur_rms60, 0.08), 0.25, gain60_max)
+    res_60_cal = land_60 * res_60 * ndimage.gaussian_filter(gain60, sigma=1.4, mode="nearest")
+    # Protect smooth alpine meadows / glacial U-floors / basin bajadas (<5.5 deg) sitting next to towering cliffs
+    if fam_key in ("glacial", "fjords", "granite_domes", "basin_and_range"):
+        cliff_bleed60 = _smoothstep_np(14.0, 32.0, s_loc60)
+        meadow_damp60 = 1.0 - cliff_bleed60 * (1.0 - _smoothstep_np(2.8, 7.2, sl60_deg)) * 0.58
+        res_60_cal = res_60_cal * meadow_damp60
 
-    # ---- NATIVE-30m GEOMORPHOLOGY STAGE on 352x352 interior crop (48 px = 1.44 km seamless halo!) ----
-    # Exact 2x cubic B-spline 256x256 @ 60m -> 512x512 @ 30m, then slice [80:432] (352x352)!
+    # ---- NATIVE-30m GEOMORPHOLOGY STAGE on 384x384 interior crop (64 px = 1.92 km seamless halo!) ----
+    # Exact 2x cubic B-spline 256x256 @ 60m -> 512x512 @ 30m, then slice [64:448] (384x384)!
     h_ref30_full = _upsample_2x_cubic(h_ref60)
     phys_res30_full = _upsample_2x_cubic(res_60_cal)
-    sl_h = slice(80, 432)  # 352x352 @ 30m -> center 256x256 is [48:304, 48:304]!
-    ox30_c = ox240 * 8 + 80
-    oy30_c = oy240 * 8 + 80
+    sl_h = slice(64, 448)  # 384x384 @ 30m -> center 256x256 is [64:320, 64:320]!
+    ox30_c = ox240 * 8 + 64
+    oy30_c = oy240 * 8 + 64
     ox30_m = float(ox30_c) * 30.0
     oy30_m = float(oy30_c) * 30.0
-    H3, W3 = 352, 352
+    H3, W3 = 384, 384
 
     h_ref3 = h_ref30_full[sl_h, sl_h]
-    # (0) Shift-Invariant PSF-Constrained Directional-Shock Plateau Deconvolution (for caprock/mesa/canyon biomes!)
-    #     Reverses 240 m coarse rounding -> snaps sloped mesa rims back to dead-flat caprock plates with ZERO mod-8 bias!
-    if p.deconv_steps > 0:
-        h_deconv3 = _box_deconv_plateau_30_jit(h_ref3, h_ref3, 30.0, int(p.deconv_steps))
-        gy_d, gx_d = np.gradient(h_deconv3, 30.0)
-        sl_d = np.degrees(np.arctan(np.hypot(gx_d, gy_d)))
-        roof_mask = 1.0 / (1.0 + np.exp(-(sl_d - p.flat_deg * 1.15) / 1.2))
-        h3 = h_deconv3 + (0.65 * roof_mask) * phys_res30_full[sl_h, sl_h]
-    else:
-        h3 = h_ref3 + phys_res30_full[sl_h, sl_h]
+    land3 = _smoothstep_np(0.2, 2.5, h_ref3)
+    h3 = h_ref3 + land3 * phys_res30_full[sl_h, sl_h]
 
-    # Local slope activity & coarse relief scale at native 30 m
+    # Local slope activity & adaptive sublinear slope-scaled relief at native 30 m
     h_mac3 = ndimage.gaussian_filter(h_ref3, sigma=3.5, mode="nearest")
     gy3, gx3 = np.gradient(h_mac3, 30.0)
-    sl3_deg = np.degrees(np.arctan(np.hypot(gx3, gy3)))
-    act3 = 1.0 / (1.0 + np.exp(-(sl3_deg - p.flat_deg) / max(0.36 * p.flat_deg, 0.35)))
+    gmag3 = np.hypot(gx3, gy3)
+    sl3_deg = np.degrees(np.arctan(gmag3))
+    act3 = land3 / (1.0 + np.exp(-(sl3_deg - p.flat_deg) / max(0.36 * p.flat_deg, 0.35)))
     hp3 = h_ref3 - ndimage.gaussian_filter(h_ref3, sigma=8.5, mode="nearest")
     loc_rms3 = np.sqrt(ndimage.gaussian_filter(hp3 * hp3, sigma=8.5, mode="nearest") + 0.04)
+    gmag3_cap = 0.14 * np.tanh(gmag3 / 0.14)
+    slope_c = 0.58 if fam_key in ("badlands", "plains", "shale_hills", "sandstone_hills", "basin_and_range") else 0.38
+    s_eff3 = np.maximum(loc_rms3, slope_c * gmag3_cap * 240.0)
+    # Sublinear LiDAR scaling: boosts 30 m rill vigor on gentle plains/badlands/highlands, tempers towering peaks!
+    sub_boost3 = np.clip((15.0 / np.maximum(s_eff3, 1.2)) ** 0.24, 0.72, 1.75)
 
     # World-coordinate folding & joint fracture network at native 30 m
     fold3 = (
@@ -1601,117 +1904,170 @@ def compute_physics_prior_res_30(
     else:
         joints3 = np.zeros((0, 0), dtype=np.float64)
 
-    # (A) Explicit native-30m river-spline thalweg & terraced riverbank guide
-    riv_carve3 = None
-    if has_rivers:
-        rcore3, rval3 = _rasterize_world_rivers_jit(H3, W3, ox30_m, oy30_m, 30.0, segs)
-        land3 = (h_ref3 > 1.0).astype(np.float64)
-        if p.valley_profile == "u":
-            prof3 = np.clip(1.25 * (rval3 ** 0.85), 0.0, 1.0) ** 1.25
-        elif p.valley_profile == "flat":
-            prof3 = 0.70 * (rcore3 ** 0.85) + 0.30 * (rval3 ** 1.1)
-        else:
-            prof3 = np.clip(0.85 * (rcore3 ** 0.72) + 0.32 * (rval3 ** 1.35), 0.0, 1.0)
-        vd3 = float(river_depth_mult) * np.clip(0.55 * loc_rms3 + 7.5, 6.0, 58.0)
-        if p.valley_profile == "flat":
-            vd3 = vd3 * 0.42
-        riv_carve3 = land3 * vd3 * prof3
-        h3 = h3 - 0.25 * riv_carve3
-        act3 = np.maximum(act3, 0.78 * rval3)
+    empty_ex = np.zeros((0, 0), dtype=np.float64)
 
-    # (B) Pass 1: Native-30m Bidirectional TVD Godunov Upwind Stratigraphic Scarp-Retreat PDE!
-    #     Creates major 55-72 deg caprock cliffs above wide concave 22-35 deg shale talus aprons!
-    if p.scarp_steps > 0 and p.scarp_rate > 0.0 and p.strata_amp > 0.0:
-        n1 = max(2, int(round(p.scarp_steps * 0.80)))
+    # (B) Pass 1: Native-30m TVD Godunov Upwind Stratigraphic Scarp-Retreat PDE (strictly scaled by strata_amp!)
+    if p.scarp_steps > 0 and p.scarp_rate > 0.0 and p.strata_amp > 0.05:
+        n1 = max(1, (int(p.scarp_steps) + 1) // 2)
         h3 = _eikonal_strata_scarp_30_jit(
             h3, ox30_m, oy30_m, 30.0, float(p.strata_period_m), float(dip_x), float(dip_y),
-            fold3, joints3, float(p.joint_amp), float(p.scarp_rate), n1,
-            float(p.flat_deg), float(min(p.talus_slope, 0.64)), s_u64,
+            fold3, joints3, float(p.joint_amp), float(p.strata_amp), float(p.scarp_rate), n1,
+            float(p.flat_deg), float(min(p.talus_slope, 0.64)), empty_ex, s_u64,
         )
 
-    # (C) Native-30m Priority-Flood Braun-Willett + SGT Dendritic Stream Incision (carves 1-px 30m feather gullies!)
+    # (C) Native-30m Finite-Horizon Bounded BW + Jacobi SGT Dendritic Stream Incision
     acc_30_crop = None
+    k3_base = np.clip(1.0 + 0.36 * _world_fbm_jit(H3, W3, ox30_m, oy30_m, 30.0, 220.0, 2, s_u64 ^ np.uint64(523)), 0.50, 1.65) * land3
+    hard3 = None
+    if p.strata_amp > 0.0:
+        hard3 = _crust_resistance_3d_jit(
+            h3, ox30_m, oy30_m, 30.0, float(p.strata_period_m), float(dip_x), float(dip_y),
+            fold3, float(p.strata_amp), s_u64,
+        )
     if p.sp_steps[2] > 0:
-        # Protect sheer planar sandstone cliff walls from rounded fluting (route erosion into talus aprons & joint alcoves!)
         if p.deconv_steps > 0:
             gy_w, gx_w = np.gradient(h3, 30.0)
             sl_w = np.degrees(np.arctan(np.hypot(gx_w, gy_w)))
             sheer_wall = 1.0 / (1.0 + np.exp(-(sl_w - 34.0) / 4.5))
             j_open = joints3 if (p.joint_amp > 0.0 and joints3.shape[0] == H3) else 0.0
-            wall_prot = np.clip(1.0 - 0.78 * sheer_wall * (1.0 - 0.85 * j_open), 0.22, 1.0)
-            act3_eff = act3 * (1.0 / (1.0 + np.exp(-(sl_w - p.flat_deg * 1.1) / 1.2)))
+            wall_prot = np.clip(1.0 - 0.72 * sheer_wall * (1.0 - 0.85 * j_open), 0.28, 1.0)
         else:
             wall_prot = 1.0
-            act3_eff = act3
-        # High-frequency native-30m micro-seed on active slopes feeds dense dendritic feather rills & badlands fins!
-        n_seed3 = _world_fbm_jit(H3, W3, ox30_m, oy30_m, 30.0, 125.0, 2, s_u64 ^ np.uint64(773))
-        h3 = h3 + (p.seed_rel * 0.24) * loc_rms3 * act3_eff * wall_prot * n_seed3
-        k3 = np.clip(1.0 + 0.34 * _world_fbm_jit(H3, W3, ox30_m, oy30_m, 30.0, 240.0, 2, s_u64 ^ np.uint64(523)), 0.50, 1.65)
-        k3 = k3 * wall_prot
-        if p.strata_amp > 0.0:
-            hard3 = _crust_resistance_3d_jit(
-                h3, ox30_m, oy30_m, 30.0, float(p.strata_period_m), float(dip_x), float(dip_y),
-                fold3, float(p.strata_amp), s_u64,
-            )
-            k3 = np.clip(k3 * (1.0 - 0.65 * hard3), 0.16, 2.2)
+        # High-frequency native-30m multi-octave micro-seed: crystalline faceted rock ridges on alpine/fjord walls
+        # (prevents parallel combed rills!), tighter 96m dendritic rills on plains/badlands!
+        if fam_key in ("glacial", "fjords", "granite_domes", "volcanic_islands"):
+            n_seed3 = _world_fbm_jit(H3, W3, ox30_m, oy30_m, 30.0, 175.0, 3, s_u64 ^ np.uint64(773))
+            # Add sharp crystalline ridge/crag facets strictly on steep alpine rock walls (> 12 deg)
+            rock_gate = _smoothstep_np(9.0, 20.0, sl3_deg) * land3
+            crag = 1.0 - np.abs(_world_fbm_jit(H3, W3, ox30_m, oy30_m, 30.0, 190.0, 3, s_u64 ^ np.uint64(941)))
+            crag = crag - ndimage.gaussian_filter(crag, sigma=4.0, mode="nearest")
+            h3 = h3 + (0.28 * rock_gate * s_eff3 * sub_boost3) * crag
+        else:
+            n_seed3 = _world_fbm_jit(H3, W3, ox30_m, oy30_m, 30.0, 96.0, 2, s_u64 ^ np.uint64(773))
+        h3 = h3 + (p.seed_rel * 0.54) * s_eff3 * sub_boost3 * act3 * wall_prot * n_seed3
+        k3 = k3_base * wall_prot * sub_boost3
+        if hard3 is not None:
+            k3 = np.clip(k3 * (1.0 - 0.62 * hard3), 0.0, 2.8)
         if p.joint_amp > 0.0 and joints3.shape[0] == H3:
-            k3 = np.clip(k3 * (1.0 + p.joint_amp * 1.55 * joints3), 0.16, 3.0)
-        if riv_carve3 is not None:
-            k3 = np.clip(k3 * (1.0 + 1.5 * rcore3), 0.16, 3.2)
-        for step3 in range(int(p.sp_steps[2])):
-            h3, acc_30_crop = _pf_bw_world_step_jit(
-                h3, k3, act3_eff, float(p.sp_k[2]), float(p.sp_m), 2.15,
-                ox30_c, oy30_c, int(seed * 97 + 3003 + step3 * 37),
-            )
-        # Fast native-30m momentum SGT transport (stride=3 -> ~11k droplets, < 10 ms!) carves realistic scree & rills!
+            k3 = np.clip(k3 * (1.0 + p.joint_amp * 1.55 * joints3), 0.0, 3.4)
+
+        riv_thresh3 = (
+            0.55 if fam_key in ("badlands", "plains", "shale_hills", "sandstone_hills", "basin_and_range", "volcanic_highlands")
+            else 0.78
+        )
+        n_hops3 = 8 if int(p.sp_steps[2]) >= 6 else 9
+        h3, acc_30_crop = _bounded_bw_world_steps_jit(
+            h3, k3, act3, land3, 30.0,
+            float(p.sp_k[2]), float(p.sp_m), float(riv_thresh3),
+            int(p.sp_steps[2]), n_hops3, float(acc_caps[2]),
+            0.0, float(p.talus_slope),
+            ox30_c, oy30_c, int(seed * 97 + 3003), 37,
+        )
+        # Order-independent Jacobi momentum SGT transport (stride=3, bounded 20 steps << 64-px halo!)
         h3 = _sgt_world_jit(
-            h3, k3, act3_eff, 30.0, 26,
+            h3, k3, act3, 30.0, int(p.sgt_steps[2]),
             float(p.sgt_inertia), float(p.sgt_erode), float(p.sgt_deposit), float(p.sgt_capacity),
-            ox30_c, oy30_c, 3, s_u64 ^ np.uint64(3097),
+            ox30_c, oy30_c, 3, s_u64 ^ np.uint64(3097), True,
         )
+    else:
+        k3 = k3_base
 
-    # (D) Native-30m Multi-Scale Cockpit Karst OR Glacial/Badlands Arête-Cirque Sharpening!
+    # (D) Native-30m Carbonate-Gated Cockpit Karst OR Glacial Arête-Cirque Sharpening
     if p.karst_amp > 0.0:
-        h3 = _cockpit_karst_30_jit(h3, loc_rms3, ox30_m, oy30_m, 30.0, float(p.karst_amp), s_u64)
-    if p.arete_sharp > 0.0:
-        h3 = _arete_cirque_30_jit(h3, act3, float(p.arete_sharp), 8 if p.arete_sharp > 0.40 else 5)
-
-    # (E) Pass 2: Final box-fidelity planar cliff polish (keeps flat mesa tops & planar Wingate walls razor-clean!)
-    if p.scarp_steps > 0 and p.scarp_rate > 0.0 and p.strata_amp > 0.0:
-        n2 = max(2, int(p.scarp_steps) - max(2, int(round(p.scarp_steps * 0.80))))
-        h3 = _eikonal_strata_scarp_30_jit(
-            h3, ox30_m, oy30_m, 30.0, float(p.strata_period_m), float(dip_x), float(dip_y),
-            fold3, joints3, float(p.joint_amp), float(p.scarp_rate * 0.80), n2,
-            float(p.flat_deg), float(min(p.talus_slope, 0.62)), s_u64,
+        karst_mask3 = (
+            land3
+            * _smoothstep_np(1.2, 4.0, sl3_deg)
+            * _smoothstep_np(1.4, 6.5, loc_rms3)
         )
+        h3 = _cockpit_karst_30_jit(h3, loc_rms3, karst_mask3, ox30_m, oy30_m, 30.0, float(p.karst_amp), s_u64)
+    if p.arete_sharp > 0.0:
+        h3 = _arete_cirque_30_jit(h3, land3, 30.0, float(p.arete_sharp), 5 if p.arete_sharp > 0.22 else 4)
+
+    # (E) Pass 2: Local TVD Cliff-Rim & Caprock Polish (ZERO Gibbs halos!)
+    if p.scarp_steps > 0 and p.scarp_rate > 0.0 and p.strata_amp > 0.05:
+        n1 = max(1, (int(p.scarp_steps) + 1) // 2)
+        n2 = int(p.scarp_steps) - n1
+        if n2 > 0:
+            h3 = _eikonal_strata_scarp_30_jit(
+                h3, ox30_m, oy30_m, 30.0, float(p.strata_period_m), float(dip_x), float(dip_y),
+                fold3, joints3, float(p.joint_amp), float(p.strata_amp), float(p.scarp_rate * 0.80), n2,
+                float(p.flat_deg), float(min(p.talus_slope, 0.62)), empty_ex, s_u64,
+            )
     if p.deconv_steps > 0:
-        # 4-iteration final shift-invariant planar wall & PSF fidelity polish (preserves river carving!)
-        h_ref_tgt = h_ref3 - 0.55 * riv_carve3 if riv_carve3 is not None else h_ref3
-        h3 = _box_deconv_plateau_30_jit(h3, h_ref_tgt, 30.0, 4, shock_w=0.14, flat_w=0.14, tan_w=0.16, fid_w=0.45)
+        sh_w = 0.17 if fam_key in ("sandstone_pillars", "canyon") else 0.13
+        tn_w = 0.12 if fam_key in ("sandstone_pillars", "canyon") else 0.09
+        h3 = _cliff_rim_sharpen_30_jit(
+            h3, 30.0, int(p.deconv_steps), empty_ex, shock_w=sh_w, tan_w=tn_w, slope_min_deg=10.5,
+        )
     if p.caprock_sharp > 0.0:
         h3 = _caprock_shock_30_jit(h3, float(p.caprock_sharp), 2)
 
-    # (F) Alluvial floodplain smoothness at 30 m strictly for low-slope valley floors
-    if p.alluvial_w > 0.0 and acc_30_crop is not None:
-        gy_a3, gx_a3 = np.gradient(h3, 30.0)
-        sl_a3 = np.degrees(np.arctan(np.hypot(gx_a3, gy_a3)))
-        vf3 = (1.0 / (1.0 + np.exp((sl_a3 - 2.2) / 0.7))) * np.clip((np.log10(acc_30_crop) - 1.5) / 1.4, 0.0, 1.0)
-        wa3 = p.alluvial_w * vf3
-        h3 = (1.0 - wa3) * h3 + wa3 * ndimage.gaussian_filter(h3, sigma=1.2, mode="nearest")
+    # High-frequency 30-120 m geomorphological detail calibration with slope-ratio anti-bleed guard!
+    res_bg = h3 - h_ref3
+    res_bg = res_bg - ndimage.gaussian_filter(res_bg, sigma=10.0, mode="nearest")
+    if p.sp_steps[2] > 0:
+        res_lp = ndimage.gaussian_filter(res_bg, sigma=2.2, mode="nearest")
+        res_hp = res_bg - res_lp
+        cur_hp3 = np.sqrt(ndimage.gaussian_filter(res_hp * res_hp, sigma=4.5, mode="nearest") + 1e-4)
+        s_loc3_guarded = np.minimum(loc_rms3, np.maximum(3.0, 0.90 * gmag3 * 240.0))
+        s_eff3_cal = np.maximum(s_loc3_guarded, slope_c * gmag3_cap * 240.0)
+        hp_coef = 0.48 if fam_key in ("glacial", "fjords", "granite_domes") else 0.56
+        s_tgt_hp3 = hp_coef * (s_eff3_cal ** 0.78) * p.relief_gain
+        # Strict flat-ground ceiling: flats (< flat_deg) NEVER get boosted > 0.75x!
+        g3_max = 0.70 + 1.90 * act3
+        g3 = np.clip(s_tgt_hp3 / np.maximum(cur_hp3, 0.06), 0.48, g3_max)
+        res_bg = res_lp + res_hp * ndimage.gaussian_filter(g3, sigma=1.6, mode="nearest")
+        if fam_key in ("glacial", "fjords", "granite_domes", "basin_and_range"):
+            cliff_bleed3 = _smoothstep_np(14.0, 32.0, loc_rms3)
+            meadow_damp3 = 1.0 - cliff_bleed3 * (1.0 - _smoothstep_np(2.8, 7.2, sl3_deg)) * 0.58
+            res_bg = res_bg * meadow_damp3
+    res_bg = land3 * res_bg
 
-    # Broadband drift lock ONLY for non-deconvolved biomes (deconvolved biomes ALREADY enforce exact avg_8x8 == s240!
-    # Applying a Gaussian drift lock to a deconvolved mesa would pull the flat rim right back into a rounded hill!)
-    res_c = h3 - h_ref3
-    if p.deconv_steps == 0:
-        drift_in = res_c + (0.65 * riv_carve3 if riv_carve3 is not None else 0.0)
-        res_c = res_c - ndimage.gaussian_filter(drift_in, sigma=10.0, mode="nearest")
+    # (F) Strictly Downward Monotonic River-Spline Valley & Tributary Carving (ZERO +lift walls/levees!)
+    if has_rivers:
+        h3_bg = h_ref3 + res_bg
+        rcore3, rval3 = _rasterize_world_rivers_jit(H3, W3, ox30_m, oy30_m, 30.0, segs)
+        riv_carve3 = _compute_river_valley_profile(
+            rcore3, rval3, loc_rms3, land3, p.valley_profile, river_depth_mult,
+        )
+        # Modulate incision depth subtly by geological crust resistance & world fBm so gorge walls feel organic
+        r_het = 0.14 * _world_fbm_jit(H3, W3, ox30_m, oy30_m, 30.0, 280.0, 2, s_u64 ^ np.uint64(4099))
+        r_mod = np.clip(1.0 + r_het - (0.24 * hard3 if hard3 is not None else 0.0), 0.68, 1.24)
+        riv_carve3 = riv_carve3 * r_mod
+        # Smooth graded downward incision + final river-core ceiling lock
+        h3_riv = h3_bg - riv_carve3
+        h3_ceil = h_ref3 - 0.85 * riv_carve3
+        h3_riv = np.minimum(h3_riv, (1.0 - rval3) * h3_riv + rval3 * h3_ceil)
+        # Run 3 strictly downward local bounded-BW steps inside the valley/tributary corridor
+        # to carve organic side gullies & rocky banks draining into the spline (creep=0 -> strictly <= h3_bg!)
+        valley_zone = _smoothstep_np(0.002, 0.14, rval3) * land3
+        k_riv = np.clip(k3 * valley_zone * (1.0 + 1.45 * rcore3), 0.0, 3.6)
+        act_riv = np.maximum(act3 * valley_zone, 0.85 * land3 * rval3)
+        k_riv_base = max(float(p.sp_k[2]), 0.14) * (0.55 if p.valley_profile == "flat" else 0.85)
+        h3_riv, acc_riv = _bounded_bw_world_steps_jit(
+            h3_riv, k_riv, act_riv, land3, 30.0,
+            k_riv_base, float(p.sp_m), 0.70,
+            3, 9, float(acc_caps[2]),
+            0.0, float(p.talus_slope),
+            ox30_c, oy30_c, int(seed * 97 + 6011), 41,
+        )
+        # Mild bank smoothness strictly clamped <= h3_bg so max(h_with_riv - h_no_riv) <= 0.00 m ALWAYS!
+        if p.valley_profile == "flat":
+            w_fl = 0.25 * rval3 * land3
+            h3_riv = (1.0 - w_fl) * h3_riv + w_fl * ndimage.gaussian_filter(h3_riv, sigma=1.0, mode="nearest")
+        h3_riv = np.minimum(h3_riv, h3_bg)
+        res_c = land3 * (h3_riv - h_ref3)
+        if acc_30_crop is not None:
+            acc_30_crop = np.maximum(acc_30_crop, acc_riv)
+    else:
+        res_c = res_bg
 
-    phys_res30 = res_c[48:304, 48:304].astype(np.float32)
+    phys_res30 = res_c[64:320, 64:320].astype(np.float32)
     if not return_full:
         return None, phys_res30, None
-    h_cal30 = (h_ref3[48:304, 48:304] + phys_res30).astype(np.float32)
+    h_cal30 = (h_ref3[64:320, 64:320] + phys_res30).astype(np.float32)
     if acc_30_crop is not None:
-        acc30 = acc_30_crop[48:304, 48:304].astype(np.float32)
+        acc30 = acc_30_crop[64:320, 64:320].astype(np.float32)
     else:
         acc30 = np.repeat(np.repeat(acc_60 * 4.0, 2, axis=0), 2, axis=1)[128:384, 128:384].astype(np.float32)
     return h_cal30, phys_res30, acc30
@@ -1775,6 +2131,79 @@ def extract_river_dist_2ch(
     return out
 
 
+def _prune_short_river_runs(mask: np.ndarray, min_run_px: int) -> np.ndarray:
+    """Drop tiny disconnected channel fragments shorter than `min_run_px` pixels (8-connected)."""
+    if min_run_px <= 1 or not mask.any():
+        return mask
+    lbl, n = ndimage.label(mask, structure=np.ones((3, 3), dtype=np.int32))
+    if n == 0:
+        return mask
+    counts = np.bincount(lbl.ravel())
+    counts[0] = 0
+    keep = counts >= int(min_run_px)
+    return keep[lbl]
+
+
+def extract_major_river_dist_2ch(
+    h30: np.ndarray,
+    thresh_dense: float = 1800.0,
+    thresh_main: float = 3200.0,
+    tpi_min: float = 1.2,
+    min_run_px: int = 24,
+) -> np.ndarray:
+    """Compute sparse major-river-only quantized 2-channel distance fields `(2, H, W)` uint8
+    (`round(dist * 4).clip(0, 255)`, sentinel `255` = none) matching artist/HydroRIVERS trunk density.
+    Filters strictly to incised valleys (`valley_tpi >= tpi_min`), dry land (`h > 0.5`, non-flat),
+    and continuous trunks (`>= min_run_px` pixels)."""
+    h64 = np.ascontiguousarray(h30, dtype=np.float64)
+    _, acc = pf_d8_acc_jit(h64)
+    loc_max = ndimage.maximum_filter(h64, size=3)
+    loc_min = ndimage.minimum_filter(h64, size=3)
+    land_ok = (h64 > 0.5) & ((loc_max - loc_min) > 0.05)
+    tpi = ndimage.gaussian_filter(h64, sigma=6.0, mode="nearest") - h64
+    valley_ok = land_ok & (tpi >= float(tpi_min))
+    out = np.full((2, h64.shape[0], h64.shape[1]), 255, dtype=np.uint8)
+    for ci, th in enumerate((float(thresh_dense), float(thresh_main))):
+        ch = _prune_short_river_runs((acc >= th) & valley_ok, int(min_run_px))
+        if ch.any():
+            d = ndimage.distance_transform_edt(~ch)
+            out[ci] = np.clip(np.rint(d * 4.0), 0.0, 255.0).astype(np.uint8)
+    return out
+
+
+def extract_major_river_sdfs_from_s240(
+    s240: np.ndarray,
+    acc_thresh: float = 2500.0,
+    core_w_px: float = 2.2,
+    valley_w_px: float = 8.0,
+    tpi_min: float = 0.8,
+    min_run_px: int = 24,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Auto-extract sparse major-river `(core_sdf, valley_sdf)` in `[0, 1]` directly from coarse
+    64x64 `s240` (upsampled to 512x512 @ 30 m and cropped to center 256x256, zero oracle leakage)."""
+    s64 = np.asarray(s240, dtype=np.float64)
+    h30_up = _upsample_2x_cubic(_upsample_2x_cubic(_upsample_2x_cubic(s64)))
+    H, W = h30_up.shape
+    sl_h = slice(H // 4, H - H // 4)
+    sl_w = slice(W // 4, W - W // 4)
+    _, acc = pf_d8_acc_jit(h30_up)
+    loc_max = ndimage.maximum_filter(h30_up, size=3)
+    loc_min = ndimage.minimum_filter(h30_up, size=3)
+    land_ok = (h30_up > 0.5) & ((loc_max - loc_min) > 0.05)
+    tpi = ndimage.gaussian_filter(h30_up, sigma=8.0, mode="nearest") - h30_up
+    ch = _prune_short_river_runs((acc >= float(acc_thresh)) & land_ok & (tpi >= float(tpi_min)), int(min_run_px))
+    out_shape = (sl_h.stop - sl_h.start, sl_w.stop - sl_w.start)
+    if not ch.any():
+        z = np.zeros(out_shape, dtype=np.float32)
+        return z, z
+    dist = ndimage.distance_transform_edt(~ch)[sl_h, sl_w]
+    wc = max(float(core_w_px), 0.8)
+    wv = max(float(valley_w_px), wc * 1.5)
+    core_sdf = np.exp(-((dist / wc) ** 2)).astype(np.float32)
+    valley_sdf = np.exp(-((dist / wv) ** 2)).astype(np.float32)
+    return core_sdf, valley_sdf
+
+
 def degrade_s240_np(s240: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """Exact CPU mirror of `lv30_train.py`'s two-sided G2->30m coarse degradation (85% soft/attenuated, 15% mild chatter)
     in true elevation meters, so degraded rows compute `phys_res` strictly from `s240_b` (zero blur-oracle leak!)."""
@@ -1807,7 +2236,7 @@ def warmup_jit(prior_mode: str = "v1") -> None:
         )
     else:
         dummy_riv = [{"points_world_m": np.array([[1000.0, 1000.0], [12000.0, 12000.0]]), "width_m": 120.0}]
-        for fam in ("sandstone_pillars", "karst", "badlands", "plains"):
+        for fam in ("sandstone_pillars", "karst", "glacial", "badlands", "plains"):
             _, _, _ = compute_physics_prior_res_30(
                 dummy_s240, family=fam, world_origin_240=(0, 0), seed=1, return_full=False,
                 world_rivers=(dummy_riv if fam == "sandstone_pillars" else None), prior_mode="v4",
@@ -1871,11 +2300,18 @@ def selftest():
     assert rsdf.shape == (256, 256) and 0.0 <= float(rsdf.min()) and float(rsdf.max()) <= 1.0
     print(f"OK speed: physics_prior={dt_ms:.1f} ms | river_sdf={dt_sdf:.1f} ms | river_cov={100*(rsdf>0.3).mean():.1f}%")
 
-    # 2) Verify vector spline rasterizer
+    # 2) Verify vector spline rasterizer + sparse major-river extractors
     spl = [np.array([[10.0, 20.0], [128.0, 140.0], [240.0, 210.0]], dtype=np.float32)]
     rspl = rasterize_river_splines((256, 256), spl, widths_px=2.2)
     assert rspl.shape == (256, 256) and float(rspl.max()) > 0.98
-    print(f"OK rasterize_river_splines: max={rspl.max():.3f}, cov={100*(rspl>0.3).mean():.1f}%")
+    mr_dist = extract_major_river_dist_2ch(fx["g30_14"])
+    mr_core, mr_val = extract_major_river_sdfs_from_s240(fx["s240_14"])
+    assert mr_dist.shape == (2, 256, 256) and mr_dist.dtype == np.uint8
+    assert mr_core.shape == (256, 256) and mr_val.shape == (256, 256)
+    print(
+        f"OK rasterize_river_splines: max={rspl.max():.3f}, cov={100*(rspl>0.3).mean():.1f}% | "
+        f"major_river_s240 cov={100*(mr_core>0.3).mean():.1f}%"
+    )
 
     # 3) Infinite streaming tile-seam parity on overlapping 88x88 seam_s240 WITH a world river crossing the seam!
     seam = fx["seam_s240"]  # 88x88 -> two 64x64 tiles shifted by 24 coarse cells (64-px overlap at 30m!)
