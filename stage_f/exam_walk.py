@@ -321,8 +321,11 @@ def evaluate_model(net, meta, dev, steps=1, guide=1.0, guide_net=None, amp=True,
             # Feed Pass 1's center 96x96 [80:176, 80:176] directly into Pass 2 (dx = 0.5 m)!
             c2_in = pred2[80:176, 80:176]
             area2_in = I.drain_log10_cells(c2_in)
+            p2_am = meta.get("cascade_pass2_amount")
             csp2, cv2, sc2, up2 = _build_eval_tensors(
                 c2_in, area2_in, c["beds05"], 0.5, c["family"], c.get("climate"), meta, dev,
+                amount=(float(p2_am) if p2_am is not None else 0.0),
+                amount_told=(p2_am is not None),
                 beds_told=True, drain_told=True,
             )
             py2 = _sample_walk(net, csp2, cv2, meta, steps=steps, seed=seed + 600 + idx, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=mid_sigma)

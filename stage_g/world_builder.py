@@ -280,6 +280,16 @@ PRESETS = (
     "fjords_coast",
     "plains_basin",
     "volcanic_island",
+    "karst_towers",
+    "karst_plateau",
+    "badlands_scarp",
+    "basin_and_range",
+    "sand_sea",
+    "granite_domes",
+    "sandstone_pillars",
+    "shield_lake_country",
+    "volcanic_highlands",
+    "shale_hills",
 )
 
 
@@ -406,7 +416,7 @@ def build_world(preset: str = "alpine_spine", size: int = 160, seed: int = 42) -
         )
         family = "plains"
 
-    else:  # volcanic_island
+    elif preset == "volcanic_island":
         # Ocean-ringed volcanic stratovolcano + flank cone with radial azimuthal ridges & intact summit caldera
         dx1 = (X + 0.05) * 1.25
         dy1 = (Y - 0.03) * 1.25
@@ -435,6 +445,215 @@ def build_world(preset: str = "alpine_spine", size: int = 160, seed: int = 42) -
         h = h + caldera_rim - caldera_bowl
         ocean = h <= 0.0
         family = "volcanic_islands"
+
+    elif preset == "karst_towers":
+        # Guilin / Fenglin tropical residual cone-and-tower karst rising abruptly from a flat meandering polje plain
+        polje = 180.0 + 14.0 * _fbm((H, W), base_period=size * 0.50, octaves=3, persistence=0.40, rng=rng)
+        Xw = _domain_warp(X, amp_px=size * 0.09, period_px=size * 0.28, rng=rng)
+        Yw = _domain_warp(Y, amp_px=size * 0.09, period_px=size * 0.28, rng=rng)
+        river = -55.0 * np.exp(-(((Xw - 0.22 * np.sin(2.7 * Yw + 0.5)) / 0.080) ** 2))
+        belt = np.clip(1.0 - np.exp(-(((Xw - 0.22 * np.sin(2.7 * Yw + 0.5)) / 0.14) ** 2)), 0.0, 1.0)
+        cones_a = np.clip(_fbm((H, W), base_period=size * 0.075, octaves=4, persistence=0.56, rng=rng, ridged=True), 0.0, 1.0)
+        cones_b = np.clip(0.45 + 0.65 * _fbm((H, W), base_period=size * 0.22, octaves=3, persistence=0.48, rng=rng), 0.0, 1.2)
+        mogotes = (cones_a ** 1.55) * cones_b * belt
+        h0 = polje + river + 1150.0 * mogotes
+        ocean = np.zeros((H, W), dtype=np.bool_)
+        uplift = 1.0 + 14.0 * mogotes
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=0.045, m_sp=0.46, steps=16, dt=1.0,
+            talus_max_slope=0.58, diff_alpha=0.022, rng=rng,
+        )
+        # Keep alluvial polje floor flat & quiet around steep karst cone bases
+        sl = _max_one_sided_slope(h, G.PLAN_DX)
+        fl_w = 1.0 / (1.0 + np.exp((sl - 0.045) / 0.015))
+        h = (1.0 - 0.75 * fl_w) * h + (0.75 * fl_w) * ndimage.gaussian_filter(h, sigma=1.1, mode="nearest")
+        family = "karst"
+
+    elif preset == "karst_plateau":
+        # Dinaric / Causse limestone plateau cut by a deep meandering karst gorge and smooth closed solution uvalas
+        plat = 920.0 + 95.0 * _fbm((H, W), base_period=size * 0.45, octaves=3, persistence=0.44, rng=rng)
+        Xw = _domain_warp(X, amp_px=size * 0.08, period_px=size * 0.26, rng=rng)
+        Yw = _domain_warp(Y, amp_px=size * 0.08, period_px=size * 0.26, rng=rng)
+        gorge = -480.0 * np.exp(-(((Yw - 0.20 * np.sin(3.1 * Xw)) / 0.075) ** 2))
+        doline_raw = _fbm((H, W), base_period=size * 0.09, octaves=2, persistence=0.45, rng=rng)
+        uvalas = -115.0 * (np.clip(-doline_raw - 0.35, 0.0, 1.2) ** 1.4) * np.clip(1.0 + gorge / 240.0, 0.0, 1.0)
+        h0 = plat + 45.0 * X + gorge + uvalas
+        ocean = np.zeros((H, W), dtype=np.bool_)
+        uplift = 3.5 + 8.0 * np.clip(-gorge / 300.0, 0.0, 1.0)
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=0.060, m_sp=0.48, steps=22, dt=1.0,
+            strata_amp=0.25, strata_period_m=180.0, talus_max_slope=0.44, diff_alpha=0.035, rng=rng,
+        )
+        # Re-impress gentle closed karst uvala bowls after stream-power breach
+        h = h + 0.55 * uvalas
+        family = "karst_plateau"
+
+    elif preset == "badlands_scarp":
+        # Retreating Painted Desert / White River badlands scarp between an upper table bench and a quiet desert wash
+        Xw = _domain_warp(X, amp_px=size * 0.10, period_px=size * 0.24, rng=rng)
+        Yw = _domain_warp(Y, amp_px=size * 0.10, period_px=size * 0.24, rng=rng)
+        scarp_pos = Xw - 0.18 * np.sin(2.6 * Yw)
+        bench = 1.0 / (1.0 + np.exp(-7.5 * (scarp_pos - 0.08)))
+        outliers = np.clip(_fbm((H, W), base_period=size * 0.12, octaves=3, persistence=0.52, rng=rng, ridged=True), 0.0, 1.0)
+        scarp_band = np.exp(-((scarp_pos / 0.36) ** 2))
+        pediment = 420.0 + 55.0 * np.clip(scarp_pos + 0.8, 0.0, 2.0) + 16.0 * _fbm((H, W), base_period=size * 0.32, octaves=3, persistence=0.45, rng=rng)
+        h0 = pediment + 310.0 * bench + 135.0 * outliers * scarp_band
+        ocean = np.zeros((H, W), dtype=np.bool_)
+        uplift = 1.0 + 11.0 * bench + 6.0 * scarp_band
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=0.165, m_sp=0.46, steps=34, dt=1.0,
+            strata_amp=0.22, strata_period_m=110.0, talus_max_slope=0.36, diff_alpha=0.022, rng=rng,
+        )
+        # Smooth < 2 deg lower desert pediment wash
+        wash_mask = np.clip((-scarp_pos - 0.18) / 0.25, 0.0, 1.0) * (1.0 / (1.0 + np.exp((_max_one_sided_slope(h, G.PLAN_DX) - 0.04) / 0.015)))
+        h = (1.0 - 0.65 * wash_mask) * h + (0.65 * wash_mask) * ndimage.gaussian_filter(h, sigma=1.2, mode="nearest")
+        family = "badlands"
+
+    elif preset == "basin_and_range":
+        # Great Basin parallel NNW-trending normal-fault horst ranges separated by wide bajada/playa graben valleys
+        ang = rng.uniform(0.22, 0.38)
+        u_rot = X * math.cos(ang) + Y * math.sin(ang)
+        v_rot = -X * math.sin(ang) + Y * math.cos(ang)
+        u_w = _domain_warp(u_rot, amp_px=size * 0.06, period_px=size * 0.30, rng=rng)
+        # Asymmetric tilted fault-block ranges (~3 ranges across 150 km)
+        phase = 3.1 * math.pi * u_w
+        horst = np.clip(np.sin(phase) + 0.22 * np.sin(2.0 * phase + 0.6), 0.0, 1.3) ** 1.45
+        along_mod = 0.55 + 0.45 * np.clip(0.5 + 0.5 * _fbm((H, W), base_period=size * 0.36, octaves=3, persistence=0.45, rng=rng), 0.0, 1.2)
+        crest_detail = _fbm((H, W), base_period=size * 0.16, octaves=3, persistence=0.50, rng=rng, ridged=True)
+        range_h = 1480.0 * horst * along_mod * (0.55 + 0.45 * crest_detail)
+        playa_base = 1180.0 + 35.0 * (v_rot * v_rot) + 18.0 * _fbm((H, W), base_period=size * 0.45, octaves=2, persistence=0.40, rng=rng)
+        h0 = playa_base + range_h
+        ocean = np.zeros((H, W), dtype=np.bool_)
+        uplift = 1.0 + 22.0 * horst * along_mod
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=0.095, m_sp=0.47, steps=32, dt=1.0,
+            talus_max_slope=0.38, diff_alpha=0.040, rng=rng,
+        )
+        # Smooth alluvial fan -> flat playa floor transition in grabens
+        in_basin = np.clip(1.0 - horst * 2.5, 0.0, 1.0)
+        sl = _max_one_sided_slope(h, G.PLAN_DX)
+        playa_w = in_basin * (1.0 / (1.0 + np.exp((sl - 0.035) / 0.012)))
+        h = (1.0 - 0.75 * playa_w) * h + (0.75 * playa_w) * ndimage.gaussian_filter(h, sigma=1.4, mode="nearest")
+        family = "basin_and_range"
+
+    elif preset == "sand_sea":
+        # Rub' al Khali / Namib macro-draa linear & star dune corridors over flat interdune sabkha (eolian, non-fluvial)
+        ang = rng.uniform(-0.45, 0.45)
+        u_rot = X * math.cos(ang) + Y * math.sin(ang)
+        v_rot = -X * math.sin(ang) + Y * math.cos(ang)
+        u_w = _domain_warp(u_rot, amp_px=size * 0.07, period_px=size * 0.28, rng=rng)
+        v_w = _domain_warp(v_rot, amp_px=size * 0.07, period_px=size * 0.28, rng=rng)
+        # Asymmetric eolian draa wave (~4.5 km spacing = ~4.7 cells @ 960 m) + secondary star-arm interference
+        ph = 2.0 * math.pi * u_w * (size / 5.2) / 2.0
+        asym = np.sin(ph + 0.38 * np.sin(ph))
+        draa = np.clip(0.52 + 0.48 * asym, 0.0, 1.0) ** 1.75
+        cross = np.clip(0.5 + 0.5 * np.sin(2.0 * math.pi * v_w * (size / 9.5) / 2.0), 0.0, 1.0) ** 1.4
+        env = np.clip(0.55 + 0.55 * _fbm((H, W), base_period=size * 0.42, octaves=3, persistence=0.45, rng=rng), 0.15, 1.2)
+        sabkha = 310.0 + 28.0 * X + 18.0 * _fbm((H, W), base_period=size * 0.55, octaves=2, persistence=0.40, rng=rng)
+        h = sabkha + (135.0 * draa + 42.0 * draa * cross) * env
+        # Gentle isotropic eolian crest smoothing (zero D8 fluvial stream gullies in hyper-arid erg!)
+        h = ndimage.gaussian_filter(h, sigma=0.55, mode="nearest")
+        ocean = np.zeros((H, W), dtype=np.bool_)
+        family = "sand_sea"
+
+    elif preset == "granite_domes":
+        # Yosemite / Sierra batholith exfoliation pluton domes cut by deep glacial-fluvial U-troughs & master joints
+        batholith = 1250.0 + 1150.0 * np.clip(0.55 + 0.48 * _fbm((H, W), base_period=size * 0.44, octaves=3, persistence=0.45, rng=rng), 0.0, 1.3)
+        domes_raw = _fbm((H, W), base_period=size * 0.15, octaves=3, persistence=0.46, rng=rng)
+        domes = 480.0 * (np.clip(0.55 + 0.50 * domes_raw, 0.0, 1.2) ** 1.6)
+        Xw = _domain_warp(X, amp_px=size * 0.07, period_px=size * 0.28, rng=rng)
+        Yw = _domain_warp(Y, amp_px=size * 0.07, period_px=size * 0.28, rng=rng)
+        trough1 = -820.0 * np.exp(-(((Yw - 0.16 * np.sin(2.6 * Xw)) / 0.090) ** 2))
+        trough2 = -520.0 * np.exp(-(((Xw + 0.15 - 0.35 * Yw) / 0.075) ** 2)) * np.clip((Yw + 0.15) * 2.5, 0.0, 1.0)
+        h0 = batholith + domes + np.minimum(trough1, trough2)
+        ocean = np.zeros((H, W), dtype=np.bool_)
+        uplift = 6.0 + 18.0 * np.clip((h0 - 1200.0) / 1400.0, 0.0, 1.0)
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=0.075, m_sp=0.48, steps=30, dt=1.0,
+            talus_max_slope=0.48, diff_alpha=0.055, glacial_strength=13.0, rng=rng,
+        )
+        family = "granite_domes"
+
+    elif preset == "sandstone_pillars":
+        # Canyonlands / Zhangjiajie fracture-dissected sandstone labyrinth with isolated buttes & continuous canyon drainage
+        base_plain = 1220.0 + 45.0 * _fbm((H, W), base_period=size * 0.50, octaves=3, persistence=0.40, rng=rng)
+        massif_raw = _fbm((H, W), base_period=size * 0.28, octaves=3, persistence=0.48, rng=rng)
+        joint_net = 0.36 * _fbm((H, W), base_period=size * 0.11, octaves=3, persistence=0.52, rng=rng, ridged=True)
+        labyrinth = _domain_warp(massif_raw + joint_net - 0.18, amp_px=size * 0.08, period_px=size * 0.24, rng=rng)
+        buttes = 1.0 / (1.0 + np.exp(-10.5 * (labyrinth - 0.08)))
+        spires = 1.0 / (1.0 + np.exp(-12.0 * (labyrinth - 0.42)))
+        Xw = _domain_warp(X, amp_px=size * 0.09, period_px=size * 0.26, rng=rng)
+        Yw = _domain_warp(Y, amp_px=size * 0.09, period_px=size * 0.26, rng=rng)
+        river = -380.0 * np.exp(-(((Yw - 0.18 * np.sin(2.7 * Xw)) / 0.090) ** 2))
+        h0 = base_plain + 520.0 * buttes + 240.0 * spires + river
+        ocean = np.zeros((H, W), dtype=np.bool_)
+        uplift = 2.0 + 9.0 * buttes
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=0.048, m_sp=0.47, steps=20, dt=1.0,
+            strata_amp=0.35, strata_period_m=180.0, talus_max_slope=0.50, diff_alpha=0.040, rng=rng,
+        )
+        sl = _max_one_sided_slope(h, G.PLAN_DX)
+        fl_w = 1.0 / (1.0 + np.exp((sl - 0.05) / 0.016))
+        h = (1.0 - 0.60 * fl_w) * h + (0.60 * fl_w) * ndimage.gaussian_filter(h, sigma=1.0, mode="nearest")
+        family = "sandstone_pillars"
+
+    elif preset == "shield_lake_country":
+        # Glacially scoured Canadian / Fennoscandian Precambrian shield with lineament troughs & bedrock lake chains
+        shield = 280.0 + 95.0 * _fbm((H, W), base_period=size * 0.34, octaves=4, persistence=0.48, rng=rng)
+        whalebacks = 52.0 * _fbm((H, W), base_period=size * 0.14, octaves=3, persistence=0.48, rng=rng, ridged=True)
+        Xw = _domain_warp(X, amp_px=size * 0.08, period_px=size * 0.26, rng=rng)
+        Yw = _domain_warp(Y, amp_px=size * 0.08, period_px=size * 0.26, rng=rng)
+        rock_basins = -95.0 * (np.clip(-_fbm((H, W), base_period=size * 0.13, octaves=3, persistence=0.50, rng=rng) - 0.22, 0.0, 1.2) ** 1.35)
+        lineament = -65.0 * np.exp(-(((Yw - 0.32 * Xw - 0.12 * np.sin(3.4 * Xw)) / 0.065) ** 2))
+        h0 = shield + whalebacks + 30.0 * X + lineament
+        ocean = np.zeros((H, W), dtype=np.bool_)
+        uplift = np.full((H, W), 3.5, dtype=np.float64)
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=0.085, m_sp=0.47, steps=22, dt=1.0,
+            talus_max_slope=0.22, diff_alpha=0.045, glacial_strength=5.5, rng=rng,
+        )
+        # Glacial overdeepening creates genuine bedrock basins filled to spill-point by Priority-Flood below
+        h = h + rock_basins
+        family = "shield_lake_country"
+
+    elif preset == "volcanic_highlands":
+        # Ethiopian / Andean flood-basalt highland plateau crowned by shield cones & cut by dendritic radial gorges
+        dome_env = np.exp(-((X * X + 0.85 * Y * Y) / 0.85))
+        dome_env = _domain_warp(dome_env, amp_px=size * 0.11, period_px=size * 0.28, rng=rng)
+        ridged_flank = _fbm((H, W), base_period=size * 0.20, octaves=4, persistence=0.52, rng=rng, ridged=True)
+        basalt = 1550.0 + 980.0 * dome_env * (0.55 + 0.45 * ridged_flank) + 180.0 * _fbm((H, W), base_period=size * 0.32, octaves=3, persistence=0.46, rng=rng)
+        r_c1 = _domain_warp(np.hypot(X + 0.18, Y - 0.14), amp_px=size * 0.04, period_px=size * 0.20, rng=rng)
+        r_c2 = _domain_warp(np.hypot(X - 0.26, Y + 0.20), amp_px=size * 0.04, period_px=size * 0.20, rng=rng)
+        c1 = 680.0 * np.exp(-((r_c1 / 0.22) ** 1.45))
+        c2 = 520.0 * np.exp(-((r_c2 / 0.18) ** 1.45))
+        Xw = _domain_warp(X, amp_px=size * 0.09, period_px=size * 0.26, rng=rng)
+        Yw = _domain_warp(Y, amp_px=size * 0.09, period_px=size * 0.26, rng=rng)
+        gorge = -640.0 * np.exp(-(((Yw + 0.25 * Xw - 0.16 * np.sin(3.0 * Xw)) / 0.085) ** 2)) * np.clip((Xw + 0.65) * 1.4, 0.0, 1.0)
+        h0 = basalt + c1 + c2 + gorge
+        ocean = np.zeros((H, W), dtype=np.bool_)
+        uplift = 4.0 + 18.0 * dome_env * (0.50 + 0.50 * ridged_flank)
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=0.105, m_sp=0.49, steps=34, dt=1.0,
+            strata_amp=0.26, strata_period_m=210.0, talus_max_slope=0.42, diff_alpha=0.045, rng=rng,
+        )
+        family = "volcanic_highlands"
+
+    else:  # shale_hills
+        # Appalachian / Coast Range humid soil-creep dendritic shale hills & folded ridge-and-valley belts
+        ang = rng.uniform(-0.4, 0.4)
+        u_rot = X * math.cos(ang) + Y * math.sin(ang)
+        u_w = _domain_warp(u_rot, amp_px=size * 0.08, period_px=size * 0.28, rng=rng)
+        folds = 0.5 + 0.5 * np.sin(2.0 * math.pi * u_w * 2.1)
+        hills = _fbm((H, W), base_period=size * 0.20, octaves=4, persistence=0.52, rng=rng, ridged=True)
+        broad = _fbm((H, W), base_period=size * 0.42, octaves=3, persistence=0.45, rng=rng)
+        h0 = 260.0 + 420.0 * (0.35 + 0.65 * folds) * (0.40 + 0.60 * hills) + 110.0 * broad
+        ocean = np.zeros((H, W), dtype=np.bool_)
+        uplift = 14.0 * (0.40 + 0.60 * folds) + 4.0
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=0.145, m_sp=0.48, steps=38, dt=1.0,
+            talus_max_slope=0.26, diff_alpha=0.065, rng=rng,
+        )
+        family = "shale_hills"
 
     # Compute final clean D8 drainage (natural basin lakes only for shield_lake_country — zero accidental paint blobs)
     filled, _, _, acc_cells, _ = _d8_route_and_fill(h, ocean)
