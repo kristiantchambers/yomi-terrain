@@ -249,7 +249,7 @@ class InfiniteTerrainStreamer:
         earth_source: EarthGeoTIFFSource | None = None,
         world_rivers: list[dict] | None = None,
         seed: int = 42,
-        mode_30m: str = "hybrid_neural",   # "hybrid_neural" | "hybrid_ane" | "physics_only"
+        mode_30m: str = "sota_physics",    # "sota_physics" | "hybrid_ane" | "hybrid_neural"
         g2_dir: Path | str = REPO / "build/g2_v3_weights",
         lv30_dir: Path | str = REPO / "build/lv30_teacher16",
         hybrid30_ane_dir: Path | str | None = None,
@@ -258,9 +258,10 @@ class InfiniteTerrainStreamer:
         device: str = "auto",
         g2_steps: int = 16,
         g2_guide: float = 1.25,
-        sdedit_sigma: float = 2.0,
+        sdedit_sigma: float = 0.85,
         sdedit_steps: int = 6,
         river_depth_mult: float = 1.0,
+        use_crust_beds: bool = True,
     ):
         import torch
         if world is None and earth_source is None:
@@ -274,6 +275,7 @@ class InfiniteTerrainStreamer:
         self.sdedit_sigma = float(sdedit_sigma)
         self.sdedit_steps = int(sdedit_steps)
         self.river_depth_mult = float(river_depth_mult)
+        self.use_crust_beds = bool(use_crust_beds)
 
         if world_rivers is not None:
             self.rivers_world_m = list(world_rivers)
@@ -503,8 +505,11 @@ class InfiniteTerrainStreamer:
         dt_phys = (time.perf_counter() - t0) * 1000.0
         self.stats["phys_30_ms"].append(dt_phys)
 
-        if self.mode_30m == "physics_only":
+        if self.mode_30m in ("sota_physics", "physics_only"):
             h30 = h_phys.astype(np.float32)
+            # Keep strictly open ocean glassy flat
+            h_ref_c = L30.up240_np(s240.astype(np.float64))[128:384, 128:384]
+            h30 = np.where(h_ref_c <= -2.0, np.minimum(h30, -0.5), h30).astype(np.float32)
             self.cache_30.put(key, h30)
             return h30
 
@@ -659,13 +664,23 @@ class InfiniteTerrainStreamer:
         dr = np.clip(ndimage.zoom(log_a[16:80, 16:80], 4.0, order=1) / 10.0, 0.0, 2.0)
 
         ones = np.ones((TILE, TILE), dtype=np.float32)
-        zeros = np.zeros((TILE, TILE), dtype=np.float32)
         px0, py0 = tx * STRIDE, ty * STRIDE
         z75 = _world_randn_jit(px0, py0, TILE, TILE, np.uint64(self.seed * 1000037 + 75))
 
+        # Live Unified 3D Subsurface Crust `beds` channel (locks 7.5 m ANE cliffs to the exact 30 m rock beds!)
+        if self.use_crust_beds:
+            beds75 = HH.sample_crust_beds(cop7 + c_mean, px0 * 7.5, py0 * 7.5, 7.5, family=fam, seed=self.seed)
+            b_flag = 1.0 if float(beds75.max()) > 0.12 else 0.0
+            beds_told = np.full((TILE, TILE), b_flag, dtype=np.float32)
+            if b_flag == 0.0:
+                beds75 = np.zeros((TILE, TILE), dtype=np.float32)
+        else:
+            beds75 = np.zeros((TILE, TILE), dtype=np.float32)
+            beds_told = np.zeros((TILE, TILE), dtype=np.float32)
+
         x_raw = np.stack([
             z75 * self._lv75_ane.sigma,
-            cop0, cop_hp, lsc, dr, ones, zeros, zeros,
+            cop0, cop_hp, lsc, dr, ones, beds75, beds_told,
         ], axis=0)[None]
 
         cv = np.zeros(int(m["cond_dim"]), dtype=np.float32)
@@ -722,7 +737,6 @@ class InfiniteTerrainStreamer:
         ch4 = np.clip(ndimage.zoom(log_acc[16:80, 16:80], 4.0, order=1) / drain_div, 0.0, 2.0)
 
         ones = np.ones((TILE, TILE), dtype=np.float32)
-        zeros = np.zeros((TILE, TILE), dtype=np.float32)
         px0, py0 = tx * STRIDE, ty * STRIDE
         zw = _world_randn_jit(px0, py0, TILE, TILE, np.uint64(self.seed * 1000039 + seed_salt))
 
@@ -737,9 +751,20 @@ class InfiniteTerrainStreamer:
             fam_idx=fam_idx,
             family_keep=(fam_idx >= 0),
         )
+        # Live Unified 3D Subsurface Crust `beds` channel (locks 1.875m & 0.469m ANE micro-ledges to exact rock beds!)
+        if self.use_crust_beds:
+            beds_w = HH.sample_crust_beds(up4_w + c_mean, px0 * dx_m, py0 * dx_m, dx_m, family=fam, seed=self.seed)
+            b_flag = 1.0 if float(beds_w.max()) > 0.12 else 0.0
+            beds_told = np.full((TILE, TILE), b_flag, dtype=np.float32)
+            if b_flag == 0.0:
+                beds_w = np.zeros((TILE, TILE), dtype=np.float32)
+        else:
+            beds_w = np.zeros((TILE, TILE), dtype=np.float32)
+            beds_told = np.zeros((TILE, TILE), dtype=np.float32)
+
         x_raw = np.stack([
             zw * self._lv_walk_ane.sigma,
-            ch1, ch2, ch3, ch4, ones, zeros, zeros,
+            ch1, ch2, ch3, ch4, ones, beds_w, beds_told,
         ], axis=0)[None]
         y_pred = self._lv_walk_ane.predict(x_raw, cv[None])
         h_fine = (up4_w + c_mean + y_pred * (dx_m * sc_rel * y_scale)).astype(np.float32)
@@ -847,7 +872,7 @@ def selftest():
     moab_tif = REPO / "build/test_3dep/USGS_13_n39w110.tif"
     assert moab_tif.exists(), f"Missing {moab_tif}"
     earth = EarthGeoTIFFSource(moab_tif, family="sandstone_pillars", crop_center_frac=(0.22, 0.48), span_km=23.04)
-    st = InfiniteTerrainStreamer(earth_source=earth, seed=42, mode_30m="hybrid_neural")
+    st = InfiniteTerrainStreamer(earth_source=earth, seed=42, mode_30m="sota_physics", use_crust_beds=True)
 
     # 1) Multi-tile 2x2 stitched seam audit at 30 m, 7.5 m (100% ANE), and 1.875 m (100% ANE)!
     # Overlap band spans local indices [192..256]; check seam step right against adjacent local columns (+/- 3..7 px)!
@@ -883,9 +908,9 @@ def selftest():
     print(f"  OK O(1) LRU cache re-query (448x448 @ 7.5m): {dt_hit:.2f} ms")
     assert dt_hit < 25.0
 
-    # 3) Verify Fictional Multi-Biome World -> G2 v3 -> Hybrid 30 m -> 7.5 m ANE -> 1.875 m ANE!
+    # 3) Verify Fictional Multi-Biome World -> G2 v3 -> Native-30m SOTA Physics + 3D Crust Beds -> 7.5 m ANE -> 1.875 m ANE!
     w = WB.build_multi_biome_world("valdris_divide", size=128, seed=42)
-    stw = InfiniteTerrainStreamer(world=w, seed=42, mode_30m="hybrid_neural")
+    stw = InfiniteTerrainStreamer(world=w, seed=42, mode_30m="sota_physics", use_crust_beds=True)
     # Center of valdris_divide (61.44 km, 61.44 km -> sandstone canyon plateau with grand river!)
     h30_w = stw.query_region(30.0, 58000.0, 58000.0, 256, 256)
     h75_w = stw.query_region(7.5, 60000.0, 60000.0, 256, 256)
