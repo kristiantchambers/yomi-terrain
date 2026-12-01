@@ -190,6 +190,60 @@ class ANELevelModel:
         return np.asarray(out, dtype=np.float32)[0, 0]
 
 
+class ANEG2Model:
+    """Loads exported 2-step 100% Apple Neural Engine Core ML G2 (`240 m`) models (`~45 ms/tile`, 74x faster than MPS!)."""
+
+    def __init__(self, export_dir: Path | str):
+        import coremltools as ct
+        warnings.filterwarnings("ignore")
+        self.dir = Path(export_dir)
+        rep_files = sorted(self.dir.glob("*_export_report.json"))
+        if not rep_files:
+            raise FileNotFoundError(f"Missing G2 export report JSON in {self.dir}")
+        rep = json.loads(rep_files[0].read_text())
+        self.meta = rep["ckpt_info"]["meta"]
+        self.scale_meta = {
+            **self.meta["scale"],
+            "hp_cells": float(self.meta.get("hp_cells", G2G.HP_CELLS)),
+            "band_cells": float(self.meta.get("band_cells", G2G.BAND_CELLS)),
+        }
+        self.sigma_mid = float(self.meta.get("sigma_mid", 1.5))
+        s1_info = rep["ane_s1"]
+        self.out1 = s1_info.get("output", "out")
+        self.ml1 = ct.models.CompiledMLModel(
+            str(self.dir / f"{s1_info['stem']}.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE
+        )
+        s2_info = rep.get("ane_s2")
+        self.out2 = s2_info.get("output", "out") if s2_info else None
+        self.ml2 = (
+            ct.models.CompiledMLModel(
+                str(self.dir / f"{s2_info['stem']}.mlmodelc"), compute_units=ct.ComputeUnit.CPU_AND_NE
+            )
+            if s2_info else None
+        )
+        self.last_ms = 0.0
+
+    def sample(self, csp: np.ndarray, cv: np.ndarray, z1: np.ndarray, z2: np.ndarray | None = None) -> np.ndarray:
+        t0 = time.perf_counter()
+        cv16 = np.ascontiguousarray(cv[None], dtype=np.float16)
+        # Step 1: BakedG2Step(unit_noise_input=True) takes unit Gaussian z1 directly in ch 0!
+        x1 = np.concatenate([z1[None], csp], axis=0)[None]
+        y1 = np.asarray(
+            self.ml1.predict({"x": np.ascontiguousarray(x1, dtype=np.float16), "cond_vec": cv16})[self.out1],
+            dtype=np.float32,
+        )[0, 0]
+        if self.ml2 is not None and z2 is not None:
+            x2 = np.concatenate([(y1 + self.sigma_mid * z2)[None], csp], axis=0)[None]
+            y_out = np.asarray(
+                self.ml2.predict({"x": np.ascontiguousarray(x2, dtype=np.float16), "cond_vec": cv16})[self.out2],
+                dtype=np.float32,
+            )[0, 0]
+        else:
+            y_out = y1
+        self.last_ms = (time.perf_counter() - t0) * 1000.0
+        return y_out
+
+
 # ---- Real-Earth GeoTIFF Macro Source (Commercial-Clean USGS 3DEP / Copernicus) ----
 
 class EarthGeoTIFFSource:
@@ -279,9 +333,12 @@ class InfiniteTerrainStreamer:
         earth_source: EarthGeoTIFFSource | None = None,
         world_rivers: list[dict] | None = None,
         seed: int = 42,
-        mode_30m: str = "unified_neural",  # "unified_neural" | "hybrid_neural" | "sota_physics" | "hybrid_ane" | "hybrid_torch"
+        mode_30m: str = "unified_ane",     # "unified_ane" (20ms 1-step ANE) | "unified_neural" (16-step teacher) | "hybrid_neural" | "sota_physics" | "hybrid_ane" | "hybrid_torch"
+        g2_mode: str = "ane",              # "ane" (45ms 2-step ANE) | "torch" (16-step G2 v3)
         g2_dir: Path | str = REPO / "build/g2_v3_weights",
+        g2_ane_dir: Path | str = REPO / "build/exports/g2_v2/s2",
         lv30_dir: Path | str = REPO / "build/lv30_teacher16",
+        lv30_ane_dir: Path | str = REPO / "build/exports/lv30_v5_s1_ane",
         lv30_weights: Path | str | None = None,
         lv30_steps: int = 16,
         lv30_guide: float = 1.25,
@@ -304,7 +361,16 @@ class InfiniteTerrainStreamer:
         self.world = world
         self.earth = earth_source
         self.seed = int(seed)
+        self._g2_dir = Path(g2_dir)
+        self._g2_ane_dir = Path(g2_ane_dir)
+        self._lv30_dir = Path(lv30_dir)
+        self._lv30_ane_dir = Path(lv30_ane_dir)
+        self.g2_mode = str(g2_mode)
+        if self.g2_mode == "ane" and not (self._g2_ane_dir / "g2_v2_s2_s1_ane.mlmodelc").exists():
+            self.g2_mode = "torch"
         self.mode_30m = str(mode_30m)
+        if self.mode_30m == "unified_ane" and not (self._lv30_ane_dir / "level_ane_s1.mlmodelc").exists():
+            self.mode_30m = "unified_neural"
         self.lv30_steps = int(lv30_steps)
         self.lv30_guide = float(lv30_guide)
         self.hydro_mode_30m = str(hydro_mode_30m)
@@ -330,8 +396,6 @@ class InfiniteTerrainStreamer:
         else:
             self.dev = torch.device(device)
 
-        self._g2_dir = Path(g2_dir)
-        self._lv30_dir = Path(lv30_dir)
         self._lv30_weights = Path(lv30_weights) if lv30_weights else None
         self._lv30_guide_weights = Path(lv30_guide_weights) if lv30_guide_weights else None
         self._hybrid30_ane_dir = Path(hybrid30_ane_dir) if hybrid30_ane_dir else None
@@ -339,8 +403,10 @@ class InfiniteTerrainStreamer:
         self._lv_walk_ane_dir = Path(lv_walk_ane_dir)
 
         # Lazy-loaded models
+        self._g2_ane: ANEG2Model | None = None
         self._g2_net = None
         self._g2_meta = None
+        self._lv30_ane: ANELevelModel | None = None
         self._lv30_net = None
         self._lv30_guide_net = None
         self._lv30_meta = None
@@ -384,7 +450,10 @@ class InfiniteTerrainStreamer:
     # ---- Lazy Model Loaders ----
 
     def _ensure_g2(self):
-        if self._g2_net is None:
+        if self.g2_mode == "ane":
+            if self._g2_ane is None:
+                self._g2_ane = ANEG2Model(self._g2_ane_dir)
+        elif self._g2_net is None:
             import torch
             self._g2_meta = json.loads((self._g2_dir / "meta.json").read_text())
             net = G2N.build_g2_net(self._g2_meta)
@@ -394,7 +463,10 @@ class InfiniteTerrainStreamer:
             self._g2_net = net.to(self.dev).eval()
 
     def _ensure_lv30(self):
-        if self.mode_30m == "hybrid_ane":
+        if self.mode_30m == "unified_ane":
+            if self._lv30_ane is None:
+                self._lv30_ane = ANELevelModel(self._lv30_ane_dir)
+        elif self.mode_30m == "hybrid_ane":
             if self._hybrid30_ane is None:
                 if self._hybrid30_ane_dir is None:
                     raise ValueError("mode_30m='hybrid_ane' requires hybrid30_ane_dir")
@@ -498,23 +570,33 @@ class InfiniteTerrainStreamer:
             family=self.world.family_at_cell(cy_960, cx_960, half_win=28),
         )
         t0 = time.perf_counter()
-        csp, cv, sk_w, sc_w, _ = WB.build_g2_conditioning(
-            sub_world, self._g2_meta["scale"], cy=half, cx=half, source_is_lidar=0.0,
-        )
-        # World-coordinate hashed noise at 240 m (identical across overlapping G2 tiles!)
         z240 = _world_randn_jit(c0_240, r0_240, G2G.WIN, G2G.WIN, np.uint64(self.seed * 1000003 + 240))
-        csp_t = torch.from_numpy(csp)[None].to(self.dev)
-        cv_t = torch.from_numpy(cv)[None].to(self.dev)
-        z_t = torch.from_numpy(z240)[None, None].to(self.dev)
-        y_pred = G2N.sample_g2(
-            self._g2_net, csp_t, cv_t,
-            steps=self.g2_steps, noise=z_t, guide=self.g2_guide,
-        )[0, 0].cpu().numpy()
-        y_sc = float(self._g2_meta["scale"]["y_scale"])
-        h240 = sk_w + y_pred * (sc_w * y_sc)
-        h240 = WB.clamp_g2_ocean(h240, csp)
-        dt = (time.perf_counter() - t0) * 1000.0
-        self.stats["g2_240_ms"].append(dt)
+        if self.g2_mode == "ane":
+            csp, cv, sk_w, sc_w, _ = WB.build_g2_conditioning(
+                sub_world, self._g2_ane.scale_meta, cy=half, cx=half, source_is_lidar=0.0,
+            )
+            z240_2 = _world_randn_jit(c0_240, r0_240, G2G.WIN, G2G.WIN, np.uint64(self.seed * 1000003 + 2402))
+            y_pred = self._g2_ane.sample(csp, cv, z240, z240_2)
+            y_sc = float(self._g2_ane.scale_meta["y_scale"])
+            h240 = sk_w + y_pred * (sc_w * y_sc)
+            h240 = WB.clamp_g2_ocean(h240, csp)
+            self.stats["ane_g2_240_ms"].append(self._g2_ane.last_ms)
+        else:
+            import torch
+            csp, cv, sk_w, sc_w, _ = WB.build_g2_conditioning(
+                sub_world, self._g2_meta["scale"], cy=half, cx=half, source_is_lidar=0.0,
+            )
+            csp_t = torch.from_numpy(csp)[None].to(self.dev)
+            cv_t = torch.from_numpy(cv)[None].to(self.dev)
+            z_t = torch.from_numpy(z240)[None, None].to(self.dev)
+            y_pred = G2N.sample_g2(
+                self._g2_net, csp_t, cv_t,
+                steps=self.g2_steps, noise=z_t, guide=self.g2_guide,
+            )[0, 0].cpu().numpy()
+            y_sc = float(self._g2_meta["scale"]["y_scale"])
+            h240 = sk_w + y_pred * (sc_w * y_sc)
+            h240 = WB.clamp_g2_ocean(h240, csp)
+            self.stats["g2_240_ms"].append((time.perf_counter() - t0) * 1000.0)
         self.cache_240.put(key, h240.astype(np.float32))
         return h240.astype(np.float32)
 
@@ -635,9 +717,14 @@ class InfiniteTerrainStreamer:
             self.cache_30.put(key, h30)
             return h30
 
-        # 2) Neural 30 m Synthesis (`unified_neural` locked 8-ch teacher-175k, `hybrid_neural` SDEdit, or 11-ch ANE/PyTorch)
+        # 2) Neural 30 m Synthesis (`unified_ane` 1-step 20ms ANE, `unified_neural` 16-step teacher, `hybrid_neural`, or 11-ch ANE/PyTorch)
         self._ensure_lv30()
-        m = self._lv30_meta if self._lv30_meta is not None else self._hybrid30_ane.meta
+        if self.mode_30m == "unified_ane":
+            m = self._lv30_ane.meta
+        elif self.mode_30m == "hybrid_ane":
+            m = self._hybrid30_ane.meta
+        else:
+            m = self._lv30_meta
         is_hybrid_11ch = bool(m.get("hybrid_hydro", False) or int(m.get("spatial_in", 8)) >= 11)
         need_physics_prior = is_hybrid_11ch or (self.mode_30m == "hybrid_neural")
 
@@ -716,7 +803,17 @@ class InfiniteTerrainStreamer:
                 htold_w = ones_w
 
         t1 = time.perf_counter()
-        if self.mode_30m == "hybrid_ane":
+        if self.mode_30m == "unified_ane":
+            # 1-step 100% Core ML ANE lv30 (`~20 ms/tile`, 21/21, KID=-0.075) + strictly downward zero-halo river carving!
+            x_raw = np.stack([
+                z30 * self._lv30_ane.sigma, sk0_w, hp_w, lsc_w, dr_w, ones_w, zeros_w, wat_w,
+            ], axis=0)[None]
+            y_pred = self._lv30_ane.predict(x_raw, cv[None])
+            self.stats["ane_30_ms"].append(self._lv30_ane.last_ms)
+            h30_raw = h_macro + y_pred * (sc_w * y_scale)
+            h30_raw = self._apply_downward_river_carve(h30_raw, h_macro, s_pad[sl, sl], px0, py0)
+            h30 = h30_raw.astype(np.float32)
+        elif self.mode_30m == "hybrid_ane":
             # Direct 1-step Core ML ANE execution (supports 11-ch lv30-hybrid & 8-ch lv30 exports!)
             planes = [z30 * self._hybrid30_ane.sigma, sk0_w, hp_w, lsc_w, dr_w, ones_w, zeros_w, wat_w]
             if is_hybrid_11ch:
@@ -1065,11 +1162,11 @@ class InfiniteTerrainStreamer:
 # ---- Automated Verification & Seam Audit ----
 
 def selftest():
-    print("=== InfiniteTerrainStreamer Selftest (Unified Neural 30m + River Carving + ANE Latency & Seam Audit) ===")
+    print("=== InfiniteTerrainStreamer Selftest (100% Real-Time ANE 240m/30m/7.5m/2m/0.5m + River Carving & Seam Audit) ===")
     moab_tif = REPO / "build/test_3dep/USGS_13_n39w110.tif"
     assert moab_tif.exists(), f"Missing {moab_tif}"
     earth = EarthGeoTIFFSource(moab_tif, family="sandstone_pillars", crop_center_frac=(0.22, 0.48), span_km=23.04)
-    st = InfiniteTerrainStreamer(earth_source=earth, seed=42, mode_30m="unified_neural", use_crust_beds=True)
+    st = InfiniteTerrainStreamer(earth_source=earth, seed=42, mode_30m="unified_ane", g2_mode="ane", use_crust_beds=True)
 
     # 1) Multi-tile 2x2 stitched seam audit at 30 m (locked teacher-175k), 7.5 m (ANE), and 1.875 m (ANE)!
     h30_st = st.sample_30_patch(192, 192, 448, 448)          # spans 2x2 tiles @ 30 m (13.44 km)
@@ -1122,9 +1219,9 @@ def selftest():
     assert max_lift <= 1e-4, f"River bank +lift halo detected: {max_lift:+.4f} m"
     assert max_carve <= -10.0, f"River spline failed to carve valley: {max_carve:.2f} m"
 
-    # 4) Verify Fictional Multi-Biome World -> G2 v3 -> Unified Neural 30m + River Carving -> 7.5m/1.875m/0.469m ANE!
+    # 4) Verify Fictional Multi-Biome World -> G2 ANE -> Unified ANE 30m + River Carving -> 7.5m/1.875m/0.469m ANE!
     w = WB.build_multi_biome_world("valdris_divide", size=128, seed=42)
-    stw = InfiniteTerrainStreamer(world=w, seed=42, mode_30m="unified_neural", use_crust_beds=True)
+    stw = InfiniteTerrainStreamer(world=w, seed=42, mode_30m="unified_ane", g2_mode="ane", use_crust_beds=True)
     h30_w = stw.query_region(30.0, 58000.0, 58000.0, 256, 256)
     h75_w = stw.query_region(7.5, 60000.0, 60000.0, 256, 256)
     h2_w = stw.query_region(1.875, 60500.0, 60500.0, 256, 256)

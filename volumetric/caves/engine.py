@@ -358,79 +358,139 @@ def generate_breakdown_boulders_ply(
     seed: int = 7,
     avoid_xyz: tuple[float, float, float] | np.ndarray | None = None,
     clear: float = 9.0,
-    rough: float = 0.06,
+    rough: float = 0.095,
     floor_fn=None,
     aspect_tall: float = 1.0,
-    embed_frac: float = 0.14,
+    embed_frac: float = 0.24,
+    subdiv: int = 2,
+    scree_cobbles: int = 3,
 ) -> Path | None:
-    """Generate angular subdivided rockfall slabs (Z-up PLY) on cave/alcove floors, strictly grounded via `floor_fn`."""
+    """Generate high-detail angular fractured rockfall blocks + talus scree cobbles (Z-up PLY), strictly floor-grounded."""
     from scipy.spatial import ConvexHull
 
     rng = np.random.default_rng(int(seed))
     avoid = np.asarray(avoid_xyz, dtype=np.float64) if avoid_xyz is not None else None
     Vs, Fs, off = [], [], 0
+
+    def _subdivide_once(Vb: np.ndarray, Fb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        edge: dict[tuple[int, int], int] = {}
+        nv = [Vb]
+        n0 = len(Vb)
+        F2 = []
+        for a_, b_, c_ in Fb:
+            def _mid(p: int, q: int) -> int:
+                key = (p, q) if p < q else (q, p)
+                if key not in edge:
+                    edge[key] = n0 + len(edge)
+                    nv.append((0.5 * (Vb[p] + Vb[q]))[None])
+                return edge[key]
+            ab, bc, ca = _mid(int(a_), int(b_)), _mid(int(b_), int(c_)), _mid(int(c_), int(a_))
+            F2.extend([[a_, ab, ca], [ab, b_, bc], [ca, bc, c_], [ab, bc, ca]])
+        return np.concatenate(nv, axis=0), np.asarray(F2, dtype=np.int32)
+
+    def _unit_icosphere(n_sub: int) -> tuple[np.ndarray, np.ndarray]:
+        """Uniform subdivided icosphere (zero coarse ConvexHull origami crease lines!)."""
+        phi = 0.5 * (1.0 + math.sqrt(5.0))
+        V = np.array([
+            [-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
+            [0, -1, phi], [0, 1, phi], [0, -1, -phi], [0, 1, -phi],
+            [phi, 0, -1], [phi, 0, 1], [-phi, 0, -1], [-phi, 0, 1],
+        ], dtype=np.float64)
+        V /= np.linalg.norm(V, axis=1, keepdims=True)
+        F = np.array([
+            [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+            [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+            [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+            [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+        ], dtype=np.int32)
+        for _ in range(int(n_sub)):
+            V, F = _subdivide_once(V, F)
+            V /= np.linalg.norm(V, axis=1, keepdims=True)
+        return V, F
+
+    ico_hi = _unit_icosphere(max(2, int(subdiv) + 1))  # 1,280 uniform faces per hero rockfall block!
+    ico_lo = _unit_icosphere(max(2, int(subdiv)))      # 320 uniform faces per scree cobble!
+
+    def _make_rock_mesh(L: float, B: float, T: float, n_sub: int, r_amp: float) -> tuple[np.ndarray, np.ndarray]:
+        """Sculpt a weathered natural boulder via smooth-beveled rock cleavage planes + 3D multi-octave crag noise
+        on a uniform icosphere (ZERO folded-paper ConvexHull polygon edges!)."""
+        V0, Fb = ico_hi if n_sub >= int(subdiv) else ico_lo
+        Vb = V0.copy()
+        # 1) Carve 7..10 random weathered rock cleavage planes with smooth rounded rock arrises (smin bevel!)
+        n_planes = int(rng.integers(7, 11))
+        for p_i in range(n_planes):
+            if p_i < 2:
+                # Top & bottom natural sedimentary bedding planes (slightly tilted)
+                n_p = np.array([rng.uniform(-0.18, 0.18), rng.uniform(-0.18, 0.18), 1.0 if p_i == 0 else -1.0])
+                n_p /= np.linalg.norm(n_p)
+                d_cut = float(rng.uniform(0.58, 0.78))
+            else:
+                n_p = rng.normal(size=3)
+                n_p[2] *= 0.55
+                n_p /= max(float(np.linalg.norm(n_p)), 1e-9)
+                d_cut = float(rng.uniform(0.54, 0.86))
+            proj = Vb @ n_p
+            # Smoothly flatten beyond `d_cut` with natural weathered bevel radius `k_bev`
+            k_bev = 0.14
+            excess = 0.5 * ((proj - d_cut) + np.sqrt((proj - d_cut) ** 2 + k_bev * k_bev))
+            Vb = Vb - (0.88 * excess)[:, None] * n_p[None, :]
+
+        # 2) Scale to natural rockfall slab proportions [L, B, T]
+        Vb = Vb * np.array([0.55 * L, 0.55 * B, 0.55 * T])
+
+        # 3) Multi-octave 3D weathered rock micro-relief + horizontal strata steps along outward radial direction
+        R_dir = Vb / np.maximum(np.linalg.norm(Vb, axis=1, keepdims=True), 1e-6)
+        w = np.zeros(len(Vb), dtype=np.float64)
+        for k_ in range(5):
+            d_ = rng.normal(size=3)
+            d_ /= max(float(np.linalg.norm(d_)), 1e-9)
+            wl = max(L / (1.4 * (1.85 ** k_)), 0.14)
+            ph = rng.uniform(0.0, 2.0 * math.pi)
+            s = np.sin(Vb @ d_ * (2.0 * math.pi / wl) + ph)
+            w += (0.60 * s + 0.40 * (1.0 - 2.0 * np.abs(s))) * (0.58 ** k_)
+        bed_w = 0.18 * np.tanh(np.sin(Vb[:, 2] * (2.0 * math.pi / max(0.30 * T, 0.18)) + rng.uniform(0, 6.28)) * 2.2)
+        Vb = Vb + R_dir * (r_amp * L * (0.28 * w + 0.12 * bed_w))[:, None]
+        # 2 light Taubin passes keep natural organic rock bevels clean without fold creases
+        Vb = _taubin_smooth(Vb, Fb, iters=2, lam=0.35, mu=-0.37).astype(np.float64)
+        return Vb, Fb.copy()
+
     for idx in range(len(centers_xyz)):
         c0 = np.asarray(centers_xyz[idx], dtype=np.float64)
-        W = float(widths[idx]) if idx < len(widths) else 8.0
+        W = float(widths[idx]) if idx < len(widths) else 6.0
         if avoid is not None and np.linalg.norm(c0 - avoid) < clear:
             continue
-        n_clump = int(rng.integers(2, 5))
-        for k in range(n_clump):
-            L = float(rng.uniform(max(1.0, 0.14 * W), max(2.2, 0.34 * W)))
-            B = float(rng.uniform(0.55 * L, 0.85 * L))
-            T = float(rng.uniform(0.28, 0.85)) * float(aspect_tall)
-            P = rng.uniform(-0.5, 0.5, (int(rng.integers(14, 24)), 3))
-            P = np.sign(P) * (np.abs(P) ** 0.6) * (0.5 / (0.5 ** 0.6))
-            P[:, 2] = np.clip(P[:, 2] * 1.25, -0.5, 0.5)
-            Vb = P * np.array([L, B, T])
-            hull = ConvexHull(Vb)
-            used = np.unique(hull.simplices)
-            remap = np.full(len(Vb), -1, dtype=np.int32)
-            remap[used] = np.arange(len(used), dtype=np.int32)
-            Vb = Vb[used]
-            Fb = remap[hull.simplices]
-            # 1 midpoint subdivision so rock sides fracture smoothly without flat-paper facets
-            edge: dict[tuple[int, int], int] = {}
-            nv = [Vb]
-            n0 = len(Vb)
-            F2 = []
-            for a_, b_, c_ in Fb:
-                def _mid(p: int, q: int) -> int:
-                    key = (p, q) if p < q else (q, p)
-                    if key not in edge:
-                        edge[key] = n0 + len(edge)
-                        nv.append((0.5 * (Vb[p] + Vb[q]))[None])
-                    return edge[key]
-                ab, bc, ca = _mid(int(a_), int(b_)), _mid(int(b_), int(c_)), _mid(int(c_), int(a_))
-                F2.extend([[a_, ab, ca], [ab, b_, bc], [ca, bc, c_], [ab, bc, ca]])
-            Vb = np.concatenate(nv, axis=0)
-            Fb = np.asarray(F2, dtype=np.int32)
-            # Subtle fracture waviness perpendicular to side faces (keep flat bedding tops/bottoms)
-            fn = np.cross(Vb[Fb[:, 1]] - Vb[Fb[:, 0]], Vb[Fb[:, 2]] - Vb[Fb[:, 0]])
-            N = np.zeros_like(Vb)
-            for j in range(3):
-                np.add.at(N, Fb[:, j], fn)
-            N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-9)
-            side = 1.0 - np.abs(N[:, 2]) ** 4
-            w = np.zeros(len(Vb))
-            for k_ in range(3):
-                d_ = rng.normal(size=3)
-                d_ /= max(float(np.linalg.norm(d_)), 1e-9)
-                w += np.sin(Vb @ d_ * (2.0 * math.pi / max(L / (1.5 + k_), 0.8)) + rng.uniform(0, 6.28)) * (0.7 ** k_)
-            Vb = Vb + N * (rough * L * (w / 2.0) * side)[:, None]
-            # Random rotation + strict multi-corner floor embedding (zero floating edges on talus slopes!)
-            a, b, c = rng.uniform(0, 6.28), rng.uniform(-0.18, 0.18), rng.uniform(-0.18, 0.18)
+        # Main fractured caprock blocks (1..3 per talus cluster) + surrounding smaller scree cobbles
+        n_blocks = int(rng.integers(1, 4))
+        total_items = n_blocks + int(scree_cobbles)
+        for k in range(total_items):
+            is_cobble = k >= n_blocks
+            if is_cobble:
+                L = float(rng.uniform(0.35, 1.15))
+                B = float(rng.uniform(0.55 * L, 0.90 * L))
+                T = float(rng.uniform(0.28 * L, 0.65 * L))
+                Vb, Fb = _make_rock_mesh(L, B, T, max(1, int(subdiv) - 1), rough * 1.15)
+                off_xy = rng.normal(0.0, max(1.1, 0.34 * W), size=2)
+                tilt = 0.32
+                emb = max(float(embed_frac), 0.32)
+            else:
+                L = float(rng.uniform(max(1.2, 0.16 * W), max(2.6, 0.38 * W)))
+                B = float(rng.uniform(0.52 * L, 0.86 * L))
+                T = float(rng.uniform(0.34 * L, 0.62 * L)) * float(aspect_tall)
+                Vb, Fb = _make_rock_mesh(L, B, T, int(subdiv), rough)
+                off_xy = rng.normal(0.0, max(0.7, 0.18 * W), size=2)
+                tilt = 0.22
+                emb = float(embed_frac)
+
+            a, b, c = rng.uniform(0, 6.28), rng.uniform(-tilt, tilt), rng.uniform(-tilt, tilt)
             Rz = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1]])
             Rx = np.array([[1, 0, 0], [0, math.cos(b), -math.sin(b)], [0, math.sin(b), math.cos(b)]])
             Ry = np.array([[math.cos(c), 0, math.sin(c)], [0, 1, 0], [-math.sin(c), 0, math.cos(c)]])
             Vb = Vb @ (Rz @ Rx @ Ry).T
-            off_xy = rng.normal(0.0, max(0.7, 0.18 * W), size=2)
             bx = float(c0[0] + off_xy[0])
             by = float(c0[1] + off_xy[1])
             if avoid is not None and math.hypot(bx - float(avoid[0]), by - float(avoid[1])) < clear:
                 continue
             if floor_fn is not None:
-                # Sample center + 4 footprint extremes so downhill corner NEVER floats above sloped talus!
                 rad_x = 0.45 * float(Vb[:, 0].max() - Vb[:, 0].min())
                 rad_y = 0.45 * float(Vb[:, 1].max() - Vb[:, 1].min())
                 zs_f = []
@@ -442,8 +502,8 @@ def generate_breakdown_boulders_ply(
                     continue
                 base_z = min(zs_f)
             else:
-                base_z = float(c0[2]) + (0.45 * T if (k > 0 and rng.uniform() < 0.25) else 0.0)
-            Vb += np.array([[bx, by, base_z - float(Vb[:, 2].min()) - float(embed_frac) * T]])
+                base_z = float(c0[2])
+            Vb += np.array([[bx, by, base_z - float(Vb[:, 2].min()) - emb * T]])
             Vs.append(Vb.astype(np.float32))
             Fs.append(Fb + off)
             off += len(Vb)
