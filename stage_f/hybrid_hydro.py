@@ -24,8 +24,14 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import numba
 import numpy as np
@@ -34,7 +40,7 @@ from scipy import ndimage
 
 @dataclass(frozen=True)
 class PriorParams:
-    """Fast, hydrology-first geomorphological prior parameters per biome family."""
+    """Fast, hydrology-first 2026 geomorphological prior parameters per biome family."""
     sp_k: tuple[float, float, float]       # stream-power K at (120m, 60m, 30m)
     sp_steps: tuple[int, int, int]         # fast implicit Braun-Willett steps
     sp_m: float = 0.47
@@ -46,6 +52,14 @@ class PriorParams:
     sgt_capacity: float = 4.4
     strata_amp: float = 0.25
     strata_period_m: float = 55.0
+    dip_tan: float = 0.0                   # regional dipping strata slope tan(dip) for hogbacks/cuestas
+    joint_amp: float = 0.0                 # aperiodic intersecting tectonic fracture sets (Moab fins / box canyons)
+    joint_spacing_m: float = 300.0
+    karst_amp: float = 0.0                 # Worley subterranean doline dissolution & mogote cones
+    karst_cell_m: float = 360.0
+    alluvial_w: float = 0.0                # low-slope alluvial floodplain leveling
+    caprock_sharp: float = 0.0             # Osher-Rudin shock sharpening on mesa/box-canyon cliff rims
+    valley_profile: str = "v"              # river-spline valley shape: "v", "u", or "flat"
     seed_rel: float = 0.16
     talus_slope: float = 0.52
     creep_alpha: float = 0.014
@@ -59,47 +73,66 @@ FAMILY_PRIOR: dict[str, PriorParams] = {
     "plains": PriorParams(
         sp_k=(0.055, 0.070, 0.080), sp_steps=(4, 4, 1), sp_m=0.49,
         sgt_inertia=0.45, sgt_erode=0.22, sgt_deposit=0.68, sgt_capacity=3.6,
-        strata_amp=0.08, strata_period_m=45.0, seed_rel=0.14, talus_slope=0.26, flat_deg=0.5, relief_gain=0.98,
+        strata_amp=0.06, strata_period_m=60.0, alluvial_w=0.42, valley_profile="flat",
+        seed_rel=0.12, talus_slope=0.24, flat_deg=0.5, relief_gain=0.96,
     ),
     "badlands": PriorParams(
-        sp_k=(0.065, 0.085, 0.095), sp_steps=(4, 4, 1), sp_m=0.46,
-        sgt_inertia=0.24, sgt_erode=0.34, sgt_deposit=0.56, sgt_capacity=4.8,
-        strata_amp=0.52, strata_period_m=28.0, seed_rel=0.18, talus_slope=0.50, flat_deg=1.0, relief_gain=1.02,
+        sp_k=(0.068, 0.088, 0.095), sp_steps=(4, 4, 1), sp_m=0.46,
+        sgt_inertia=0.22, sgt_erode=0.36, sgt_deposit=0.54, sgt_capacity=4.9,
+        strata_amp=0.52, strata_period_m=42.0, dip_tan=0.018, joint_amp=0.0,
+        valley_profile="v", seed_rel=0.18, talus_slope=0.50, flat_deg=1.0, relief_gain=1.02,
     ),
     "sandstone_pillars": PriorParams(
-        sp_k=(0.065, 0.085, 0.095), sp_steps=(4, 4, 1), sp_m=0.47,
-        sgt_inertia=0.24, sgt_erode=0.36, sgt_deposit=0.50, sgt_capacity=5.0,
-        strata_amp=0.65, strata_period_m=44.0, seed_rel=0.18, talus_slope=0.72, flat_deg=1.2, relief_gain=1.08,
+        sp_k=(0.066, 0.086, 0.095), sp_steps=(4, 4, 1), sp_m=0.47,
+        sgt_inertia=0.24, sgt_erode=0.36, sgt_deposit=0.48, sgt_capacity=5.0,
+        strata_amp=0.65, strata_period_m=56.0, dip_tan=0.032, joint_amp=0.45, joint_spacing_m=320.0,
+        caprock_sharp=0.64, valley_profile="v", seed_rel=0.14, talus_slope=0.76, flat_deg=1.6, relief_gain=1.08,
     ),
     "canyon": PriorParams(
-        sp_k=(0.065, 0.080, 0.090), sp_steps=(4, 4, 1), sp_m=0.49,
-        sgt_inertia=0.30, sgt_erode=0.32, sgt_deposit=0.54, sgt_capacity=4.6,
-        strata_amp=0.70, strata_period_m=54.0, seed_rel=0.14, talus_slope=0.78, flat_deg=2.0, relief_gain=1.02,
+        sp_k=(0.065, 0.082, 0.090), sp_steps=(4, 4, 1), sp_m=0.49,
+        sgt_inertia=0.30, sgt_erode=0.32, sgt_deposit=0.52, sgt_capacity=4.6,
+        strata_amp=0.72, strata_period_m=64.0, dip_tan=0.020, joint_amp=0.22, joint_spacing_m=380.0,
+        caprock_sharp=0.58, valley_profile="v", seed_rel=0.12, talus_slope=0.80, flat_deg=2.2, relief_gain=1.02,
     ),
     "table_mountains": PriorParams(
         sp_k=(0.045, 0.058, 0.065), sp_steps=(4, 4, 1), sp_m=0.46,
         sgt_inertia=0.28, sgt_erode=0.24, sgt_deposit=0.60, sgt_capacity=4.0,
-        strata_amp=0.75, strata_period_m=64.0, seed_rel=0.12, talus_slope=0.80, flat_deg=2.8, relief_gain=0.98,
+        strata_amp=0.78, strata_period_m=72.0, dip_tan=0.012, joint_amp=0.0,
+        caprock_sharp=0.68, valley_profile="v", seed_rel=0.10, talus_slope=0.84, flat_deg=2.8, relief_gain=0.98,
     ),
     "glacial": PriorParams(
         sp_k=(0.050, 0.048, 0.050), sp_steps=(4, 4, 1), sp_m=0.45,
         sgt_inertia=0.32, sgt_erode=0.22, sgt_deposit=0.56, sgt_capacity=4.2,
-        strata_amp=0.30, strata_period_m=80.0, seed_rel=0.20, talus_slope=0.62, flat_deg=2.2, relief_gain=1.00,
+        strata_amp=0.30, strata_period_m=85.0, dip_tan=0.045, joint_amp=0.14, joint_spacing_m=460.0,
+        valley_profile="u", seed_rel=0.20, talus_slope=0.62, flat_deg=2.2, relief_gain=1.00,
     ),
     "karst": PriorParams(
         sp_k=(0.055, 0.068, 0.075), sp_steps=(4, 4, 1), sp_m=0.45,
         sgt_inertia=0.28, sgt_erode=0.28, sgt_deposit=0.56, sgt_capacity=4.2,
-        strata_amp=0.24, strata_period_m=55.0, seed_rel=0.18, talus_slope=0.66, flat_deg=1.6, relief_gain=1.00,
+        strata_amp=0.24, strata_period_m=60.0, karst_amp=0.65, karst_cell_m=340.0,
+        valley_profile="v", seed_rel=0.16, talus_slope=0.68, flat_deg=1.4, relief_gain=1.02,
+    ),
+    "karst_plateau": PriorParams(
+        sp_k=(0.050, 0.062, 0.070), sp_steps=(4, 4, 1), sp_m=0.45,
+        sgt_inertia=0.30, sgt_erode=0.26, sgt_deposit=0.58, sgt_capacity=4.0,
+        strata_amp=0.28, strata_period_m=64.0, karst_amp=0.55, karst_cell_m=420.0,
+        valley_profile="v", seed_rel=0.14, talus_slope=0.56, flat_deg=1.2, relief_gain=0.98,
     ),
     "sand_sea": PriorParams(
         sp_k=(0.010, 0.010, 0.010), sp_steps=(2, 2, 1), sp_m=0.42,
         sgt_inertia=0.50, sgt_erode=0.06, sgt_deposit=0.75, sgt_capacity=2.0,
-        strata_amp=0.0, strata_period_m=60.0, seed_rel=0.08, talus_slope=0.35, flat_deg=1.5, relief_gain=0.65,
+        strata_amp=0.0, strata_period_m=60.0, valley_profile="flat",
+        seed_rel=0.08, talus_slope=0.35, flat_deg=1.5, relief_gain=0.65,
     ),
 }
-FAMILY_PRIOR["karst_plateau"] = FAMILY_PRIOR["karst"]
 FAMILY_PRIOR["granite_domes"] = FAMILY_PRIOR["glacial"]
 FAMILY_PRIOR["fjords"] = FAMILY_PRIOR["glacial"]
+FAMILY_PRIOR["shale_hills"] = PriorParams(
+    sp_k=(0.058, 0.074, 0.082), sp_steps=(4, 4, 1), sp_m=0.48,
+    sgt_inertia=0.38, sgt_erode=0.24, sgt_deposit=0.64, sgt_capacity=3.8,
+    strata_amp=0.14, strata_period_m=65.0, dip_tan=0.025, alluvial_w=0.28, valley_profile="flat",
+    seed_rel=0.14, talus_slope=0.32, flat_deg=0.8, relief_gain=0.98,
+)
 
 
 # ---- Pure World-Coordinate Value Noise (100% Seamless Across Infinite Streamed Tiles!) ----
@@ -153,6 +186,264 @@ def _world_fbm_jit(H: int, W: int, ox_m: float, oy_m: float, dx_m: float,
         for j in range(W):
             out[i, j] *= inv_s
     return out
+
+
+@numba.njit(cache=True)
+def _world_joint_network_jit(H: int, W: int, ox_m: float, oy_m: float, dx_m: float,
+                             spacing_m: float, warp_u: np.ndarray, warp_v: np.ndarray,
+                             seed: np.uint64) -> np.ndarray:
+    """World-coordinate domain-warped intersecting aperiodic tectonic joint sets (Moab sandstone fins / box canyons).
+    Zero periodic zebra stripes: every 1D fracture cell picks a hashed aperiodic crack offset and checks +-1 neighbors
+    so joints are 100% continuous across infinite streamed tile borders!"""
+    out = np.zeros((H, W), dtype=np.float64)
+    # Deterministic regional stress orientation (primary set + ~78 deg conjugate set)
+    th1 = 0.5 * math.pi * (0.5 + 0.5 * _hash2_u64(np.int64(17), np.int64(31), seed))
+    th2 = th1 + 1.36 + 0.22 * _hash2_u64(np.int64(53), np.int64(71), seed)
+    c1, s1 = math.cos(th1), math.sin(th1)
+    c2, s2 = math.cos(th2), math.sin(th2)
+    inv_sp1 = 1.0 / max(spacing_m, dx_m * 3.0)
+    inv_sp2 = 1.0 / max(spacing_m * 1.45, dx_m * 3.5)
+    crack_w1 = max(dx_m * 0.75, spacing_m * 0.14)
+    crack_w2 = max(dx_m * 0.85, spacing_m * 0.16)
+    inv_w1_2 = 1.0 / (crack_w1 * crack_w1)
+    inv_w2_2 = 1.0 / (crack_w2 * crack_w2)
+    seed1 = seed ^ np.uint64(0x632BE59BD9B4E019)
+    seed2 = seed ^ np.uint64(0x9E3779B97F4A7C15)
+
+    for i in range(H):
+        wy0 = oy_m + i * dx_m
+        for j in range(W):
+            wx0 = ox_m + j * dx_m
+            wx = wx0 + warp_u[i, j]
+            wy = wy0 + warp_v[i, j]
+            # Primary joint set (smooth finite fracture presence along strike -> zero infinite stripes!)
+            u1 = (wx * c1 + wy * s1) * inv_sp1
+            v1 = (-wx * s1 + wy * c1) * (inv_sp1 * 0.35)
+            iv1 = int(math.floor(v1))
+            fv1 = v1 - iv1
+            sv1 = fv1 * fv1 * (3.0 - 2.0 * fv1)
+            iu1 = int(math.floor(u1))
+            j1 = 0.0
+            for du in (-1, 0, 1):
+                cid = iu1 + du
+                off = 0.16 + 0.68 * (0.5 + 0.5 * _hash2_u64(np.int64(cid), np.int64(7), seed1))
+                d_m = abs(u1 - (cid + off)) * spacing_m
+                w0 = 0.5 + 0.5 * _hash2_u64(np.int64(cid), np.int64(iv1), seed1 ^ np.uint64(131))
+                w1 = 0.5 + 0.5 * _hash2_u64(np.int64(cid), np.int64(iv1 + 1), seed1 ^ np.uint64(131))
+                pres = w0 + (w1 - w0) * sv1
+                pres = max(0.0, (pres - 0.32) / 0.68)
+                val = pres * math.exp(-(d_m * d_m) * inv_w1_2)
+                if val > j1:
+                    j1 = val
+
+            # Subordinate cross-joint set (much sparser/shorter -> natural broken sandstone fins, zero cross-hatch!)
+            u2 = (wx * c2 + wy * s2) * inv_sp2
+            v2 = (-wx * s2 + wy * c2) * (inv_sp2 * 0.45)
+            iv2 = int(math.floor(v2))
+            fv2 = v2 - iv2
+            sv2 = fv2 * fv2 * (3.0 - 2.0 * fv2)
+            iu2 = int(math.floor(u2))
+            j2 = 0.0
+            for du in (-1, 0, 1):
+                cid = iu2 + du
+                off = 0.18 + 0.64 * (0.5 + 0.5 * _hash2_u64(np.int64(cid), np.int64(13), seed2))
+                d_m = abs(u2 - (cid + off)) * (spacing_m * 1.45)
+                w0 = 0.5 + 0.5 * _hash2_u64(np.int64(cid), np.int64(iv2), seed2 ^ np.uint64(257))
+                w1 = 0.5 + 0.5 * _hash2_u64(np.int64(cid), np.int64(iv2 + 1), seed2 ^ np.uint64(257))
+                pres = max(0.0, ((w0 + (w1 - w0) * sv2) - 0.48) / 0.52)
+                val = 0.45 * pres * math.exp(-(d_m * d_m) * inv_w2_2)
+                if val > j2:
+                    j2 = val
+            out[i, j] = j1 if j1 > j2 else j2
+    return out
+
+
+@numba.njit(cache=True)
+def _caprock_shock_30_jit(h_in: np.ndarray, caprock_sharp: float, n_iter: int) -> np.ndarray:
+    """Fast Numba-JIT Osher-Rudin PDE cliff-rim shock filter on 30 m heightfield (~2 ms on 288x288!).
+    Lifts convex upper caprock rims and tightens concave cliff bases strictly on slopes > ~6.5 deg
+    while leaving flat mesa tops dead quiet."""
+    H, W = h_in.shape
+    h = h_in.copy()
+    sm = np.empty((H, W), dtype=np.float64)
+    dh = np.empty((H, W), dtype=np.float64)
+    gain = 0.34 * caprock_sharp
+    for _ in range(n_iter):
+        # 3x3 Gaussian-like smoothing (sigma ~ 0.75 px)
+        for i in range(H):
+            im1 = i - 1 if i > 0 else 0
+            ip1 = i + 1 if i < H - 1 else H - 1
+            for j in range(W):
+                jm1 = j - 1 if j > 0 else 0
+                jp1 = j + 1 if j < W - 1 else W - 1
+                sm[i, j] = (
+                    0.25 * h[i, j]
+                    + 0.125 * (h[im1, j] + h[ip1, j] + h[i, jm1] + h[i, jp1])
+                    + 0.0625 * (h[im1, jm1] + h[im1, jp1] + h[ip1, jm1] + h[ip1, jp1])
+                )
+        for i in range(1, H - 1):
+            for j in range(1, W - 1):
+                gx = (sm[i, j + 1] - sm[i, j - 1]) * (1.0 / 60.0)
+                gy = (sm[i + 1, j] - sm[i - 1, j]) * (1.0 / 60.0)
+                gmag = math.sqrt(gx * gx + gy * gy)
+                sl_deg = math.degrees(math.atan(gmag))
+                gate = 1.0 / (1.0 + math.exp(-(sl_deg - 6.5) / 2.2))
+                ortho = sm[i - 1, j] + sm[i + 1, j] + sm[i, j - 1] + sm[i, j + 1]
+                diag = sm[i - 1, j - 1] + sm[i - 1, j + 1] + sm[i + 1, j - 1] + sm[i + 1, j + 1]
+                lap = (0.20 * ortho + 0.05 * diag) - sm[i, j]
+                g30 = gmag * 30.0
+                denom = 0.28 * g30 if 0.28 * g30 > 0.8 else 0.8
+                val = -gain * gate * math.tanh(lap / denom) * g30
+                if val > 18.0:
+                    val = 18.0
+                elif val < -18.0:
+                    val = -18.0
+                dh[i, j] = val
+        for i in range(1, H - 1):
+            for j in range(1, W - 1):
+                h[i, j] += dh[i, j]
+    return h
+
+
+@numba.njit(cache=True)
+def _world_karst_doline_jit(H: int, W: int, ox_m: float, oy_m: float, dx_m: float,
+                            cell_m: float, warp_u: np.ndarray, warp_v: np.ndarray,
+                            seed: np.uint64) -> tuple[np.ndarray, np.ndarray]:
+    """World-coordinate Worley cellular karst dissolution field: returns (doline_pits, mogote_cones) in [0, 1].
+    100% seamless across shifted tiles via world-coordinate cell hashing!"""
+    pits = np.zeros((H, W), dtype=np.float64)
+    cones = np.zeros((H, W), dtype=np.float64)
+    inv_c = 1.0 / max(cell_m, dx_m * 3.0)
+    sx = seed ^ np.uint64(0xA0761D6478BD642F)
+    sy = seed ^ np.uint64(0xE7037ED1A0B428DB)
+    sw = seed ^ np.uint64(0x8EBC6AF09C88C6E3)
+
+    for i in range(H):
+        wy0 = oy_m + i * dx_m
+        for j in range(W):
+            wx = (ox_m + j * dx_m + warp_u[i, j]) * inv_c
+            wy = (wy0 + warp_v[i, j]) * inv_c
+            ix = int(math.floor(wx))
+            iy = int(math.floor(wy))
+            f1 = 1e9
+            f2 = 1e9
+            best_w = 1.0
+            for dy in (-1, 0, 1):
+                cy = iy + dy
+                for dx in (-1, 0, 1):
+                    cx = ix + dx
+                    px = cx + 0.14 + 0.72 * (0.5 + 0.5 * _hash2_u64(np.int64(cx), np.int64(cy), sx))
+                    py = cy + 0.14 + 0.72 * (0.5 + 0.5 * _hash2_u64(np.int64(cx), np.int64(cy), sy))
+                    ddx = wx - px
+                    ddy = wy - py
+                    d = math.sqrt(ddx * ddx + ddy * ddy)
+                    if d < f1:
+                        f2 = f1
+                        f1 = d
+                        best_w = 0.55 + 0.45 * (0.5 + 0.5 * _hash2_u64(np.int64(cx), np.int64(cy), sw))
+                    elif d < f2:
+                        f2 = d
+            # Doline sinkhole near cell centers; steep residual limestone mogote/tower ridges along F2-F1 boundaries
+            pits[i, j] = best_w * math.exp(-((f1 / 0.34) ** 2))
+            edge = f2 - f1
+            cones[i, j] = math.exp(-((edge / 0.24) ** 2))
+    return pits, cones
+
+
+@numba.njit(cache=True)
+def _rasterize_world_rivers_jit(H: int, W: int, ox_m: float, oy_m: float, dx_m: float,
+                                segs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Rasterize packed `(M, 5)` `[ax_m, ay_m, bx_m, by_m, width_m]` world-coordinate river segments into
+    `(core_sdf, valley_sdf)` in [0, 1] at arbitrary tile origin/spacing (`< 1 ms`, 100% seamless!)."""
+    core = np.zeros((H, W), dtype=np.float64)
+    valley = np.zeros((H, W), dtype=np.float64)
+    M = segs.shape[0]
+    for s in range(M):
+        ax, ay, bx, by, wm = segs[s, 0], segs[s, 1], segs[s, 2], segs[s, 3], segs[s, 4]
+        w_core = wm if wm > dx_m * 0.9 else dx_m * 0.9
+        w_val = max(w_core * 3.2, dx_m * 2.8)
+        pad = w_val * 2.6
+        min_x = (ax if ax < bx else bx) - pad
+        max_x = (ax if ax > bx else bx) + pad
+        min_y = (ay if ay < by else by) - pad
+        max_y = (ay if ay > by else by) + pad
+        j0 = int(math.floor((min_x - ox_m) / dx_m))
+        j1 = int(math.ceil((max_x - ox_m) / dx_m))
+        i0 = int(math.floor((min_y - oy_m) / dx_m))
+        i1 = int(math.ceil((max_y - oy_m) / dx_m))
+        if j1 < 0 or j0 >= W or i1 < 0 or i0 >= H:
+            continue
+        if j0 < 0:
+            j0 = 0
+        if j1 >= W:
+            j1 = W - 1
+        if i0 < 0:
+            i0 = 0
+        if i1 >= H:
+            i1 = H - 1
+        abx = bx - ax
+        aby = by - ay
+        ab2 = abx * abx + aby * aby
+        if ab2 < 1e-6:
+            ab2 = 1e-6
+        inv_c2 = 1.0 / (w_core * w_core)
+        inv_v2 = 1.0 / (w_val * w_val)
+        for i in range(i0, i1 + 1):
+            wy = oy_m + i * dx_m
+            for j in range(j0, j1 + 1):
+                wx = ox_m + j * dx_m
+                t = ((wx - ax) * abx + (wy - ay) * aby) / ab2
+                if t < 0.0:
+                    t = 0.0
+                elif t > 1.0:
+                    t = 1.0
+                px = ax + t * abx
+                py = ay + t * aby
+                d2 = (wx - px) * (wx - px) + (wy - py) * (wy - py)
+                vc = math.exp(-d2 * inv_c2)
+                if vc > core[i, j]:
+                    core[i, j] = vc
+                vv = math.exp(-d2 * inv_v2)
+                if vv > valley[i, j]:
+                    valley[i, j] = vv
+    return core, valley
+
+
+def pack_world_rivers(world_rivers: list[dict] | np.ndarray | None) -> np.ndarray:
+    """Pack list of `{"points_world_m": (K, 2), "width_m": float}` dicts into contiguous `(M, 5)` float64 segments."""
+    if world_rivers is None:
+        return np.zeros((0, 5), dtype=np.float64)
+    if isinstance(world_rivers, np.ndarray):
+        return np.ascontiguousarray(world_rivers, dtype=np.float64).reshape(-1, 5)
+    rows = []
+    for rv in world_rivers:
+        pts = np.asarray(rv["points_world_m"], dtype=np.float64)
+        if len(pts) < 2:
+            continue
+        w = float(rv.get("width_m", 90.0))
+        ws = rv.get("widths_m")
+        for k in range(len(pts) - 1):
+            wk = float(ws[k]) if ws is not None else w
+            rows.append((pts[k, 0], pts[k, 1], pts[k + 1, 0], pts[k + 1, 1], wk))
+    if not rows:
+        return np.zeros((0, 5), dtype=np.float64)
+    return np.ascontiguousarray(rows, dtype=np.float64)
+
+
+def rasterize_world_rivers_for_tile(
+    ox_m: float,
+    oy_m: float,
+    dx_m: float,
+    shape: tuple[int, int],
+    world_rivers: list[dict] | np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Rasterize world-coordinate rivers into `(core_sdf, valley_sdf)` for any tile `(ox_m, oy_m, dx_m, shape)`."""
+    segs = pack_world_rivers(world_rivers)
+    if len(segs) == 0:
+        z = np.zeros(shape, dtype=np.float32)
+        return z, z
+    c, v = _rasterize_world_rivers_jit(int(shape[0]), int(shape[1]), float(ox_m), float(oy_m), float(dx_m), segs)
+    return c.astype(np.float32), v.astype(np.float32)
 
 
 # ---- Numba-JIT Priority-Flood + World-Hashed Rho8 Braun-Willett + SGT ----
@@ -508,9 +799,18 @@ def compute_physics_prior_res_30(
     world_origin_240: tuple[int, int] = (0, 0),
     seed: int = 42,
     return_full: bool = True,
+    world_rivers: list[dict] | np.ndarray | None = None,
+    river_depth_mult: float = 1.0,
 ) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None]:
     """Compute world-coordinate seamless 240 m -> 120 m -> 60 m geomorphological prior upsampled cleanly
     to 256x256 @ 30 m.
+
+    Includes 2026 structural geology:
+      - Domain-warped intersecting aperiodic tectonic joint sets (Moab sandstone fins & box canyons)
+      - Nyquist-safe dipping rock strata (Comb Ridge / Colorado Plateau hogbacks & terraced benches)
+      - Worley cellular karst doline dissolution & mogote cones (Guilin / Puerto Rico / Mammoth Cave)
+      - Low-slope alluvial floodplain leveling (plains / valley floors)
+      - Optional explicit world-coordinate river-spline valley carving (`world_rivers`) matching biome cross-section!
 
     Returns `(h_phys30, phys_res30, acc30)` where `phys_res30` is strictly the zero-datum-invariant
     high-frequency carved residual (`h_phys30 - h_ref30`, zero blur-oracle leak!).
@@ -520,6 +820,8 @@ def compute_physics_prior_res_30(
     ox240, oy240 = int(world_origin_240[0]), int(world_origin_240[1])
     ox_m, oy_m = float(ox240) * 240.0, float(oy240) * 240.0
     s_u64 = np.uint64((int(seed) * 0x9E3779B97F4A7C15 + 1337) & 0xFFFFFFFFFFFFFFFF)
+    segs = pack_world_rivers(world_rivers)
+    has_rivers = len(segs) > 0
 
     h_ref120 = _upsample_2x_cubic(s240_64)
     h_ref60 = _upsample_2x_cubic(h_ref120)
@@ -528,6 +830,12 @@ def compute_physics_prior_res_30(
     h = s240_64.copy()
     acc_60 = None
     sgt_strides = (2, 2)
+    riv_carve_60 = None
+
+    # Deterministic regional strata dip direction (seamless across all tiles sharing `seed`)
+    dip_ang = math.pi * _hash2_u64(np.int64(97), np.int64(41), s_u64)
+    dip_x = p.dip_tan * math.cos(dip_ang)
+    dip_y = p.dip_tan * math.sin(dip_ang)
 
     for dx_m, oi, mult in ((120.0, 0, 2), (60.0, 1, 4)):
         h_up = _upsample_2x_cubic(h)
@@ -548,13 +856,57 @@ def compute_physics_prior_res_30(
 
         k_het = 1.0 + 0.28 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 520.0, 2, s_u64 ^ np.uint64(oi * 211 + 19))
         k_field = np.clip(k_het, 0.55, 1.55)
+
+        # 1) Nyquist-safe dipping rock strata (Comb Ridge / Colorado Plateau hogbacks & terraced benches)
         if p.strata_amp > 0.0:
-            # Nyquist-safe strata at coarse 120m/60m grids: period must exceed ~2.5 * dx_m * max_slope so steep cliffs never checkerboard!
             z_eff = ndimage.gaussian_filter(h, sigma=0.8, mode="nearest")
+            if p.dip_tan > 0.0:
+                wy_g = (oy_m + np.arange(H, dtype=np.float64) * dx_m)[:, None]
+                wx_g = (ox_m + np.arange(W, dtype=np.float64) * dx_m)[None, :]
+                z_eff = z_eff + dip_x * wx_g + dip_y * wy_g
             eff_period = max(p.strata_period_m, dx_m * 1.8)
             ph = 2.0 * math.pi * z_eff / eff_period
             hard = np.clip(0.5 + 0.5 * np.cos(ph), 0.0, 1.0) ** 1.4
             k_field = np.clip(k_field * (1.0 - 0.55 * p.strata_amp * hard), 0.35, 2.0)
+
+        # 2) Domain-warped intersecting tectonic joint sets (modulate erodibility ONLY — zero synthetic scratch grooves!)
+        if p.joint_amp > 0.0:
+            wu = 260.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 1400.0, 2, s_u64 ^ np.uint64(307))
+            wv = 260.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 1400.0, 2, s_u64 ^ np.uint64(613))
+            joints = _world_joint_network_jit(H, W, ox_m, oy_m, dx_m, p.joint_spacing_m, wu, wv, s_u64)
+            k_field = np.clip(k_field * (1.0 + p.joint_amp * 1.35 * joints), 0.30, 2.6)
+
+        # 3) Karst doline dissolution & residual mogote limestone cones
+        if p.karst_amp > 0.0:
+            wu = 120.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 1200.0, 2, s_u64 ^ np.uint64(419))
+            wv = 120.0 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 1200.0, 2, s_u64 ^ np.uint64(821))
+            pits, cones = _world_karst_doline_jit(H, W, ox_m, oy_m, dx_m, p.karst_cell_m, wu, wv, s_u64)
+            k_field = np.clip(k_field * (1.0 + 0.85 * p.karst_amp * pits - 0.42 * p.karst_amp * cones), 0.28, 2.6)
+            land_m = (refs[oi] > 2.0).astype(np.float64)
+            h = h + land_m * (p.karst_amp * 0.16 * (0.78 ** oi)) * np.maximum(loc_rms, 4.0) * (0.45 * cones - 0.85 * pits)
+
+        # 4) Explicit world-coordinate river-spline guided valley carving (100% locked to Ch 9 river_sdf!)
+        riv_carve_cur = None
+        if has_rivers:
+            rcore, rval = _rasterize_world_rivers_jit(H, W, ox_m, oy_m, dx_m, segs)
+            land_m = (refs[oi] > 1.0).astype(np.float64)
+            # Biome-matched valley cross-section (V-gorge vs glacial U-trough vs wide alluvial floodplain)
+            if p.valley_profile == "u":
+                prof = np.clip(1.30 * (rval ** 0.85), 0.0, 1.0) ** 1.25
+            elif p.valley_profile == "flat":
+                prof = 0.65 * (rcore ** 0.85) + 0.35 * (rval ** 1.1)
+            else:
+                prof = np.clip(0.80 * (rcore ** 0.70) + 0.38 * (rval ** 1.35), 0.0, 1.0)
+            v_depth = float(river_depth_mult) * np.clip(0.55 * loc_rms + 7.5, 6.0, 56.0)
+            if p.valley_profile == "flat":
+                v_depth = v_depth * 0.42
+            riv_carve_cur = land_m * v_depth * prof
+            # Pre-incise partial guide so Priority-Flood & SGT drain organically into the artist's spline
+            h = h - (0.55 if oi == 0 else 0.38) * riv_carve_cur
+            k_field = np.clip(k_field * (1.0 + 1.40 * rcore), 0.30, 3.0)
+            act = np.maximum(act, 0.75 * rval)
+            if oi == 1:
+                riv_carve_60 = riv_carve_cur
 
         riv_thresh = 1.85 + 0.35 * oi
         for step in range(p.sp_steps[oi]):
@@ -573,7 +925,17 @@ def compute_physics_prior_res_30(
             float(p.sgt_inertia), float(p.sgt_erode), float(p.sgt_deposit), float(p.sgt_capacity),
             ox_c, oy_c, int(sgt_strides[oi]), s_u64 ^ np.uint64(oi * 997 + 41),
         )
-        drift = h - refs[oi]
+
+        # 5) Alluvial floodplain leveling on low-slope valley floors (plains / shale_hills)
+        if p.alluvial_w > 0.0 and acc_60 is not None:
+            gy_a, gx_a = np.gradient(h, dx_m)
+            sl_a = np.degrees(np.arctan(np.hypot(gx_a, gy_a)))
+            valley_floor = (1.0 / (1.0 + np.exp((sl_a - 2.6) / 0.8))) * np.clip((np.log10(acc_60) - 1.2) / 1.4, 0.0, 1.0)
+            w_alluv = p.alluvial_w * valley_floor
+            h = (1.0 - w_alluv) * h + w_alluv * ndimage.gaussian_filter(h, sigma=1.4, mode="nearest")
+
+        # Remove low-frequency drift against coarse s240 (preserving explicit river-spline valley carving!)
+        drift = (h + (0.65 * riv_carve_cur if riv_carve_cur is not None else 0.0)) - refs[oi]
         h = h - ndimage.gaussian_filter(drift, sigma=sig_240 * 1.05, mode="nearest")
 
     # Calibrate 60 m carved residual smoothly to real-Earth scale law & upsample 60 m -> 30 m (2x exact B-spline)
@@ -584,16 +946,31 @@ def compute_physics_prior_res_30(
     cur_rms60 = np.sqrt(ndimage.gaussian_filter(res_60 * res_60, sigma=4.0, mode="nearest") + 1e-4)
     gain60 = np.clip(s_target60 / np.maximum(cur_rms60, 0.08), 0.30, 2.20)
     res_60_cal = res_60 * ndimage.gaussian_filter(gain60, sigma=1.8, mode="nearest")
+    if riv_carve_60 is not None:
+        # Ensure explicit artist/HydroRIVERS corridor retains a crisp, continuous thalweg below calibrated shoulders
+        res_60_cal = np.minimum(res_60_cal, res_60_cal - 0.30 * riv_carve_60)
     # Mild anti-Nyquist smoothing at 60m removes any 1-cell D8 diagonal zigzags before 2x B-spline to 30m
     res_60_cal = ndimage.gaussian_filter(res_60_cal, sigma=0.55, mode="nearest")
 
-    # Exact 2x cubic B-spline 256x256 @ 60m -> 512x512 @ 30m, then crop interior [128:384]
+    # Exact 2x cubic B-spline 256x256 @ 60m -> 512x512 @ 30m (only compute h_ref30 when needed!)
+    phys_res30_full = _upsample_2x_cubic(res_60_cal)
+    need_ref30 = return_full or (p.caprock_sharp > 0.0)
+    h_ref30_full = _upsample_2x_cubic(h_ref60) if need_ref30 else None
     sl = slice(128, 384)
-    phys_res30 = _upsample_2x_cubic(res_60_cal)[sl, sl].astype(np.float32)
+    if p.caprock_sharp > 0.0:
+        # Fast Numba Osher-Rudin PDE cliff-rim shock filter on 304x304 interior crop (24 px = 720 m halo!)
+        sl_h = slice(104, 408)
+        h_ref_c = h_ref30_full[sl_h, sl_h]
+        h_s = _caprock_shock_30_jit(h_ref_c + phys_res30_full[sl_h, sl_h], float(p.caprock_sharp), 3)
+        res_c = h_s - h_ref_c
+        res_c = res_c - ndimage.gaussian_filter(res_c, sigma=8.5, mode="nearest")
+        phys_res30 = res_c[24:280, 24:280].astype(np.float32)
+    else:
+        phys_res30 = phys_res30_full[sl, sl].astype(np.float32)
+
     if not return_full:
         return None, phys_res30, None
-    h_ref30 = _upsample_2x_cubic(h_ref60)[sl, sl].astype(np.float32)
-    h_cal30 = (h_ref30 + phys_res30).astype(np.float32)
+    h_cal30 = (h_ref30_full[sl, sl] + phys_res30).astype(np.float32)
     acc30 = np.repeat(np.repeat(acc_60 * 4.0, 2, axis=0), 2, axis=1)[sl, sl].astype(np.float32)
     return h_cal30, phys_res30, acc30
 
@@ -682,7 +1059,12 @@ def degrade_s240_np(s240: np.ndarray, rng: np.random.Generator) -> np.ndarray:
 def warmup_jit() -> None:
     """Compile all Numba JIT kernels once in the parent process BEFORE forking DataLoader workers!"""
     dummy_s240 = np.linspace(100.0, 400.0, 64, dtype=np.float32)[:, None] + np.linspace(0.0, 50.0, 64, dtype=np.float32)[None, :]
-    _, _, _ = compute_physics_prior_res_30(dummy_s240, family="canyon", world_origin_240=(0, 0), seed=1, return_full=False)
+    dummy_riv = [{"points_world_m": np.array([[1000.0, 1000.0], [12000.0, 12000.0]]), "width_m": 120.0}]
+    for fam in ("sandstone_pillars", "karst", "plains"):
+        _, _, _ = compute_physics_prior_res_30(
+            dummy_s240, family=fam, world_origin_240=(0, 0), seed=1, return_full=False,
+            world_rivers=(dummy_riv if fam == "sandstone_pillars" else None),
+        )
     dummy_h30 = np.linspace(100.0, 400.0, 256, dtype=np.float32)[:, None] + np.linspace(0.0, 50.0, 256, dtype=np.float32)[None, :]
     _ = extract_river_dist_2ch(dummy_h30)
 
@@ -728,8 +1110,8 @@ def selftest():
     from pathlib import Path
     repo = Path(__file__).resolve().parents[1]
     fx = np.load(repo / "build/stage_f_fixtures/exam30_windows.npz", allow_pickle=True)
-    # 1) Warm-up JIT & benchmark speed
-    _ = compute_physics_prior_30(fx["s240_0"], family="badlands", world_origin_240=(0, 0), seed=42)
+    # 1) Warm-up all Numba JIT kernels & benchmark warm steady-state speed
+    warmup_jit()
     t0 = time.perf_counter()
     h_p, acc_p = compute_physics_prior_30(fx["s240_9"], family="plains", world_origin_240=(100, 200), seed=42)
     dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -746,10 +1128,11 @@ def selftest():
     assert rspl.shape == (256, 256) and float(rspl.max()) > 0.98
     print(f"OK rasterize_river_splines: max={rspl.max():.3f}, cov={100*(rspl>0.3).mean():.1f}%")
 
-    # 3) Infinite streaming tile-seam parity on overlapping 88x88 seam_s240 (shifted by 24 coarse cells = 192 px @ 30m!)
+    # 3) Infinite streaming tile-seam parity on overlapping 88x88 seam_s240 WITH a world river crossing the seam!
     seam = fx["seam_s240"]  # 88x88 -> two 64x64 tiles shifted by 24 coarse cells (64-px overlap at 30m!)
-    tile_L, _ = compute_physics_prior_30(seam[:64, :64], family="canyon", world_origin_240=(0, 0), seed=42)
-    tile_R, _ = compute_physics_prior_30(seam[:64, 24:88], family="canyon", world_origin_240=(24, 0), seed=42)
+    cross_riv = [{"points_world_m": np.array([[4000.0, 6200.0], [10500.0, 8200.0], [17000.0, 9400.0]]), "width_m": 110.0}]
+    tile_L, _, _ = compute_physics_prior_res_30(seam[:64, :64], family="canyon", world_origin_240=(0, 0), seed=42, world_rivers=cross_riv)
+    tile_R, _, _ = compute_physics_prior_res_30(seam[:64, 24:88], family="canyon", world_origin_240=(24, 0), seed=42, world_rivers=cross_riv)
     # Overlap region is cols [192:256] of tile_L vs cols [0:64] of tile_R!
     ov_diff = np.abs(tile_L[:, 192:256] - tile_R[:, 0:64])
     # Tent-blended seam step across column 224 (center of overlap!)
@@ -761,10 +1144,19 @@ def selftest():
     ], axis=1)
     seam_step = float(np.abs(stitched[:, 224] - stitched[:, 223]).mean())
     inner_step = float(np.abs(tile_L[:, 128] - tile_L[:, 127]).mean())
+    assert ov_diff.mean() < 0.50, f"Cross-seam overlap MAE too high: {ov_diff.mean():.3f} m"
     print(
-        f"OK infinite-tile overlap: raw_overlap_mae={ov_diff.mean():.2f} m | "
+        f"OK infinite-tile overlap (with cross-seam river + caprock shock): raw_overlap_mae={ov_diff.mean():.2f} m | "
         f"tent_seam_step={seam_step:.2f} m vs interior_1px_step={inner_step:.2f} m (ratio={seam_step/max(inner_step,1e-4):.2f}x)"
     )
+
+    # 4) Verify all 2026 geology families (joint erodibility, dipping strata, karst dolines, caprock shock, spline carve)
+    for fam in ("sandstone_pillars", "table_mountains", "karst", "glacial", "plains"):
+        t_f = time.perf_counter()
+        hf, rf, _ = compute_physics_prior_res_30(fx["s240_0"], family=fam, world_origin_240=(10, 20), seed=7, world_rivers=cross_riv)
+        dt_f = (time.perf_counter() - t_f) * 1000.0
+        assert hf.shape == (256, 256) and np.isfinite(hf).all() and np.isfinite(rf).all()
+        print(f"OK 2026 geology [{fam:18s}]: {dt_f:5.1f} ms | res_std={rf.std():.2f} m")
 
 
 if __name__ == "__main__":
