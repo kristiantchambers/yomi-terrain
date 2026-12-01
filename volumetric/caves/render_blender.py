@@ -424,18 +424,6 @@ def mat_limestone(spec, rock=None, name="limestone"):
                 b2.inputs["Strength"].default_value = st_
             L.new(dot.outputs["Value"], b2.inputs["Height"]); L.new(nrm, b2.inputs["Normal"]); nrm = b2.outputs["Normal"]
         return nrm
-        for scale, w_ in ((0.35, 1.0), (0.9, 0.5)):
-            vo = nt.nodes.new("ShaderNodeTexVoronoi"); vo.feature = "F1"; vo.inputs["Scale"].default_value = scale
-            vo.inputs["Randomness"].default_value = 0.9
-            L.new(tc.outputs["Object"], vo.inputs["Vector"])
-            ed = nt.nodes.new("ShaderNodeTexVoronoi"); ed.feature = "DISTANCE_TO_EDGE"; ed.inputs["Scale"].default_value = scale
-            ed.inputs["Randomness"].default_value = 0.9
-            L.new(tc.outputs["Object"], ed.inputs["Vector"])
-            hgt = math("ADD", math("MULTIPLY", vo.outputs["Distance"], 0.6), math("MULTIPLY", maprange(ed.outputs["Distance"], 0.0, 0.08), 0.4))
-            b2 = nt.nodes.new("ShaderNodeBump"); b2.inputs["Strength"].default_value = float(spec["fracture"]) * w_
-            b2.inputs["Distance"].default_value = 0.6 / scale
-            L.new(hgt, b2.inputs["Height"]); L.new(nrm, b2.inputs["Normal"]); nrm = b2.outputs["Normal"]
-        return nrm
 
     tc = nt.nodes.new("ShaderNodeTexCoord")
     attr = nt.nodes.new("ShaderNodeAttribute"); attr.attribute_name = "Col"
@@ -483,7 +471,8 @@ def mat_limestone(spec, rock=None, name="limestone"):
     stk = nt.nodes.new("ShaderNodeTexNoise"); stk.inputs["Scale"].default_value = 0.6; stk.inputs["Detail"].default_value = 4.0
     L.new(sq.outputs["Vector"], stk.inputs["Vector"])
     side_ = math("SUBTRACT", 1.0, up)
-    col = mix(math("MULTIPLY", maprange(stk.outputs["Fac"], 0.55, 0.68, 0.0, spec.get("streaks", 0.3)), side_), col, (0.16, 0.14, 0.12))
+    streak_col = tuple(spec.get("streak_color", [0.16, 0.14, 0.12]))
+    col = mix(math("MULTIPLY", maprange(stk.outputs["Fac"], 0.55, 0.68, 0.0, spec.get("streaks", 0.3)), side_), col, streak_col)
     # iron stains: rust-brown where a slow noise runs high
     st = nt.nodes.new("ShaderNodeTexNoise"); st.inputs["Scale"].default_value = 0.25; st.inputs["Detail"].default_value = 6.0
     L.new(tc.outputs["Object"], st.inputs["Vector"])
@@ -494,7 +483,9 @@ def mat_limestone(spec, rock=None, name="limestone"):
     # of a few metres: at 0.35 with fine detail, a hall's vault took metre flecks like paint)
     L.new(tc.outputs["Object"], fl.inputs["Vector"])
     flow = math("MULTIPLY", math("MULTIPLY", maprange(fl.outputs["Fac"], 0.60, 0.68), dry), maprange(h, 3.0, 2.0))
-    col = mix(math("MULTIPLY", dry, 0.25), col, (0.70, 0.67, 0.62))
+    dry_dust = float(spec.get("dry_dust", 0.25))
+    if dry_dust > 0.0:
+        col = mix(math("MULTIPLY", dry, dry_dust), col, tuple(spec.get("dust_color", [0.70, 0.67, 0.62])))
     col = mix(math("MULTIPLY", flow, spec.get("flowstone", 0.0)), col, (0.80, 0.66, 0.46))   # (off by default: tan
     # patches scattered over a hall's vault were "blotch decals", round 6)
     # today's water: mud and wet sheen up to ~1.2 m, a darker flood mark at 1.4-2.0 m
@@ -507,10 +498,11 @@ def mat_limestone(spec, rock=None, name="limestone"):
         col = mix(math("MULTIPLY", crack, 0.8), col, (0.05, 0.05, 0.05))
         col = mix(math("MULTIPLY", cav, 0.45), col, (0.11, 0.09, 0.07))
     # floors: sediment
-    col = mix(math("MULTIPLY", up, 0.85), col, tuple(spec.get("sediment", [0.32, 0.28, 0.23])))
+    col = mix(math("MULTIPLY", up, float(spec.get("sediment_strength", 0.85))), col, tuple(spec.get("sediment", [0.32, 0.28, 0.23])))
     L.new(col, bsdf.inputs["Base Color"])
     wet = math("MAXIMUM", mud, math("MULTIPLY", up, active))
-    L.new(maprange(wet, 0.0, 1.0, 0.72, 0.22, False), bsdf.inputs["Roughness"])
+    base_rough = float(spec.get("roughness", 0.72))
+    L.new(maprange(wet, 0.0, 1.0, base_rough, 0.22, False), bsdf.inputs["Roughness"])
     if relief is not None:   # (the relief displaced; a finer grain bumped)
         disp = nt.nodes.new("ShaderNodeDisplacement"); disp.space = "OBJECT"
         disp.inputs["Midlevel"].default_value = 0.0; disp.inputs["Scale"].default_value = 1.0
@@ -552,30 +544,97 @@ def mat_terrain(spec):
     m = bpy.data.materials.new("terrain"); m.use_nodes = True
     nt = m.node_tree; bsdf = nt.nodes["Principled BSDF"]; L = nt.links
     geo = nt.nodes.new("ShaderNodeNewGeometry")
+    tc = nt.nodes.new("ShaderNodeTexCoord")
     sep = nt.nodes.new("ShaderNodeSeparateXYZ"); L.new(geo.outputs["Normal"], sep.inputs[0])
-    mr = nt.nodes.new("ShaderNodeMapRange"); mr.inputs["From Min"].default_value = 0.75; mr.inputs["From Max"].default_value = 0.9
+    mr = nt.nodes.new("ShaderNodeMapRange"); mr.inputs["From Min"].default_value = 0.72; mr.inputs["From Max"].default_value = 0.90
     L.new(sep.outputs["Z"], mr.inputs["Value"])
+    # Subtle multi-scale natural ground mottling + micro-bump so clifftops & distant slopes never read as flat untextured plastic
+    n_col = nt.nodes.new("ShaderNodeTexNoise")
+    n_col.inputs["Scale"].default_value = float(spec.get("noise_scale", 0.08))
+    n_col.inputs["Detail"].default_value = 8.0
+    n_col.inputs["Roughness"].default_value = 0.62
+    L.new(tc.outputs["Object"], n_col.inputs["Vector"])
     mix = nt.nodes.new("ShaderNodeMix"); mix.data_type = "RGBA"
     mix.inputs[6].default_value = (*spec.get("rock", [0.42, 0.40, 0.36]), 1)
     mix.inputs[7].default_value = (*spec.get("grass", [0.20, 0.27, 0.12]), 1)
-    L.new(mr.outputs["Result"], mix.inputs["Factor"]); L.new(mix.outputs[2], bsdf.inputs["Base Color"])
-    bsdf.inputs["Roughness"].default_value = 0.85
+    L.new(mr.outputs["Result"], mix.inputs["Factor"])
+    mod = nt.nodes.new("ShaderNodeMix"); mod.data_type = "RGBA"; mod.blend_type = "MULTIPLY"
+    mod.inputs["Factor"].default_value = float(spec.get("mottle", 0.28))
+    L.new(mix.outputs[2], mod.inputs[6])
+    L.new(n_col.outputs["Color"], mod.inputs[7])
+    L.new(mod.outputs[2], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = float(spec.get("roughness", 0.88))
+    bump_str = float(spec.get("bump", 0.22))
+    if bump_str > 0.0:
+        n_b = nt.nodes.new("ShaderNodeTexNoise")
+        n_b.inputs["Scale"].default_value = 1.6; n_b.inputs["Detail"].default_value = 8.0
+        L.new(tc.outputs["Object"], n_b.inputs["Vector"])
+        bmp = nt.nodes.new("ShaderNodeBump")
+        bmp.inputs["Strength"].default_value = bump_str; bmp.inputs["Distance"].default_value = 0.08
+        L.new(n_b.outputs["Fac"], bmp.inputs["Height"])
+        L.new(bmp.outputs["Normal"], bsdf.inputs["Normal"])
     return m
 
 
 def mat_water(spec):
     m = bpy.data.materials.new("water"); m.use_nodes = True
-    bsdf = m.node_tree.nodes["Principled BSDF"]
+    nt = m.node_tree; bsdf = nt.nodes["Principled BSDF"]; L = nt.links
     bsdf.inputs["Base Color"].default_value = (*spec.get("color", [0.03, 0.05, 0.05]), 1)
-    bsdf.inputs["Roughness"].default_value = 0.04
+    bsdf.inputs["Roughness"].default_value = float(spec.get("roughness", 0.04))
+    if "IOR" in bsdf.inputs:
+        bsdf.inputs["IOR"].default_value = 1.333
+    wave_str = float(spec.get("wave_strength", 0.0))
+    if wave_str > 0.0:
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        n1 = nt.nodes.new("ShaderNodeTexNoise")
+        n1.inputs["Scale"].default_value = float(spec.get("wave_scale", 0.16))
+        n1.inputs["Detail"].default_value = 5.0
+        n1.inputs["Roughness"].default_value = 0.55
+        L.new(tc.outputs["Object"], n1.inputs["Vector"])
+        n2 = nt.nodes.new("ShaderNodeTexNoise")
+        n2.inputs["Scale"].default_value = float(spec.get("wave_scale", 0.16)) * 4.2
+        n2.inputs["Detail"].default_value = 4.0
+        n2.inputs["Roughness"].default_value = 0.50
+        L.new(tc.outputs["Object"], n2.inputs["Vector"])
+        add = nt.nodes.new("ShaderNodeMath"); add.operation = "MULTIPLY_ADD"
+        add.inputs[1].default_value = 0.35
+        L.new(n2.outputs["Fac"], add.inputs[0]); L.new(n1.outputs["Fac"], add.inputs[2])
+        bmp = nt.nodes.new("ShaderNodeBump")
+        bmp.inputs["Strength"].default_value = wave_str
+        bmp.inputs["Distance"].default_value = float(spec.get("wave_distance", 0.14))
+        L.new(add.outputs[0], bmp.inputs["Height"])
+        L.new(bmp.outputs["Normal"], bsdf.inputs["Normal"])
     return m
 
 
 def mat_ghost(spec):
     """The ground made translucent for a block diagram: the terrain's colours (grass on the flats, rock on the steep),
-    `alpha` of it opaque, the rest let through, so the caves inside show (a cave survey's x-ray of its mountain)."""
+    optional topographic elevation contours, and `alpha` opacity so the caves inside read clearly."""
     m = mat_terrain(spec); m.name = "ghost"
     nt = m.node_tree; L = nt.links; bsdf = nt.nodes["Principled BSDF"]; out = nt.nodes["Material Output"]
+    c_step = float(spec.get("contour_step", 0.0))
+    if c_step > 0.0:
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        sep = nt.nodes.new("ShaderNodeSeparateXYZ"); L.new(geo.outputs["Position"], sep.inputs[0])
+        mod = nt.nodes.new("ShaderNodeMath"); mod.operation = "MODULO"
+        mod.inputs[1].default_value = c_step
+        L.new(sep.outputs["Z"], mod.inputs[0])
+        frac = nt.nodes.new("ShaderNodeMath"); frac.operation = "DIVIDE"
+        frac.inputs[1].default_value = c_step
+        L.new(mod.outputs[0], frac.inputs[0])
+        line = nt.nodes.new("ShaderNodeMapRange"); line.interpolation_type = "SMOOTHSTEP"
+        line.inputs["From Min"].default_value = 0.06; line.inputs["From Max"].default_value = 0.0
+        L.new(frac.outputs[0], line.inputs["Value"])
+        mul = nt.nodes.new("ShaderNodeMath"); mul.operation = "MULTIPLY"
+        mul.inputs[1].default_value = float(spec.get("contour_strength", 0.45))
+        L.new(line.outputs["Result"], mul.inputs[0])
+        base_link = bsdf.inputs["Base Color"].links[0].from_socket if bsdf.inputs["Base Color"].links else None
+        cmix = nt.nodes.new("ShaderNodeMix"); cmix.data_type = "RGBA"
+        L.new(mul.outputs[0], cmix.inputs["Factor"])
+        if base_link is not None:
+            L.new(base_link, cmix.inputs[6])
+        cmix.inputs[7].default_value = (*spec.get("contour_color", [0.85, 0.90, 0.96]), 1.0)
+        L.new(cmix.outputs[2], bsdf.inputs["Base Color"])
     tr = nt.nodes.new("ShaderNodeBsdfTransparent")
     mx = nt.nodes.new("ShaderNodeMixShader"); mx.inputs["Fac"].default_value = float(spec.get("alpha", 0.3))
     L.new(tr.outputs[0], mx.inputs[1]); L.new(bsdf.outputs[0], mx.inputs[2]); L.new(mx.outputs[0], out.inputs["Surface"])
@@ -650,6 +709,27 @@ def heightfield(spec, mats):
     me.materials.append(mats[spec.get("material", "terrain")])
     for p in me.polygons:
         p.use_smooth = True
+    if "skirt_z" in spec:
+        z_bot = float(spec["skirt_z"])
+        # Build clean 4-sided translucent geological cutaway block skirt + base slab
+        perim = (
+            [(0, c) for c in range(nx)]
+            + [(r, nx - 1) for r in range(1, ny)]
+            + [(ny - 1, c) for c in range(nx - 2, -1, -1)]
+            + [(r, 0) for r in range(ny - 2, 0, -1)]
+        )
+        m_p = len(perim)
+        top_v = [V[r_ * nx + c_].tolist() for r_, c_ in perim]
+        bot_v = [[p[0], p[1], z_bot] for p in top_v]
+        sv = top_v + bot_v
+        sf = [(i, (i + 1) % m_p, m_p + (i + 1) % m_p, m_p + i) for i in range(m_p)]
+        # Add clean base slab at z_bot using the 4 corner vertices
+        c_idx = [m_p + 0, m_p + (nx - 1), m_p + (nx - 1) + (ny - 1), m_p + 2 * (nx - 1) + (ny - 1)]
+        sf.append((c_idx[0], c_idx[3], c_idx[2], c_idx[1]))
+        sme = bpy.data.meshes.new("ground_skirt")
+        sme.from_pydata(sv, [], sf)
+        so = bpy.data.objects.new("ground_skirt", sme); bpy.context.scene.collection.objects.link(so)
+        sme.materials.append(mats[spec.get("skirt_material", spec.get("material", "ghost"))])
     return o
 
 
