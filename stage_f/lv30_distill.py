@@ -27,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import exam30 as E30  # noqa: E402
+import hybrid_hydro as HH  # noqa: E402
 import level_net as LN  # noqa: E402
 import level_train as LT  # noqa: E402
 import lv30_inputs as I  # noqa: E402
@@ -162,8 +163,9 @@ def main():
     cond_dim = int(tmeta["cond_dim"])
 
     def make_net():
+        sp_sl = tuple(tmeta["sp_slice"]) if tmeta.get("sp_slice") is not None else None
         return LN.LevelUNet(cin=tmeta["spatial_in"], cond_dim=cond_dim, ch=ch, blocks=blocks, td=td,
-                            attn=bool(tmeta["attn"]), attn_levels=attn_levels).to(dev)
+                            attn=bool(tmeta["attn"]), attn_levels=attn_levels, sp_slice=sp_sl).to(dev)
 
     t_sd = load_weights(tdir / a.teacher_ema)
     teacher = make_net().eval()
@@ -284,21 +286,36 @@ def main():
     gen = torch.Generator(device="cpu").manual_seed(a.seed + ect_done + dmd_done)
     t_start = time.time()
 
+    use_hybrid = bool(tmeta.get("hybrid_hydro", False) or int(tmeta.get("spatial_in", 8)) >= 11)
     if a.dry_run and not glob.glob(a.packs):
         def _fake_stream():
             while True:
-                yield (
+                base = (
                     torch.randn(a.batch, I.WIN, I.WIN),
                     torch.randn(a.batch, I.BOX240, I.BOX240) * 50.0 + 300.0,
                     torch.full((a.batch, I.BOX240, I.BOX240), 5.0),
                     torch.zeros(a.batch, I.COND_DIM),
                     torch.ones(a.batch),
                 )
+                if use_hybrid:
+                    yield base + (
+                        base[1].clone(),
+                        torch.zeros(a.batch),
+                        torch.randn(a.batch, I.WIN, I.WIN) * 5.0,
+                        torch.full((a.batch, 2, I.WIN, I.WIN), 20, dtype=torch.uint8),
+                    )
+                else:
+                    yield base
         stream = _fake_stream()
     else:
         packs = T30.Packs30(a.packs)
+        if use_hybrid:
+            HH.warmup_jit()
         stream = batch_stream(
-            lambda rng: packs.make_raw_batch(rng, a.batch, 0.70, 0.12, scarce_share=float(meta.get("scarce_share", 0.15))),
+            lambda rng: packs.make_raw_batch(
+                rng, a.batch, 0.70, 0.12, scarce_share=float(meta.get("scarce_share", 0.15)),
+                hybrid_hydro=use_hybrid, blur_prob=(float(meta.get("blur_prob", 0.12)) if use_hybrid else 0.0),
+            ),
             seed=a.seed + 31 * (ect_done + dmd_done), workers=a.workers,
         )
 
@@ -315,7 +332,15 @@ def main():
         os.replace(tmp, ck)
 
     def fetch_batch(allow_onpolicy: bool = False):
-        r0_c, s24_c, ar_c, cv_c, il_c = next(stream)
+        raw_b = next(stream)
+        if use_hybrid:
+            r0_c, s24_c, ar_c, cv_c, il_c, s24in_c, isdeg_c, ph_c, rd_c = raw_b
+            s24_deg_g = s24in_c.to(dev, non_blocking=True)
+            ph_g = ph_c.to(dev, non_blocking=True)
+            rd_g = rd_c.to(dev, non_blocking=True)
+        else:
+            r0_c, s24_c, ar_c, cv_c, il_c = raw_b
+            s24_deg_g, isdeg_c, ph_g, rd_g = None, None, None, None
         r0 = r0_c.to(dev, non_blocking=True)
         s24 = s24_c.to(dev, non_blocking=True)
         ar = ar_c.to(dev, non_blocking=True)
@@ -331,6 +356,11 @@ def main():
         s24_in = s24
         ar_in = ar
         r0_in = r0
+        s24_deg_arg = s24_deg_g
+        isdeg_arg = isdeg_c
+        ph_arg = ph_g
+        rsdf_syn_g = None
+        rd_arg = rd_g
         if allow_onpolicy and g2_net is not None and a.onpolicy_prob > 0.0:
             # Whole-batch on-policy draw (same expected fraction a.onpolicy_prob, ZERO tiny unbatched B=5 G2 calls or dynamic-shape stalls!)
             if float(torch.rand((), generator=gen)) < float(a.onpolicy_prob):
@@ -348,11 +378,23 @@ def main():
                 r0_in = h_real_clean - sk_syn
                 do_syn_c = torch.ones(B, dtype=torch.bool)
                 is_syn = torch.ones(B, device=dev, dtype=torch.bool)
+                if use_hybrid:
+                    ph_list, rs_list = [], []
+                    for j in range(B):
+                        hp_j, pr_j, _ = HH.compute_physics_prior_res_30(s_np[j], family="", seed=42 + j, return_full=True)
+                        ph_list.append(pr_j)
+                        rs_list.append(HH.extract_river_sdf_from_dem(hp_j, acc_thresh=110.0, width_px=2.0))
+                    s24_deg_arg = s24_syn
+                    isdeg_arg = torch.ones(B)
+                    ph_arg = torch.from_numpy(np.stack(ph_list, axis=0)).to(dev, non_blocking=True)
+                    rsdf_syn_g = torch.from_numpy(np.stack(rs_list, axis=0)).to(dev, non_blocking=True)
+                    rd_arg = None
 
         # Skip coarse blur ONLY on synthetic rows via per-row mask (keep full robustness on real rows!)
         y, cond_sp, cond_vec = T30.assemble_gpu_batch_30(
             r0_in, s24_in, ar_in, cv, il, meta, drop, 0.10, gen,
             blur_prob=float(meta.get("blur_prob", 0.12)), skip_deg_mask=do_syn_c,
+            phys_res=ph_arg, river_sdf=rsdf_syn_g, s240_in=s24_deg_arg, is_deg_cpu=isdeg_arg, riv_dist_u8=rd_arg,
         )
         return y, cond_sp, cond_vec, il, is_syn, h_real_clean
 

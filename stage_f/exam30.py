@@ -38,6 +38,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
+import hybrid_hydro as HH  # noqa: E402
 import hygiene as HYG  # noqa: E402
 import lv30_inputs as I  # noqa: E402
 import lv30_data as LD  # noqa: E402
@@ -187,8 +188,9 @@ def _tent_1d(n=I.WIN):
 @torch.no_grad()
 def draw_window(net, meta, s240, area240, fam, clim, steps, dev, seed=11,
                 blur_s=0.0, is_lidar=1.0, amount_val=None, mid_sigma=1.8, guide=1.0, guide_net=None, amp=False,
-                noise_override=None):
-    """Draw one 256x256 @ 30 m window from 64x64 s240 + 64x64 area240 (log10 m^2)."""
+                noise_override=None, river_sdf=None, hydro_mode="auto", world_origin_240=(0, 0), hydro_seed=42):
+    """Draw one 256x256 @ 30 m window from 64x64 s240 + 64x64 area240 (log10 m^2).
+    Supports both classic 8-ch and 11-ch Hybrid Physics-Prior + Vector River-SDF models!"""
     s240_t = torch.from_numpy(np.asarray(s240, np.float32))[None].to(dev)
     if blur_s > 0.0:
         s240_b = I.gauss_t(s240_t, blur_s)
@@ -217,7 +219,27 @@ def draw_window(net, meta, s240, area240, fam, clim, steps, dev, seed=11,
     hp_div = float(meta.get("hp_div", I.HP_DIV))
     skel0 = (skel_w - skel_w.mean((-2, -1), keepdim=True)) / skel_div
 
-    cond_sp = torch.stack([skel0[0], hp_w[0] / hp_div, torch.log(sc_w[0]) / 3.0, dr_w[0], ones[0], blur_map[0], wc_w[0]], 0)[None]
+    sp_list = [skel0[0], hp_w[0] / hp_div, torch.log(sc_w[0]) / 3.0, dr_w[0], ones[0], blur_map[0], wc_w[0]]
+    if meta.get("hybrid_hydro", False) or int(meta.get("spatial_in", 8)) >= 11:
+        s240_b_np = s240_b[0].detach().cpu().numpy()
+        h_phys, phys_res, _ = HH.compute_physics_prior_res_30(
+            s240_b_np, family=fam, world_origin_240=world_origin_240, seed=hydro_seed,
+        )
+        phys_res_t = torch.from_numpy(phys_res).to(dev)
+        phys_norm = (phys_res_t / (sc_w[0] * float(meta["y_scale"]))).clamp(-6.0, 6.0)
+        if river_sdf is not None:
+            rsdf_t = torch.from_numpy(np.asarray(river_sdf, np.float32)).to(dev).clamp(0.0, 1.0)
+            htold_t = ones[0]
+        elif hydro_mode == "auto":
+            rsdf_np = HH.extract_river_sdf_from_dem(h_phys, acc_thresh=110.0, width_px=2.0)
+            rsdf_t = torch.from_numpy(rsdf_np).to(dev)
+            htold_t = ones[0]
+        else:
+            rsdf_t = torch.zeros_like(skel_w[0])
+            htold_t = torch.zeros_like(skel_w[0])
+        sp_list.extend([phys_norm, rsdf_t, htold_t])
+
+    cond_sp = torch.stack(sp_list, 0)[None]
     fam_idx = I.FAMILIES.index(fam) if fam in I.FAMILIES else -1
     cv = torch.from_numpy(I.build_cond_vec_np(
         amount=(amount_val or 0.0), amount_told=(amount_val is not None),
@@ -269,7 +291,8 @@ def run_seam_probe(net, meta, seam_s240, seam_fam, seam_clim, steps, dev, seed=1
             sub_area = np.log10(I.area240_m2(sub_s240)).astype(np.float16)
             sub_z = g_noise[wi * S:wi * S + I.WIN, wj * S:wj * S + I.WIN]
             g = draw_window(net, meta, sub_s240, sub_area, seam_fam, seam_clim, steps, dev,
-                            seed=seed, is_lidar=1.0, mid_sigma=mid_sigma, guide=guide, guide_net=guide_net, amp=amp, noise_override=sub_z)
+                            seed=seed, is_lidar=1.0, mid_sigma=mid_sigma, guide=guide, guide_net=guide_net, amp=amp,
+                            noise_override=sub_z, world_origin_240=(c0_j, c0_i), hydro_seed=seed)
             acc[wi * S:wi * S + I.WIN, wj * S:wj * S + I.WIN] += g * t2
             wsum[wi * S:wi * S + I.WIN, wj * S:wj * S + I.WIN] += t2
     blended = acc / np.maximum(wsum, 1e-12)
@@ -392,6 +415,32 @@ def evaluate(net, meta, dev, steps=1, quick=False, guide=1.0, guide_net=None, am
             rec["seam_probe"] = run_seam_probe(net, meta, z["seam_s240"], "canyon", [11.8, 8.1, 311.0],
                                                steps, dev, guide=guide, guide_net=guide_net, amp=amp, mid_sigma=ms)
 
+        # Artist river-spline obedience probe for Hybrid Physics x Neural models
+        if (meta.get("hybrid_hydro", False) or int(meta.get("spatial_in", 8)) >= 11) and sel_lid:
+            it_sp = sel_lid[0]
+            k_sp = it_sp["idx"]
+            xs_sp = np.linspace(20.0, 236.0, 24, dtype=np.float32)
+            ys_sp = (128.0 + 38.0 * np.sin(np.linspace(0.0, 2.0 * math.pi, 24))).astype(np.float32)
+            spl_pts = np.stack([xs_sp, ys_sp], axis=1)
+            spl_sdf = HH.rasterize_river_splines((I.WIN, I.WIN), [spl_pts], widths_px=2.2)
+            g_none = draw_window(net, meta, z[f"s240_{k_sp}"], z[f"area_{k_sp}"], it_sp["family"], it_sp["climate"],
+                                 steps, dev, seed=19, is_lidar=1.0, mid_sigma=ms, guide=guide, guide_net=guide_net,
+                                 amp=amp, hydro_mode="none")
+            g_spl = draw_window(net, meta, z[f"s240_{k_sp}"], z[f"area_{k_sp}"], it_sp["family"], it_sp["climate"],
+                                steps, dev, seed=19, is_lidar=1.0, mid_sigma=ms, guide=guide, guide_net=guide_net,
+                                amp=amp, river_sdf=spl_sdf)
+            diff_sp = g_spl - g_none
+            on_m = spl_sdf > 0.70
+            off_m = spl_sdf < 0.05
+            rec["spline_probe"] = {
+                "window": it_sp["name"],
+                "on_spline_mean_dh_m": round(float(diff_sp[on_m].mean()), 2),
+                "off_spline_rms_dh_m": round(float(np.sqrt(np.mean(diff_sp[off_m] ** 2))), 2),
+                "carve_contrast_m": round(float(diff_sp[off_m].mean() - diff_sp[on_m].mean()), 2),
+            }
+            drawn_map["spline_probe_none"] = g_none.astype(np.float32)
+            drawn_map["spline_probe_with"] = g_spl.astype(np.float32)
+
     return rec, drawn_map
 
 
@@ -488,9 +537,30 @@ def build_fixture():
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--build-fixture", action="store_true")
+    ap.add_argument("--eval", default="", help="Run dir containing meta.json & weights to evaluate")
+    ap.add_argument("--weights", default="ema-0.1.pt")
+    ap.add_argument("--steps", type=int, default=36)
+    ap.add_argument("--quick", action="store_true")
     a = ap.parse_args()
     if a.build_fixture:
         build_fixture()
+    elif a.eval:
+        from train_util import device
+        rdir = Path(a.eval)
+        meta = json.loads((rdir / "meta.json").read_text())
+        dev = device()
+        sp_sl = tuple(meta["sp_slice"]) if meta.get("sp_slice") is not None else None
+        al = tuple(meta["attn_levels"]) if meta.get("attn_levels") is not None else None
+        net = LN.LevelUNet(cin=meta["spatial_in"], cond_dim=meta["cond_dim"], ch=tuple(meta["ch"]),
+                           blocks=tuple(meta["blocks"]), td=int(meta["td"]), attn=bool(meta["attn"]),
+                           attn_levels=al, sp_slice=sp_sl).to(dev).eval()
+        sd = torch.load(rdir / a.weights, map_location="cpu", weights_only=False)
+        if isinstance(sd, dict) and "net" in sd and "ema" in sd:
+            sd = sd["ema"].get("0.1", sd["ema"].get("0.05", sd["net"])) if isinstance(sd["ema"], dict) else sd["ema"]
+        sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
+        net.load_state_dict(sd, strict=True)
+        rec, _ = evaluate(net, meta, dev, steps=a.steps, quick=a.quick)
+        print(json.dumps(rec, indent=1))
 
 
 if __name__ == "__main__":

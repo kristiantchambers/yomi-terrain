@@ -15,9 +15,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 SMIN, SMAX = 0.002, 80.0
-SPATIAL_IN = 8     # c_in*x, cop0, cop_hp, log_scale, drain, drain_told, beds, beds_told
-SP_SLICE = (4, 8)  # [drain, drain_told, beds, beds_told] injected at every resolution
-COND_DIM = 26      # amount_global, amount_told, climate(3), climate_told, family(19), family_told
+SPATIAL_IN = 8            # c_in*x, cop0, cop_hp, log_scale, drain, drain_told, beds, beds_told
+SP_SLICE = (4, 8)         # [drain, drain_told, beds, beds_told] injected at every resolution
+SPATIAL_IN_HYBRID = 11    # + phys_prior_norm, river_sdf, hydro_told
+SP_SLICE_HYBRID = (4, 11) # inject river_sdf & phys_prior at every UNet scale via AdaRB.sp FiLM
+COND_DIM = 26             # amount_global, amount_told, climate(3), climate_told, family(19), family_told
 
 
 class AdaRB(nn.Module):
@@ -145,15 +147,17 @@ class LevelUNet(nn.Module):
     """Conditional terrain U-Net with AdaGN global modulation, multi-scale spatial injection, and bottleneck/multi-scale attention."""
 
     def __init__(self, cin=SPATIAL_IN, cond_dim=COND_DIM, ch=(48, 96, 192, 384), blocks=(2, 2, 3, 3), td=192,
-                 attn=True, attn_levels=None):
+                 attn=True, attn_levels=None, sp_slice=None):
         super().__init__()
         b_list = [blocks] * len(ch) if isinstance(blocks, int) else list(blocks)
         assert len(b_list) == len(ch), f"blocks {b_list} must match ch {ch}"
         self.cin, self.cond_dim, self.ch, self.blocks, self.td, self.has_attn = cin, cond_dim, tuple(ch), b_list, td, attn
+        self.sp_slice = (SP_SLICE[0], int(cin)) if sp_slice is None else (int(sp_slice[0]), int(sp_slice[1]))
+        assert 0 <= self.sp_slice[0] < self.sp_slice[1] <= int(cin), f"invalid sp_slice {self.sp_slice} for cin={cin}"
         self.attn_levels = tuple(attn_levels) if attn_levels is not None else None
         extra_attn = set(self.attn_levels) if self.attn_levels is not None else set()
         bot_attn = ((len(ch) - 1) in extra_attn) if self.attn_levels is not None else bool(attn)
-        sp_ch = SP_SLICE[1] - SP_SLICE[0]
+        sp_ch = self.sp_slice[1] - self.sp_slice[0]
         self.temb = nn.Sequential(nn.Linear(td, td), nn.SiLU(), nn.Linear(td, td))
         self.cemb = nn.Sequential(nn.Linear(cond_dim, td), nn.SiLU(), nn.Linear(td, td))
         self.inp = nn.Conv2d(cin, ch[0], 3, padding=1)
@@ -202,7 +206,7 @@ class LevelUNet(nn.Module):
         return te + self.cemb(cond_vec)
 
     def forward_with_emb(self, x, te, return_mid=False, return_feats=False):
-        sp0 = x[:, SP_SLICE[0]:SP_SLICE[1]]
+        sp0 = x[:, self.sp_slice[0]:self.sp_slice[1]]
         sps = [sp0]
         for _ in range(len(self.down) - 1):
             sps.append(F.avg_pool2d(sps[-1], 2))
@@ -238,6 +242,31 @@ class LevelUNet(nn.Module):
 
     def forward(self, x, t, cond_vec, return_mid=False, return_feats=False):
         return self.forward_with_emb(x, self.embed(t, cond_vec), return_mid=return_mid, return_feats=return_feats)
+
+
+def expand_spatial_channels_zero_init(sd_old, net_new):
+    """Zero-init warm-start expansion from an existing 8-ch LevelUNet checkpoint into a wider cin/sp_slice LevelUNet
+    (e.g., 8 -> 11 channels with sp_slice (4,8) -> (4,11)). Guarantees bit-exact Step-0 identity with the base teacher!"""
+    clean_old = {k.replace("_orig_mod.", ""): v for k, v in sd_old.items()}
+    new_sd = {}
+    expanded = 0
+    for k, target_t in net_new.state_dict().items():
+        if k not in clean_old:
+            raise KeyError(f"missing key {k!r} in warm-start checkpoint")
+        src = clean_old[k]
+        if src.shape == target_t.shape:
+            new_sd[k] = src.detach().clone().to(dtype=target_t.dtype)
+        elif (k == "inp.weight" or k.endswith(".sp.weight")) and src.ndim == 4 and target_t.ndim == 4:
+            if (src.shape[0] != target_t.shape[0] or src.shape[2:] != target_t.shape[2:]
+                    or src.shape[1] >= target_t.shape[1]):
+                raise ValueError(f"incompatible expansion for {k}: {tuple(src.shape)} -> {tuple(target_t.shape)}")
+            w = torch.zeros_like(target_t, device="cpu")
+            w[:, :src.shape[1], :, :] = src.detach().cpu().to(dtype=target_t.dtype)
+            new_sd[k] = w
+            expanded += 1
+        else:
+            raise ValueError(f"unexpected shape mismatch for {k}: {tuple(src.shape)} vs {tuple(target_t.shape)}")
+    return new_sd, expanded
 
 
 def denoise(net, x, sigma, cond_sp, cond_vec, sd=1.0, return_mid=False, return_feats=False):
@@ -326,8 +355,35 @@ def selftest():
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in net2.cemb.parameters()), "cemb got no grad"
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in net2.mid1.sp.parameters()), "spatial FiLM got no grad"
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in net2.attn.qkv.parameters()), "attn got no grad"
+
+    # 3) Zero-init 8 -> 11 spatial channel + multi-scale FiLM expansion parity & gradient test
+    net11 = LevelUNet(cin=SPATIAL_IN_HYBRID, cond_dim=COND_DIM, ch=(16, 32, 64, 96), blocks=2, td=64,
+                      attn=True, sp_slice=SP_SLICE_HYBRID).eval()
+    sd_exp, n_exp = expand_spatial_channels_zero_init(net.state_dict(), net11)
+    net11.load_state_dict(sd_exp, strict=True)
+    x11 = torch.cat([x, torch.randn(2, 3, 64, 64) * 5.0], dim=1)
+    with torch.no_grad():
+        net.set_ane_mode(False)
+        net11.set_ane_mode(False)
+        y8 = net(x, t, cv)
+        y11 = net11(x11, t, cv)
+        net11.set_ane_mode(True)
+        y11_ane = net11(x11, t, cv)
+    diff_exp = float((y8 - y11).abs().max())
+    diff_11_ane = float((y11 - y11_ane).abs().max())
+    assert diff_exp < 1e-5, f"Zero-init 8->11 Step-0 parity broken: {diff_exp}"
+    assert diff_11_ane < 1e-4, f"11-ch SDPA vs ANE mismatch: {diff_11_ane}"
+    net11.train()
+    net11.set_ane_mode(False)
+    opt11 = torch.optim.AdamW(net11.parameters(), lr=1e-3)
+    opt11.zero_grad()
+    y11_tr = denoise(net11, torch.randn(2, 1, 64, 64), torch.tensor([1.0, 4.0]), torch.randn(2, 10, 64, 64), cv)
+    ((y11_tr - torch.randn_like(y11_tr)) ** 2).mean().backward()
+    assert float(net11.inp.weight.grad[:, 8:11].abs().sum()) > 0, "new inp channels got no grad"
+    assert float(net11.mid1.sp.weight.grad[:, 4:7].abs().sum()) > 0, "new mid1.sp FiLM channels got no grad"
+
     full_p = sum(p.numel() for p in LevelUNet().parameters())
-    print(f"selftest ok | sdpa_vs_ane_max_diff={diff:.2e} | full_48x3_params={full_p / 1e6:.2f}M")
+    print(f"selftest ok | sdpa_vs_ane={diff:.2e} | exp8to11_diff={diff_exp:.2e} (expanded={n_exp}) | 11ch_ane={diff_11_ane:.2e} | full_48x3_params={full_p / 1e6:.2f}M")
 
 
 if __name__ == "__main__":

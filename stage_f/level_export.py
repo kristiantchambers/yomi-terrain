@@ -80,14 +80,15 @@ class MLXBottleneckAttn(mnn.Module):
 
 class MLXLevelUNet(mnn.Module):
     def __init__(self, cin=LN.SPATIAL_IN, cond_dim=LN.COND_DIM, ch=(48, 96, 192, 384), blocks=(2, 2, 3, 3), td=192,
-                 attn=True, attn_levels=None):
+                 attn=True, attn_levels=None, sp_slice=None):
         super().__init__()
         b_list = [blocks] * len(ch) if isinstance(blocks, int) else list(blocks)
         self.td = td
+        self.sp_slice = (LN.SP_SLICE[0], int(cin)) if sp_slice is None else (int(sp_slice[0]), int(sp_slice[1]))
         self.attn_levels = tuple(attn_levels) if attn_levels is not None else None
         extra_attn = set(self.attn_levels) if self.attn_levels is not None else set()
         bot_attn = ((len(ch) - 1) in extra_attn) if self.attn_levels is not None else bool(attn)
-        sp_ch = LN.SP_SLICE[1] - LN.SP_SLICE[0]
+        sp_ch = self.sp_slice[1] - self.sp_slice[0]
         self.temb0, self.temb2 = mnn.Linear(td, td), mnn.Linear(td, td)
         self.cemb0, self.cemb2 = mnn.Linear(cond_dim, td), mnn.Linear(td, td)
         self.inp = mnn.Conv2d(cin, ch[0], 3, padding=1)
@@ -120,7 +121,7 @@ class MLXLevelUNet(mnn.Module):
         ang = t.astype(mx.float32)[:, None] * f[None, :] * 100.0
         e = mx.concatenate([mx.sin(ang), mx.cos(ang)], axis=1).astype(x.dtype)
         te = self.temb2(mnn.silu(self.temb0(e))) + self.cemb2(mnn.silu(self.cemb0(cond_vec)))
-        sp0 = x[..., LN.SP_SLICE[0]:LN.SP_SLICE[1]]
+        sp0 = x[..., self.sp_slice[0]:self.sp_slice[1]]
         sps = [sp0]
         for _ in range(len(self.down) - 1):
             B, H, W, C = sps[-1].shape
@@ -346,14 +347,15 @@ def main():
     td = int(meta["td"])
     attn = bool(meta["attn"])
     attn_levels = tuple(meta["attn_levels"]) if meta.get("attn_levels") is not None else None
+    sp_slice = tuple(meta["sp_slice"]) if meta.get("sp_slice") is not None else None
 
     tnet = LN.LevelUNet(cin=meta["spatial_in"], cond_dim=meta["cond_dim"], ch=ch, blocks=blocks, td=td,
-                        attn=attn, attn_levels=attn_levels).eval()
+                        attn=attn, attn_levels=attn_levels, sp_slice=sp_slice).eval()
     tnet.load_state_dict(sd)
 
     # 1) MLX export + float32 parity check
     mnet = MLXLevelUNet(cin=meta["spatial_in"], cond_dim=meta["cond_dim"], ch=ch, blocks=blocks, td=td,
-                        attn=attn, attn_levels=attn_levels)
+                        attn=attn, attn_levels=attn_levels, sp_slice=sp_slice)
     load_mlx_from_torch(mnet, sd)
     from mlx.utils import tree_flatten, tree_unflatten
     params = tree_flatten(mnet.parameters())
@@ -427,7 +429,8 @@ def main():
         "families": meta["families"], "zero_worldclim": True,
         "mlx_parity_rms_rel": round(rms_rel, 6), "ane": ane_info, "onnx": onnx_info,
     }
-    for k_am in ("amount_mean", "amount_mean_lid", "amount_mean_cop", "amount_mean_2m", "amount_mean_1m", "amount_mean_05m", "per_scale_y_std"):
+    for k_am in ("amount_mean", "amount_mean_lid", "amount_mean_cop", "amount_mean_2m", "amount_mean_1m", "amount_mean_05m",
+                 "per_scale_y_std", "cascade_pass2_amount", "spatial_in", "sp_slice", "hybrid_hydro"):
         if k_am in meta:
             info[k_am] = meta[k_am]
     (out / "level.json").write_text(json.dumps(info, indent=1) + "\n")

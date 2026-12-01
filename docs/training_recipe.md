@@ -125,6 +125,29 @@ python3 -u stage_f/lv30_train.py \
   --push gdrive:yomi-terrain/tier_b/lv30_v4_tight/teacher
 ```
 
+### 4.3b Hybrid Physics × Neural 30 m (`lv30-hybrid`, 11-ch `sp_slice=(4, 11)`) — Warm-Start Expansion Pilot (`~7 u`)
+*(Zero-init expands `teacher-175k-ema0.1.pt` `8 → 11` channels & multi-scale `AdaRB.sp` FiLM `(4, 8) → (4, 11)` via `LN.expand_spatial_channels_zero_init`, preserving bit-exact `0.00e+00` Step-0 identity and exact `--init-meta` geometry `hp_cells=8.0, band_cells=20.0, s_floor=0.2` while adding `+15.3K` params; verified `100.0%` ANE `off_ane=0` at `51.8 ms` & dynamic ONNX `5e-6`. Ch 8 = zero-datum-invariant Nyquist-safe `240 m → 60 m` world-coordinate physics prior residual (`stage_f/hybrid_hydro.py`: Priority-Flood Braun-Willett + SIGGRAPH 2026 SGT); Ch 9 = `river_sdf` `[0, 1]` 1D river-corridor distance mask synthesized on GPU from quantized 2-ch distance fields (`acc >= 80` dense & `acc >= 180` main trunks); Ch 10 = `hydro_told` `{0, 1}`. Always run `stage_f/precompute_hybrid_cache.py` once before training so sharp rows mmap `phys_res.npy` + `riv_dist.npy` in `<0.2 ms`, while only the `12%` degraded rows run CPU `degrade_s240_np` -> `compute_physics_prior_res_30(..., return_full=False)` — eliminating BOTH blur-oracle leakage AND CPU DataLoader starvation! Combines existing clean `lv30` shards + `lv30_karst_pure.tar` + public-domain CC0 USGS 3DEP `10 m → 30 m` shards from `stage_f/pack_3dep_lv30.py` (`pad_km=8.5` strict `s240` margin isolation), with zero-sync bounded Tweedie-consistent `--river-w 0.15` corridor focus.)*
+```bash
+# Step 1: Precompute sharp physics prior + 2-ch river distance cache once on CPU (skips already-cached 3DEP shards)
+python3 -u stage_f/precompute_hybrid_cache.py --packs '/content/lv30_hybrid_data/lv30-*' --workers 8
+
+# Step 2: Launch 10k-step Warm-Start Expansion Pilot on A100-80GB (~7 u)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+python3 -u stage_f/lv30_train.py \
+  --packs '/content/lv30_hybrid_data/lv30-*' \
+  --out /content/lv30_hybrid_pilot \
+  --hybrid-hydro --warm-start-expand \
+  --init-from /content/teacher-175k-ema0.1.pt \
+  --init-meta /content/teacher-175k-meta.json \
+  --steps 10000 --batch 64 --lr 1.5e-4 --warmup 500 --lr-ref 10000 \
+  --family-balance 0.80 --scarce-share 0.25 --fine-sigma-prob 0.35 --blur-prob 0.12 \
+  --hydro-drop 0.25 --river-w 0.15 --struct-w 0.0 \
+  --exam-every 5000 --exam-steps 36 \
+  --ckpt-every 2500 --milestone-every 5000 --minutes 180.0 \
+  --workers 8 --speed compile --amp \
+  --push gdrive:yomi-terrain/tier_b/lv30_hybrid_pilot/teacher
+```
+
 ### 4.4 7.5 m Terrain (30 m → 7.5 m) — A100-40GB / A100-80GB (Static-Shape Split-FP32 `--amp`, Strict FP32 Exams)
 *(Clean intrinsic `am_clean` computed strictly from unblurred `(res, sc_sharp)` with `keep_am=0` forced on all `do_deg_c | sm_c` rows, `85/15` soft/chatter split, non-no-op blur buckets `(0.25, 0.35, 0.45, 0.55)`, dead-flat chatter floor `1e-4`, `--coarse-deg-prob 0.28` giving `53.6% / 46.4%` clean vs degraded balance inside `keep_am=0` at `amount:0.45`, and `meta["drop"]` / `meta["coarse_deg_prob"]` refreshed on `--resume`.)*
 ```bash
@@ -263,6 +286,8 @@ At every `10,000`-step milestone:
 | Blindfolding `G2 v3` (mirror-padding `16×16` crops, `keep_dr=0`, zeroing `cv[:, 2:]`, or feeding blurry `cop240_global.tif` / `< 2 km` sub-Nyquist mesas) | Destroyed flat table mountains, Dolomites ramps & glacial floors (`1.64×` glacial bloat, `0.50×` pillar collapse) before `30 m` even ran | Always feed `G2 v3` full `80×80` (`76.8 km`) sharp `960 m` worlds with macro features `>= 2–3 km`, real D8 `log_area960` (`keep_dr=1.0`), real 19-family one-hot (`family_keep=True`), `source_is_lidar=0.0, source_told=True`, `steps=16, guide=1.25` (with `ema-step020000.pt`) |
 | Hardcoding `I30.BAND_CELLS=7.0` in `stage_f/onpolicy.py:synthesize_lv30_c30_gpu` | Silent conditioning mismatch against `BAND=20` `lv30` checkpoints during Stage 4 (`7.5 m`) | Always read `hp_cells`, `band_cells`, and `s_floor` from `lv30_meta` (never hardcode) |
 | Stage 1 neural G1 (`42M`) Voronoi/Azgaar oatmeal artifacts | Corrupted macro drainage and coastlines upstream of `G2 v3` | Dropped neural G1; replaced by deterministic physics-sim `stage_g/world_builder.py` (Braun-Willett implicit stream-power erosion + stratified caprock + glacial U-valleys + real-Earth DEM import) emitting exact `G2 v3` conditioning |
+| High-frequency strata `period=44 m` + `2.3×` harmonic on `60 m` physics grid (`stage_f/hybrid_hydro.py`) | Nyquist checkerboard cross-hatch on `>35°` canyon walls (`dz = 42 m/px ≈ 1 period`) | Clamp `eff_period >= dx_m * 1.8`, single fundamental cosine harmonic, + mild `sigma=0.55` pre-filter on `res_60_cal` before `2×` cubic B-spline upsampling; let neural `30 m` UNet synthesize crisp fine strata |
+| `HYG.BANNED_RE` (`arc[a-z0-9]*` for ArcticDEM) matching `_arches_` in Moab shard names | Silently dropped all `n39w110` Moab windows (`held_skipped: 165`) | Avoid `arc*` tokens in clean CONUS tile names (`moab_ut_island_in_the_sky`) and always verify `HYG.is_clean_name` on all manifest region strings |
 
 ---
 
@@ -278,4 +303,4 @@ Every stage in the 5-stage stack expects exact conditioning matching its trainin
 3. **Stage 3 (`lv30`, `30 m`, 1-step) → Stage 4 (`lv75`, `7.5 m`, 1-step):**
    - `96×96` (`2.88 km`) `30 m` patch (`16`-cell halo around `64×64` = `1.92 km` target tile), `hp_cells`/`band_cells`/`s_floor` read dynamically from `lv75` `meta.json` (`BAND=24` for `lv75-v2-karst`), bare-earth truth (`--no-bare-earth-c30`), `guide=1.35` (`ema-step20000-0.05.pt`).
 4. **Stage 4 (`lv75`, `7.5 m`, 1-step) → Stage 5 (`lv_walk`, `2 m / 1 m / 0.5 m`, 1-step):**
-   - Real `7.5 m` output (`c_in`) centered with exact `up4_c - up4_c.mean(...)` DC centering, `pass1-ckpt live` two-pass cascade alignment (`7.5 m -> 2 m -> 0.5 m`), `hp_cells`/`band_cells`/`s_floor_slope` read dynamically from `meta.json`.
+   - Real `7.5 m` output (`c_in`) centered with exact `up4_c - up4_c.mean(...)` DC centering, `pass1-ckpt live` two-pass cascade alignment (`7.5 m -> 2 m -> 0.5 m`) with `cascade_pass2_amount=+0.50` in `level.json`, `hp_cells`/`band_cells`/`s_floor_slope` read dynamically from `meta.json`.
