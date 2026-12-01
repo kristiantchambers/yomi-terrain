@@ -25,7 +25,7 @@ PILGRIM_LV30 = DRIVE / "pilgrim-terrain-train/build/td-train/lv30"
 KARST_TAR = DRIVE / "pilgrim-terrain-train/build/td-train/karst-packs/lv30_karst_pure.tar"
 USGS_V2_TAR = DRIVE / "yomi-terrain/v2_data/lv30_3dep_hybrid_v2.tar"
 CACHE_V42_TAR = DRIVE / "yomi-terrain/v2_data/lv30_hybrid_cache_v42.tar"
-INIT_DIR_DRIVE = DRIVE / "pilgrim-terrain-train/build/td-train/lv30-v2-a"
+INIT_DIR_DRIVE = DRIVE / "yomi-terrain/tier_b/lv30_v5_from_old175k/teacher_cache"
 PUSH_DIR_DRIVE = DRIVE / "yomi-terrain/tier_b/lv30_hybrid_pilot/teacher"
 
 DATA_DIR = Path("/content/lv30_hybrid_data")
@@ -144,7 +144,7 @@ def main() -> int:
             raise SystemExit(f"Missing exam fixture: {fixture_src}")
         shutil.copy2(fixture_src, FIXTURE_DST)
 
-    for fn in ("ema-0.1.pt", "meta.json"):
+    for fn in ("teacher-175k-ema0.1.pt", "meta.json"):
         dst = INIT_DIR / fn
         if not dst.is_file():
             src = INIT_DIR_DRIVE / fn
@@ -172,7 +172,7 @@ def main() -> int:
         "--out", str(OUT_DIR),
         "--hybrid-hydro",
         "--warm-start-expand",
-        "--init-from", str(INIT_DIR / "ema-0.1.pt"),
+        "--init-from", str(INIT_DIR / "teacher-175k-ema0.1.pt"),
         "--init-meta", str(INIT_DIR / "meta.json"),
         "--steps", "10000",
         "--batch", "64",
