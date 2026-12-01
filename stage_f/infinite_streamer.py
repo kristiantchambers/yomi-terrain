@@ -501,6 +501,7 @@ class InfiniteTerrainStreamer:
             s240, family=fam, world_origin_240=(ox240, oy240), seed=self.seed,
             return_full=True, world_rivers=(self._packed_rivers if len(self._packed_rivers) > 0 else None),
             river_depth_mult=self.river_depth_mult,
+            prior_mode=("v4" if self.mode_30m in ("sota_physics", "physics_only") else "v1"),
         )
         dt_phys = (time.perf_counter() - t0) * 1000.0
         self.stats["phys_30_ms"].append(dt_phys)

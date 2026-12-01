@@ -1265,6 +1265,143 @@ def _lap9(h: np.ndarray) -> np.ndarray:
     return lap
 
 
+# ---- Exact v1 (240 m -> 60 m) Fast Hydrology Prior (`c66d75f` — matches `lv30_hybrid_cache_existing.tar` bit-for-bit!) ----
+
+_DEFAULT_PRIOR_V1 = PriorParams(sp_k=(0.060, 0.075, 0.085), sp_steps=(4, 4, 1), strata_period_m=55.0)
+_FAMILY_PRIOR_V1: dict[str, PriorParams] = {
+    "plains": PriorParams(
+        sp_k=(0.055, 0.070, 0.080), sp_steps=(4, 4, 1), sp_m=0.49,
+        sgt_inertia=0.45, sgt_erode=0.22, sgt_deposit=0.68, sgt_capacity=3.6,
+        strata_amp=0.08, strata_period_m=45.0, seed_rel=0.14, talus_slope=0.26, flat_deg=0.5, relief_gain=0.98,
+    ),
+    "badlands": PriorParams(
+        sp_k=(0.065, 0.085, 0.095), sp_steps=(4, 4, 1), sp_m=0.46,
+        sgt_inertia=0.24, sgt_erode=0.34, sgt_deposit=0.56, sgt_capacity=4.8,
+        strata_amp=0.52, strata_period_m=28.0, seed_rel=0.18, talus_slope=0.50, flat_deg=1.0, relief_gain=1.02,
+    ),
+    "sandstone_pillars": PriorParams(
+        sp_k=(0.065, 0.085, 0.095), sp_steps=(4, 4, 1), sp_m=0.47,
+        sgt_inertia=0.24, sgt_erode=0.36, sgt_deposit=0.50, sgt_capacity=5.0,
+        strata_amp=0.65, strata_period_m=44.0, seed_rel=0.18, talus_slope=0.72, flat_deg=1.2, relief_gain=1.08,
+    ),
+    "canyon": PriorParams(
+        sp_k=(0.065, 0.080, 0.090), sp_steps=(4, 4, 1), sp_m=0.49,
+        sgt_inertia=0.30, sgt_erode=0.32, sgt_deposit=0.54, sgt_capacity=4.6,
+        strata_amp=0.70, strata_period_m=54.0, seed_rel=0.14, talus_slope=0.78, flat_deg=2.0, relief_gain=1.02,
+    ),
+    "table_mountains": PriorParams(
+        sp_k=(0.045, 0.058, 0.065), sp_steps=(4, 4, 1), sp_m=0.46,
+        sgt_inertia=0.28, sgt_erode=0.24, sgt_deposit=0.60, sgt_capacity=4.0,
+        strata_amp=0.75, strata_period_m=64.0, seed_rel=0.12, talus_slope=0.80, flat_deg=2.8, relief_gain=0.98,
+    ),
+    "glacial": PriorParams(
+        sp_k=(0.050, 0.048, 0.050), sp_steps=(4, 4, 1), sp_m=0.45,
+        sgt_inertia=0.32, sgt_erode=0.22, sgt_deposit=0.56, sgt_capacity=4.2,
+        strata_amp=0.30, strata_period_m=80.0, seed_rel=0.20, talus_slope=0.62, flat_deg=2.2, relief_gain=1.00,
+    ),
+    "karst": PriorParams(
+        sp_k=(0.055, 0.068, 0.075), sp_steps=(4, 4, 1), sp_m=0.45,
+        sgt_inertia=0.28, sgt_erode=0.28, sgt_deposit=0.56, sgt_capacity=4.2,
+        strata_amp=0.24, strata_period_m=55.0, seed_rel=0.18, talus_slope=0.66, flat_deg=1.6, relief_gain=1.00,
+    ),
+    "sand_sea": PriorParams(
+        sp_k=(0.010, 0.010, 0.010), sp_steps=(2, 2, 1), sp_m=0.42,
+        sgt_inertia=0.50, sgt_erode=0.06, sgt_deposit=0.75, sgt_capacity=2.0,
+        strata_amp=0.0, strata_period_m=60.0, seed_rel=0.08, talus_slope=0.35, flat_deg=1.5, relief_gain=0.65,
+    ),
+}
+_FAMILY_PRIOR_V1["karst_plateau"] = _FAMILY_PRIOR_V1["karst"]
+_FAMILY_PRIOR_V1["granite_domes"] = _FAMILY_PRIOR_V1["glacial"]
+_FAMILY_PRIOR_V1["fjords"] = _FAMILY_PRIOR_V1["glacial"]
+
+
+def _compute_physics_prior_res_30_v1(
+    s240: np.ndarray,
+    family: str = "",
+    world_origin_240: tuple[int, int] = (0, 0),
+    seed: int = 42,
+    return_full: bool = True,
+) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None]:
+    """Fast Nyquist-safe 240 m -> 120 m -> 60 m Priority-Flood Braun-Willett + SGT prior (~18 ms/tile)."""
+    p = _FAMILY_PRIOR_V1.get(str(family).strip().lower(), _DEFAULT_PRIOR_V1)
+    s240_64 = np.asarray(s240, dtype=np.float64)
+    ox240, oy240 = int(world_origin_240[0]), int(world_origin_240[1])
+    ox_m, oy_m = float(ox240) * 240.0, float(oy240) * 240.0
+    s_u64 = np.uint64((int(seed) * 0x9E3779B97F4A7C15 + 1337) & 0xFFFFFFFFFFFFFFFF)
+
+    h_ref120 = _upsample_2x_cubic(s240_64)
+    h_ref60 = _upsample_2x_cubic(h_ref120)
+    refs = (h_ref120, h_ref60)
+
+    h = s240_64.copy()
+    acc_60 = None
+    sgt_strides = (2, 2)
+
+    for dx_m, oi, mult in ((120.0, 0, 2), (60.0, 1, 4)):
+        h_up = _upsample_2x_cubic(h)
+        H, W = h_up.shape
+        sig_240 = 240.0 / dx_m
+        ox_c, oy_c = ox240 * mult, oy240 * mult
+
+        h_mac = ndimage.gaussian_filter(refs[oi], sigma=max(1.2, sig_240 * 0.45), mode="nearest")
+        gy, gx = np.gradient(h_mac, dx_m)
+        sl_deg = np.degrees(np.arctan(np.hypot(gx, gy)))
+        act = 1.0 / (1.0 + np.exp(-(sl_deg - p.flat_deg) / max(0.38 * p.flat_deg, 0.35)))
+
+        loc_hp = refs[oi] - ndimage.gaussian_filter(refs[oi], sigma=sig_240 * 1.15, mode="nearest")
+        loc_rms = np.sqrt(ndimage.gaussian_filter(loc_hp * loc_hp, sigma=sig_240 * 1.15, mode="nearest") + 0.04)
+
+        n_seed = _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 5.2 * dx_m, 2, s_u64 ^ np.uint64(oi * 101 + 7))
+        h = h_up + (p.seed_rel * 0.44 * (0.76 ** oi)) * loc_rms * act * n_seed
+
+        k_het = 1.0 + 0.28 * _world_fbm_jit(H, W, ox_m, oy_m, dx_m, 520.0, 2, s_u64 ^ np.uint64(oi * 211 + 19))
+        k_field = np.clip(k_het, 0.55, 1.55)
+        if p.strata_amp > 0.0:
+            z_eff = ndimage.gaussian_filter(h, sigma=0.8, mode="nearest")
+            eff_period = max(p.strata_period_m, dx_m * 1.8)
+            ph = 2.0 * math.pi * z_eff / eff_period
+            hard = np.clip(0.5 + 0.5 * np.cos(ph), 0.0, 1.0) ** 1.4
+            k_field = np.clip(k_field * (1.0 - 0.55 * p.strata_amp * hard), 0.35, 2.0)
+
+        riv_thresh = 1.85 + 0.35 * oi
+        for step in range(p.sp_steps[oi]):
+            h, acc_60 = _pf_bw_world_step_jit(
+                h, k_field, act, float(p.sp_k[oi]), float(p.sp_m), float(riv_thresh),
+                ox_c, oy_c, int(seed * 97 + oi * 1009 + step * 31),
+            )
+            if p.creep_alpha > 0.0:
+                lap = _lap9(h)
+                gy_s, gx_s = np.gradient(h, dx_m)
+                excess = np.clip((np.hypot(gx_s, gy_s) - p.talus_slope) / max(p.talus_slope, 0.1), 0.0, 2.0)
+                h += p.creep_alpha * (0.08 * act + 2.2 * excess) * lap
+
+        h = _sgt_world_jit(
+            h, k_field, act, float(dx_m), int(p.sgt_steps[oi]),
+            float(p.sgt_inertia), float(p.sgt_erode), float(p.sgt_deposit), float(p.sgt_capacity),
+            ox_c, oy_c, int(sgt_strides[oi]), s_u64 ^ np.uint64(oi * 997 + 41),
+        )
+        drift = h - refs[oi]
+        h = h - ndimage.gaussian_filter(drift, sigma=sig_240 * 1.05, mode="nearest")
+
+    res_60 = h - h_ref60
+    hp60 = h_ref60 - ndimage.gaussian_filter(h_ref60, sigma=5.0, mode="nearest")
+    s_loc60 = np.sqrt(ndimage.gaussian_filter(hp60 * hp60, sigma=5.0, mode="nearest") + 0.04)
+    s_target60 = 0.92 * (s_loc60 ** 0.78) * p.relief_gain
+    cur_rms60 = np.sqrt(ndimage.gaussian_filter(res_60 * res_60, sigma=4.0, mode="nearest") + 1e-4)
+    gain60 = np.clip(s_target60 / np.maximum(cur_rms60, 0.08), 0.30, 2.20)
+    res_60_cal = res_60 * ndimage.gaussian_filter(gain60, sigma=1.8, mode="nearest")
+    res_60_cal = ndimage.gaussian_filter(res_60_cal, sigma=0.55, mode="nearest")
+
+    sl = slice(128, 384)
+    phys_res30 = _upsample_2x_cubic(res_60_cal)[sl, sl].astype(np.float32)
+    if not return_full:
+        return None, phys_res30, None
+    h_ref30 = _upsample_2x_cubic(h_ref60)[sl, sl].astype(np.float32)
+    h_cal30 = (h_ref30 + phys_res30).astype(np.float32)
+    acc30 = np.repeat(np.repeat(acc_60 * 4.0, 2, axis=0), 2, axis=1)[sl, sl].astype(np.float32)
+    return h_cal30, phys_res30, acc30
+
+
 # ---- Public API: Fast Seamless Physics Prior + River SDF Extractors ----
 
 def compute_physics_prior_res_30(
@@ -1275,20 +1412,20 @@ def compute_physics_prior_res_30(
     return_full: bool = True,
     world_rivers: list[dict] | np.ndarray | None = None,
     river_depth_mult: float = 1.0,
+    prior_mode: str = "v1",
 ) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None]:
-    """Compute world-coordinate seamless 240 m -> 120 m -> 60 m geomorphological prior upsampled cleanly
-    to 256x256 @ 30 m.
+    """Compute world-coordinate seamless 240 m -> 30 m geomorphological prior.
 
-    Includes 2026 structural geology:
-      - Domain-warped intersecting aperiodic tectonic joint sets (Moab sandstone fins & box canyons)
-      - Nyquist-safe dipping rock strata (Comb Ridge / Colorado Plateau hogbacks & terraced benches)
-      - Worley cellular karst doline dissolution & mogote cones (Guilin / Puerto Rico / Mammoth Cave)
-      - Low-slope alluvial floodplain leveling (plains / valley floors)
-      - Optional explicit world-coordinate river-spline valley carving (`world_rivers`) matching biome cross-section!
-
-    Returns `(h_phys30, phys_res30, acc30)` where `phys_res30` is strictly the zero-datum-invariant
-    high-frequency carved residual (`h_phys30 - h_ref30`, zero blur-oracle leak!).
-    When `return_full=False`, skips the unused 512x512 `h_ref30` upsample and `acc30` repeat."""
+    `prior_mode="v1"` (default for Hybrid Neural training/inference, ~18 ms/tile): exact Nyquist-safe
+    `240 m -> 120 m -> 60 m` Priority-Flood Braun-Willett + SIGGRAPH 2026 SGT prior matching
+    `lv30_hybrid_cache_existing.tar` and `docs/training_recipe.md` Sec 4.3b.
+    `prior_mode="v4"` (or whenever `world_rivers` is supplied): full native-30 m 3D crust + PSF
+    plateau deconvolution + Godunov Eikonal + river-spline carving for pure-physics synthesis.
+    """
+    if prior_mode == "v1" and world_rivers is None:
+        return _compute_physics_prior_res_30_v1(
+            s240, family=family, world_origin_240=world_origin_240, seed=seed, return_full=return_full,
+        )
     p = FAMILY_PRIOR.get(str(family).strip().lower(), _DEFAULT_PRIOR)
     s240_64 = np.asarray(s240, dtype=np.float64)
     ox240, oy240 = int(world_origin_240[0]), int(world_origin_240[1])
@@ -1661,17 +1798,23 @@ def degrade_s240_np(s240: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     return (out + sm).astype(np.float32)
 
 
-def warmup_jit() -> None:
-    """Compile all Numba JIT kernels once in the parent process BEFORE forking DataLoader workers!"""
+def warmup_jit(prior_mode: str = "v1") -> None:
+    """Compile Numba JIT kernels once in the parent process BEFORE forking DataLoader workers!"""
     dummy_s240 = np.linspace(100.0, 400.0, 64, dtype=np.float32)[:, None] + np.linspace(0.0, 50.0, 64, dtype=np.float32)[None, :]
-    dummy_riv = [{"points_world_m": np.array([[1000.0, 1000.0], [12000.0, 12000.0]]), "width_m": 120.0}]
-    for fam in ("sandstone_pillars", "karst", "badlands", "plains"):
+    if prior_mode == "v1":
         _, _, _ = compute_physics_prior_res_30(
-            dummy_s240, family=fam, world_origin_240=(0, 0), seed=1, return_full=False,
-            world_rivers=(dummy_riv if fam == "sandstone_pillars" else None),
+            dummy_s240, family="canyon", world_origin_240=(0, 0), seed=1, return_full=False, prior_mode="v1",
         )
+    else:
+        dummy_riv = [{"points_world_m": np.array([[1000.0, 1000.0], [12000.0, 12000.0]]), "width_m": 120.0}]
+        for fam in ("sandstone_pillars", "karst", "badlands", "plains"):
+            _, _, _ = compute_physics_prior_res_30(
+                dummy_s240, family=fam, world_origin_240=(0, 0), seed=1, return_full=False,
+                world_rivers=(dummy_riv if fam == "sandstone_pillars" else None), prior_mode="v4",
+            )
+        dummy_h30 = np.linspace(100.0, 400.0, 256, dtype=np.float32)[:, None] + np.linspace(0.0, 50.0, 256, dtype=np.float32)[None, :]
+        _ = sample_crust_beds(dummy_h30, 0.0, 0.0, 30.0, family="sandstone_pillars", seed=1)
     dummy_h30 = np.linspace(100.0, 400.0, 256, dtype=np.float32)[:, None] + np.linspace(0.0, 50.0, 256, dtype=np.float32)[None, :]
-    _ = sample_crust_beds(dummy_h30, 0.0, 0.0, 30.0, family="sandstone_pillars", seed=1)
     _ = extract_river_dist_2ch(dummy_h30)
 
 

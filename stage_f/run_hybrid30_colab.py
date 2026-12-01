@@ -24,7 +24,7 @@ DRIVE = Path("/content/drive/MyDrive")
 PILGRIM_LV30 = DRIVE / "pilgrim-terrain-train/build/td-train/lv30"
 KARST_TAR = DRIVE / "pilgrim-terrain-train/build/td-train/karst-packs/lv30_karst_pure.tar"
 USGS_V2_TAR = DRIVE / "yomi-terrain/v2_data/lv30_3dep_hybrid_v2.tar"
-CACHE_V42_TAR = DRIVE / "yomi-terrain/v2_data/lv30_hybrid_cache_v42.tar"
+CACHE_V1_TAR = DRIVE / "yomi-terrain/v2_data/lv30_hybrid_cache_existing.tar"
 INIT_DIR_DRIVE = DRIVE / "yomi-terrain/tier_b/lv30_v5_from_old175k/teacher_cache"
 PUSH_DIR_DRIVE = DRIVE / "yomi-terrain/tier_b/lv30_hybrid_pilot/teacher"
 
@@ -152,16 +152,23 @@ def main() -> int:
                 raise SystemExit(f"Missing warm-start file: {src}")
             shutil.copy2(src, dst)
 
-    if CACHE_V42_TAR.is_file():
-        print(f"Restoring v4.2 physics cache from {CACHE_V42_TAR}...", flush=True)
-        _unpack_archive(CACHE_V42_TAR, DATA_DIR)
-        subprocess.run([sys.executable, "-u", str(REPO / "stage_f/precompute_hybrid_cache.py"),
-                        "--packs", str(DATA_DIR / "lv30-*"), "--workers", "8"], check=True)
-    else:
-        print("Precomputing v4.2 Unified 3D + PSF Deconv + Eikonal cache across all clean shards...", flush=True)
-        subprocess.run([sys.executable, "-u", str(REPO / "stage_f/precompute_hybrid_cache.py"),
-                        "--packs", str(DATA_DIR / "lv30-*"), "--workers", "8", "--force"], check=True)
-        _save_cache_tar(DATA_DIR, CACHE_V42_TAR)
+    cache_marker = DATA_DIR / ".v1_cache_restored"
+    if CACHE_V1_TAR.is_file() and not cache_marker.is_file():
+        print(f"Restoring fast v1 (240m->60m) cache from {CACHE_V1_TAR}...", flush=True)
+        # Purge any partial stale phys_res.npy before extracting the verified v1 cache archive
+        for p in DATA_DIR.glob("lv30-*/phys_res.npy"):
+            p.unlink(missing_ok=True)
+        for p in DATA_DIR.glob("lv30-*/riv_dist.npy"):
+            p.unlink(missing_ok=True)
+        subprocess.run(["tar", "-xf", str(CACHE_V1_TAR), "-C", str(DATA_DIR)], check=True)
+        if USGS_V2_TAR.is_file():
+            print(f"Refreshing cached USGS 3DEP v2 shards from {USGS_V2_TAR}...", flush=True)
+            _unpack_archive(USGS_V2_TAR, DATA_DIR)
+            _normalize_shards(DATA_DIR)
+        cache_marker.write_text("ok\n")
+    print("Filling any remaining uncached shards with fast v1 (240m->60m) prior...", flush=True)
+    subprocess.run([sys.executable, "-u", str(REPO / "stage_f/precompute_hybrid_cache.py"),
+                    "--packs", str(DATA_DIR / "lv30-*"), "--workers", "8"], check=True)
 
     env = os.environ.copy()
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
