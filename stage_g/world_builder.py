@@ -37,13 +37,36 @@ import geometry as G  # noqa: E402
 
 @dataclass
 class World960:
-    """Simulated or imported 960 m world tile ready to feed Stage G2 (240 m)."""
-    h960: np.ndarray        # (H, W) float32 elevation in meters (<= 0 m = ocean)
-    sea_mask: np.ndarray    # (H, W) float32 in [0, 1]
-    lake_mask: np.ndarray   # (H, W) float32 in [0, 1]
-    drain_log: np.ndarray   # (H, W) float32 log10(area960_m2) / 10.0
-    family: str             # canonical G.FAMILIES name
+    """Simulated or imported 960 m world tile ready to feed Stage G2 (240 m) & Hybrid 30 m."""
+    h960: np.ndarray                         # (H, W) float32 elevation in meters (<= 0 m = ocean)
+    sea_mask: np.ndarray                     # (H, W) float32 in [0, 1]
+    lake_mask: np.ndarray                    # (H, W) float32 in [0, 1]
+    drain_log: np.ndarray                    # (H, W) float32 log10(area960_m2) / 10.0
+    family: str                              # canonical primary G.FAMILIES name
     dx_m: float = G.PLAN_DX
+    family_map: np.ndarray | None = None     # optional (H, W) int16 G.FAMILIES index per cell (multi-biome!)
+    rivers_world_m: list[dict] | None = None # continuous world-coordinate river polylines for 240m->30m->7.5m
+
+    def family_at_cell(self, cy: int, cx: int, half_win: int = 16) -> str:
+        """Return dominant land biome family around `(cy, cx)` for spatially varying G2 / 30 m physics."""
+        if self.family_map is None:
+            return G.norm_family(self.family)
+        H, W = self.family_map.shape
+        y0, y1 = max(0, int(cy) - half_win), min(H, int(cy) + half_win + 1)
+        x0, x1 = max(0, int(cx) - half_win), min(W, int(cx) + half_win + 1)
+        patch = self.family_map[y0:y1, x0:x1]
+        land = self.sea_mask[y0:y1, x0:x1] < 0.85
+        vals = patch[land] if land.any() else patch.ravel()
+        vals = vals[vals >= 0]
+        if len(vals) == 0:
+            return G.norm_family(self.family)
+        uniq, cnts = np.unique(vals, return_counts=True)
+        return G.FAMILIES[int(uniq[int(np.argmax(cnts))])]
+
+    def family_at_world_m(self, wx_m: float, wy_m: float, radius_m: float = 4000.0) -> str:
+        cx = int(round(wx_m / self.dx_m))
+        cy = int(round(wy_m / self.dx_m))
+        return self.family_at_cell(cy, cx, half_win=max(1, int(round(radius_m / self.dx_m))))
 
 
 # ---- Smooth band-limited fractal value noise & domain warping (zero grid/Voronoi artifacts) ----
@@ -190,17 +213,24 @@ def _laplacian_9pt(h: np.ndarray) -> np.ndarray:
 
 
 def _erode_braun_willett(h0: np.ndarray, uplift: np.ndarray, ocean: np.ndarray,
-                         k_base: float = 0.12, m_sp: float = 0.48,
+                         k_base: float | np.ndarray = 0.12, m_sp: float = 0.48,
                          steps: int = 40, dt: float = 1.0,
-                         strata_amp: float = 0.0, strata_period_m: float = 280.0,
-                         talus_max_slope: float = 0.35, diff_alpha: float = 0.03,
-                         glacial_strength: float = 0.0, dx_m: float = G.PLAN_DX,
+                         strata_amp: float | np.ndarray = 0.0, strata_period_m: float = 280.0,
+                         talus_max_slope: float | np.ndarray = 0.35, diff_alpha: float = 0.03,
+                         glacial_strength: float | np.ndarray = 0.0, dx_m: float = G.PLAN_DX,
                          rng: np.random.Generator | None = None) -> np.ndarray:
-    """Implicit Braun-Willett (2013) stream-power fluvial erosion + Rho8 routing + isotropic 9-pt talus."""
+    """Implicit Braun-Willett (2013) stream-power fluvial erosion + Rho8 routing + isotropic 9-pt talus.
+    Supports both scalar and spatially varying `(H, W)` maps for `k_base`, `strata_amp`, `talus_max_slope`,
+    and `glacial_strength` so multi-biome continents erode seamlessly in a single coupled simulation."""
     h = np.asarray(h0, dtype=np.float64).copy()
     land = ~ocean
     H, W = h.shape
-    sa = float(np.clip(strata_amp, 0.0, 0.42))
+    k_map = np.broadcast_to(np.asarray(k_base, dtype=np.float64), (H, W)).ravel()
+    sa_map = np.clip(np.broadcast_to(np.asarray(strata_amp, dtype=np.float64), (H, W)), 0.0, 0.42).ravel()
+    has_strata = bool(float(sa_map.max()) > 0.0)
+    gl_map = np.broadcast_to(np.asarray(glacial_strength, dtype=np.float64), (H, W))
+    has_glacial = bool(float(gl_map.max()) > 0.0)
+    talus_map = np.maximum(np.broadcast_to(np.asarray(talus_max_slope, dtype=np.float64), (H, W)), 0.05)
     glacial_end = max(steps // 2, steps - 8)
     erode_rng = rng if rng is not None else np.random.default_rng(1337)
     # Smooth spatial rock-fracture heterogeneity so mesa/canyon rims erode into irregular amphitheaters
@@ -228,12 +258,12 @@ def _erode_braun_willett(h0: np.ndarray, uplift: np.ndarray, ocean: np.ndarray,
 
         # 3) Rock erodibility K (fracture-modulated + gently smoothed strata to forbid 1-px oscillations)
         h_flat = h.ravel()
-        if sa > 0.0:
+        if has_strata:
             h_ref = ndimage.gaussian_filter(h, sigma=0.8, mode="nearest").ravel()
             band = 0.5 * (1.0 + np.cos(2.0 * math.pi * h_ref / max(strata_period_m, 60.0)))
-            k_eff = k_base * frac_map * (1.0 - sa * (band ** 1.5))
+            k_eff = k_map * frac_map * (1.0 - sa_map * (band ** 1.5))
         else:
-            k_eff = k_base * frac_map
+            k_eff = k_map * frac_map
 
         # 4) Downstream-to-upstream exact implicit stream-power solve: h_i = (h_i + a*h_r) / (1 + a)
         coeff = k_eff * (acc_eff ** m_sp) * dt / dist_cells
@@ -252,23 +282,219 @@ def _erode_braun_willett(h0: np.ndarray, uplift: np.ndarray, ocean: np.ndarray,
         h = h_flat.reshape(H, W)
 
         # 5) Optional glacial U-valley carving (bounded in mid-run, followed by 8 fluvial breach steps)
-        if glacial_strength > 0.0 and (steps // 2 <= step < glacial_end):
+        if has_glacial and (steps // 2 <= step < glacial_end):
             ice_flux = np.log1p(np.maximum(acc_2d - 6.0, 0.0))
             u_zone = ndimage.gaussian_filter(np.clip((ice_flux - 1.5) / 2.8, 0.0, 1.0), sigma=0.8)
-            carve = glacial_strength * u_zone * np.clip((h + 160.0) / 700.0, 0.0, 1.0)
+            carve = gl_map * u_zone * np.clip((h + 160.0) / 700.0, 0.0, 1.0)
             h[land] -= carve[land]
 
         # 6) Isotropic 9-point thermal talus relaxation (eliminates 1-px checkerboard modes cleanly)
         if diff_alpha > 0.0:
             lap = _laplacian_9pt(h)
             sl = _max_one_sided_slope(h, dx_m)
-            excess = np.clip((sl - talus_max_slope) / max(talus_max_slope, 0.05), 0.0, 2.0)
+            excess = np.clip((sl - talus_map) / talus_map, 0.0, 2.0)
             h[land] += (diff_alpha * (0.45 + 1.6 * excess) * lap)[land]
 
         # Smooth distance-tapered shelf offshore (zero Gibbs ringing across shoreline)
         h[ocean] = np.minimum(h[ocean], shelf_cap[ocean])
 
     return h
+
+
+# ---- Cross-Scale Vector River Extraction & Artist Authoring Primitives ----
+
+def _chaikin_smooth(pts: np.ndarray, widths: np.ndarray, iters: int = 3) -> tuple[np.ndarray, np.ndarray]:
+    """Subdivide & smooth a discrete grid river path with Chaikin corner-cutting (pinning endpoints!).
+    Eliminates 960 m / 240 m D8 stair-steps so rivers flow smoothly at 30 m, 7.5 m, and 2 m!"""
+    p = np.asarray(pts, dtype=np.float64)
+    w = np.asarray(widths, dtype=np.float64)
+    for _ in range(int(iters)):
+        if len(p) < 3:
+            break
+        out_p = [p[0]]
+        out_w = [w[0]]
+        for i in range(len(p) - 1):
+            q = 0.75 * p[i] + 0.25 * p[i + 1]
+            r = 0.25 * p[i] + 0.75 * p[i + 1]
+            wq = 0.75 * w[i] + 0.25 * w[i + 1]
+            wr = 0.25 * w[i] + 0.75 * w[i + 1]
+            out_p.append(q)
+            out_p.append(r)
+            out_w.append(wq)
+            out_w.append(wr)
+        out_p.append(p[-1])
+        out_w.append(w[-1])
+        p = np.asarray(out_p, dtype=np.float64)
+        w = np.asarray(out_w, dtype=np.float64)
+    return p, w
+
+
+def extract_world_river_polylines(
+    h: np.ndarray,
+    dx_m: float = G.PLAN_DX,
+    sea_mask: np.ndarray | None = None,
+    origin_m: tuple[float, float] = (0.0, 0.0),
+    min_acc_cells: float = 16.0,
+    max_rivers: int = 24,
+    smooth_iters: int = 3,
+) -> list[dict]:
+    """Trace topologically connected dendritic river polylines from any `960 m` or `240 m` heightfield
+    and export smooth world-coordinate splines directly compatible with `hybrid_hydro.pack_world_rivers`."""
+    H, W = h.shape
+    ocean = (sea_mask > 0.5) if sea_mask is not None else (h <= 0.0)
+    _, recv, _, acc_flat, _ = _d8_route_and_fill(h, ocean, rng=None)
+    acc = acc_flat.reshape(H, W)
+    land = ~ocean
+    is_ch = land & (acc >= float(min_acc_cells))
+    if not is_ch.any():
+        return []
+
+    # Sort all river outlets / highest-discharge mouths first, then walk upstream / downstream cleanly:
+    # Build upstream tributary lists among channel cells so we trace mainstem longest trunks first, then tributaries.
+    up_map: dict[int, list[int]] = {}
+    mouths: list[int] = []
+    ch_flat = is_ch.ravel()
+    for k in np.flatnonzero(ch_flat).tolist():
+        rk = int(recv[k])
+        if rk >= 0 and ch_flat[rk]:
+            up_map.setdefault(rk, []).append(k)
+        else:
+            mouths.append(k)
+
+    # Order mouths by largest drainage area so main continental rivers are always kept
+    mouths.sort(key=lambda idx: float(acc_flat[idx]), reverse=True)
+    visited = np.zeros(H * W, dtype=np.bool_)
+    ox_m, oy_m = float(origin_m[0]), float(origin_m[1])
+    cell_km2 = (float(dx_m) / 1000.0) ** 2
+    rivers: list[dict] = []
+
+    def trace_upstream_trunk(start_k: int, include_tail: int | None = None):
+        path = []
+        if include_tail is not None:
+            path.append(include_tail)
+        cur = start_k
+        while cur >= 0 and not visited[cur]:
+            visited[cur] = True
+            path.append(cur)
+            ups = [u for u in up_map.get(cur, ()) if not visited[u]]
+            if not ups:
+                break
+            # Mainstem follows largest upstream contributing area
+            ups.sort(key=lambda idx: float(acc_flat[idx]), reverse=True)
+            cur = ups[0]
+        if len(path) < 3:
+            return
+        # Reverse so polyline runs strictly headwater -> mouth
+        path.reverse()
+        pts = np.empty((len(path), 2), dtype=np.float64)
+        ws = np.empty(len(path), dtype=np.float64)
+        for ti, idx in enumerate(path):
+            yi, xi = divmod(idx, W)
+            pts[ti, 0] = ox_m + (xi + 0.5) * dx_m
+            pts[ti, 1] = oy_m + (yi + 0.5) * dx_m
+            area_km2 = max(float(acc_flat[idx]) * cell_km2, 1.0)
+            ws[ti] = float(np.clip(18.0 * (area_km2 ** 0.36), 55.0, 380.0))
+        pts_s, ws_s = _chaikin_smooth(pts, ws, iters=smooth_iters)
+        seg_w = 0.5 * (ws_s[:-1] + ws_s[1:])
+        rivers.append({
+            "points_world_m": pts_s.astype(np.float64),
+            "widths_m": seg_w.astype(np.float64),
+            "width_m": float(np.median(seg_w)),
+            "max_area_km2": float(acc_flat[path[-1]] * cell_km2),
+        })
+
+    # 1) Trace every independent river basin mainstem from its mouth
+    for m in mouths:
+        if not visited[m]:
+            trace_upstream_trunk(m)
+
+    # 2) Trace major unvisited tributaries entering already-traced trunks (sorted by discharge!)
+    trib_candidates: list[tuple[float, int, int]] = []
+    for k in np.flatnonzero(visited).tolist():
+        for u in up_map.get(k, ()):
+            if not visited[u]:
+                trib_candidates.append((float(acc_flat[u]), u, k))
+    trib_candidates.sort(key=lambda t: t[0], reverse=True)
+    for _, u, parent in trib_candidates:
+        if len(rivers) >= int(max_rivers):
+            break
+        if not visited[u]:
+            trace_upstream_trunk(u, include_tail=parent)
+
+    rivers.sort(key=lambda r: r["max_area_km2"], reverse=True)
+    return rivers[:int(max_rivers)]
+
+
+def _polyline_distance_norm(X: np.ndarray, Y: np.ndarray, pts_norm: np.ndarray) -> np.ndarray:
+    """Exact Euclidean distance from grid `(X, Y)` in `[-1, 1]` to a polyline `pts_norm` `(K, 2)`."""
+    pts = np.asarray(pts_norm, dtype=np.float64)
+    d2_min = np.full(X.shape, 1e12, dtype=np.float64)
+    for k in range(len(pts) - 1):
+        ax, ay = float(pts[k, 0]), float(pts[k, 1])
+        bx, by = float(pts[k + 1, 0]), float(pts[k + 1, 1])
+        abx, aby = bx - ax, by - ay
+        ab2 = max(abx * abx + aby * aby, 1e-8)
+        t = np.clip(((X - ax) * abx + (Y - ay) * aby) / ab2, 0.0, 1.0)
+        dx = X - (ax + t * abx)
+        dy = Y - (ay + t * aby)
+        d2_min = np.minimum(d2_min, dx * dx + dy * dy)
+    return np.sqrt(d2_min)
+
+
+def _apply_artist_guides(
+    h0: np.ndarray,
+    uplift: np.ndarray,
+    X: np.ndarray,
+    Y: np.ndarray,
+    size: int,
+    rng: np.random.Generator,
+    custom_ridges: list[dict] | None = None,
+    custom_rivers: list[dict] | None = None,
+    dx_m: float = G.PLAN_DX,
+) -> tuple[np.ndarray, np.ndarray, list[dict]]:
+    """Inject optional artist-drawn tectonic ridges and river splines into the initial heightfield + uplift
+    BEFORE coupled Braun-Willett erosion, and return world-coordinate spline records for custom rivers."""
+    h = h0.copy()
+    u = uplift.copy()
+    Xw = _domain_warp(X, amp_px=size * 0.04, period_px=size * 0.22, rng=rng)
+    Yw = _domain_warp(Y, amp_px=size * 0.04, period_px=size * 0.22, rng=rng)
+    if custom_ridges:
+        ridged_tex = _fbm(h.shape, base_period=size * 0.16, octaves=3, persistence=0.52, rng=rng, ridged=True)
+        for rg in custom_ridges:
+            pts = np.asarray(rg["points_norm"], dtype=np.float64)
+            if len(pts) < 2:
+                continue
+            d = _polyline_distance_norm(Xw, Yw, pts)
+            w_n = float(rg.get("width_norm", 0.16))
+            h_m = float(rg.get("height_m", 1200.0))
+            sharp = float(rg.get("sharpness", 1.5))
+            env = np.exp(-((d / max(w_n, 0.03)) ** sharp))
+            h += h_m * env * (0.55 + 0.55 * ridged_tex)
+            u += (0.015 * h_m) * env
+
+    artist_world_rivers: list[dict] = []
+    if custom_rivers:
+        for rv in custom_rivers:
+            pts = np.asarray(rv["points_norm"], dtype=np.float64)
+            if len(pts) < 2:
+                continue
+            d = _polyline_distance_norm(X, Y, pts)
+            w_n = float(rv.get("width_norm", 0.065))
+            depth_m = float(rv.get("depth_m", 320.0))
+            carve = depth_m * np.exp(-((d / max(w_n, 0.02)) ** 2))
+            h -= carve
+            u *= (1.0 - 0.55 * np.exp(-((d / max(w_n * 1.4, 0.03)) ** 2)))
+            # Convert [-1, 1] normalized coords -> exact world meters `(0 .. size * dx_m)`
+            pts_m = (0.5 * (pts + 1.0)) * float(size - 1) * float(dx_m) + 0.5 * float(dx_m)
+            w_m = float(rv.get("width_m", 140.0))
+            pts_s, ws_s = _chaikin_smooth(pts_m, np.full(len(pts_m), w_m, dtype=np.float64), iters=2)
+            artist_world_rivers.append({
+                "points_world_m": pts_s.astype(np.float64),
+                "widths_m": (0.5 * (ws_s[:-1] + ws_s[1:])).astype(np.float64),
+                "width_m": w_m,
+                "max_area_km2": 99999.0,  # Artist splines always have top priority
+            })
+    return h, u, artist_world_rivers
 
 
 # ---- Biome Presets ----
@@ -290,6 +516,12 @@ PRESETS = (
     "shield_lake_country",
     "volcanic_highlands",
     "shale_hills",
+)
+
+MULTI_BIOME_PRESETS = (
+    "valdris_divide",
+    "redstone_frontier",
+    "solaris_archipelago",
 )
 
 
@@ -670,7 +902,274 @@ def build_world(preset: str = "alpine_spine", size: int = 160, seed: int = 42) -
     sea240 = (h240_cubic <= 0.0) | deep_ocean_240
     sea_mask = sea240.reshape(H, G.COARSE_FACTOR, W, G.COARSE_FACTOR).mean(axis=(1, 3)).astype(np.float32)
     drain_log = (np.log10(np.maximum(acc_cells.reshape(H, W) * G.CELL960_M2, G.CELL960_M2)) / 10.0).astype(np.float32)
-    return World960(h960=h_final, sea_mask=sea_mask, lake_mask=lake_mask, drain_log=drain_log, family=family)
+    rivers = [] if family == "sand_sea" else extract_world_river_polylines(
+        h_final, dx_m=G.PLAN_DX, sea_mask=sea_mask, min_acc_cells=16.0, max_rivers=20,
+    )
+    return World960(
+        h960=h_final, sea_mask=sea_mask, lake_mask=lake_mask,
+        drain_log=drain_log, family=family, rivers_world_m=rivers,
+    )
+
+
+def _finalize_world960(
+    h: np.ndarray,
+    ocean: np.ndarray,
+    family: str,
+    family_map: np.ndarray | None = None,
+    allow_lakes: bool = False,
+    extra_rivers: list[dict] | None = None,
+    min_acc_cells: float = 14.0,
+) -> World960:
+    """Compute final Priority-Flood drainage, coastal sea_mask, and smooth cross-scale river polylines."""
+    H, W = h.shape
+    filled, _, _, acc_cells, _ = _d8_route_and_fill(h, ocean)
+    dep_m = filled - h
+    sl_fin = _max_one_sided_slope(h, G.PLAN_DX)
+    lake_mask = ((~ocean) & (dep_m > 35.0) & (sl_fin < 0.035) & (acc_cells.reshape(H, W) >= 8.0) & allow_lakes).astype(np.float32)
+    h_final = np.where(lake_mask > 0.5, filled, h).astype(np.float32)
+
+    h240_cubic = G.up_plan_np(h_final.astype(np.float64))
+    deep_ocean_960 = ndimage.binary_erosion(ocean, iterations=1)
+    deep_ocean_240 = np.repeat(np.repeat(deep_ocean_960, G.COARSE_FACTOR, axis=0), G.COARSE_FACTOR, axis=1)
+    sea240 = (h240_cubic <= 0.0) | deep_ocean_240
+    sea_mask = sea240.reshape(H, G.COARSE_FACTOR, W, G.COARSE_FACTOR).mean(axis=(1, 3)).astype(np.float32)
+    drain_log = (np.log10(np.maximum(acc_cells.reshape(H, W) * G.CELL960_M2, G.CELL960_M2)) / 10.0).astype(np.float32)
+    rivers = extract_world_river_polylines(
+        h_final, dx_m=G.PLAN_DX, sea_mask=sea_mask, min_acc_cells=min_acc_cells, max_rivers=24,
+    )
+    if extra_rivers:
+        # Clip artist river splines cleanly at the ocean shoreline so rivers terminate right at their estuary/mouth!
+        clipped = []
+        for rv in extra_rivers:
+            pts = np.asarray(rv["points_world_m"], dtype=np.float64)
+            ws = np.asarray(rv.get("widths_m", np.full(max(len(pts) - 1, 1), rv.get("width_m", 120.0))), dtype=np.float64)
+            keep_pts = []
+            keep_w = []
+            for idx_p, pt in enumerate(pts):
+                xi = int(np.clip(pt[0] / G.PLAN_DX, 0, W - 1))
+                yi = int(np.clip(pt[1] / G.PLAN_DX, 0, H - 1))
+                if sea_mask[yi, xi] > 0.55 and len(keep_pts) >= 2:
+                    keep_pts.append(pt)  # land one vertex cleanly at the mouth, then stop
+                    break
+                if sea_mask[yi, xi] <= 0.55:
+                    keep_pts.append(pt)
+                    if idx_p < len(ws):
+                        keep_w.append(ws[idx_p])
+            if len(keep_pts) >= 2:
+                kp = np.asarray(keep_pts, dtype=np.float64)
+                kw = np.asarray(keep_w[:len(kp) - 1] if len(keep_w) >= len(kp) - 1 else np.full(len(kp) - 1, rv.get("width_m", 120.0)), dtype=np.float64)
+                clipped.append({**rv, "points_world_m": kp, "widths_m": kw})
+        rivers = clipped + rivers
+    return World960(
+        h960=h_final, sea_mask=sea_mask, lake_mask=lake_mask,
+        drain_log=drain_log, family=family, family_map=family_map, rivers_world_m=rivers,
+    )
+
+
+def build_multi_biome_world(
+    preset: str = "valdris_divide",
+    size: int = 160,
+    seed: int = 42,
+    custom_ridges: list[dict] | None = None,
+    custom_rivers: list[dict] | None = None,
+) -> World960:
+    """Synthesize a physically coupled multi-biome continent (153.6 km @ size=160) where spatially varying
+    rock erodibility, strata, glacial carving, and one continuous river system span multiple biomes seamlessly!
+
+    Available hero worlds (`MULTI_BIOME_PRESETS`):
+      - `valdris_divide`: Glacial Alpine Spine -> Red Sandstone Canyon Plateau -> Alluvial Plains -> Coastal Fjords
+      - `redstone_frontier`: Flat-Topped Table Mesas -> Moab Sandstone Pillars -> Dendritic Badlands -> Sand Sea
+      - `solaris_archipelago`: Volcanic Caldera Island + Tropical Karst Mogote Peninsula + Shallow Shelf Sea
+    """
+    if preset not in MULTI_BIOME_PRESETS:
+        raise ValueError(f"Unknown multi-biome preset {preset!r}; choose from {MULTI_BIOME_PRESETS}")
+    rng = np.random.default_rng(int(seed))
+    H = W = int(size)
+    Y, X = np.meshgrid(np.linspace(-1.0, 1.0, H), np.linspace(-1.0, 1.0, W), indexing="ij")
+    Xw = _domain_warp(X, amp_px=size * 0.08, period_px=size * 0.28, rng=rng)
+    Yw = _domain_warp(Y, amp_px=size * 0.08, period_px=size * 0.28, rng=rng)
+
+    def _fam_id(name: str) -> int:
+        return G.FAMILIES.index(G.norm_family(name))
+
+    if preset == "valdris_divide":
+        # Continuous E->W continental transect:
+        #   East (Xw > 0.34): Glacial Alpine Spine (up to ~3,100 m)
+        #   Center (-0.12 <= Xw <= 0.34): Uplifted Sandstone Caprock Canyon Plateau (~1,350 m)
+        #   West-Center (-0.54 <= Xw < -0.12): Broad Alluvial River Plains (~220-450 m)
+        #   Far West (Xw < -0.54): Glaciated Coastal Fjords plunging into Western Sea (h <= 0 m)
+        w_alp = 1.0 / (1.0 + np.exp(-9.0 * (Xw - 0.36)))
+        w_sea_coast = 1.0 / (1.0 + np.exp(9.5 * (Xw + 0.56)))
+        w_plat = (1.0 / (1.0 + np.exp(-9.0 * (Xw + 0.14)))) * (1.0 - w_alp)
+        w_plain = np.clip(1.0 - w_alp - w_plat - w_sea_coast, 0.0, 1.0)
+
+        ridged = _fbm((H, W), base_period=size * 0.20, octaves=4, persistence=0.52, rng=rng, ridged=True)
+        broad = _fbm((H, W), base_period=size * 0.38, octaves=3, persistence=0.45, rng=rng)
+        butte_tex = _fbm((H, W), base_period=size * 0.13, octaves=3, persistence=0.50, rng=rng, ridged=True)
+
+        # Continental grand river cutting straight from the Alpine Divide -> Sandstone Gorge -> Alluvial Plain -> Fjord!
+        river_y = 0.08 * np.sin(2.6 * Xw + 0.4) - 0.12 * Xw
+        grand_riv = np.exp(-(((Yw - river_y) / 0.075) ** 2))
+        trib_y = -0.45 + 0.42 * Xw + 0.08 * np.sin(3.4 * Xw)
+        trib_n = np.exp(-(((Yw - trib_y) / 0.060) ** 2)) * np.clip((Xw + 0.45) * 2.5, 0.0, 1.0)
+
+        # Glacial fjord troughs along western coast (aligned cleanly with grand river mouth!)
+        fj_mouth = np.exp(-(((Yw - river_y) / 0.085) ** 2)) * np.clip((-Xw - 0.36) / 0.32, 0.0, 1.0)
+        fj_north = np.exp(-(((Yw + 0.54 - 0.24 * Xw) / 0.075) ** 2)) * np.clip((-Xw - 0.42) / 0.30, 0.0, 1.0)
+        fj_south = np.exp(-(((Yw - 0.52 + 0.22 * Xw) / 0.075) ** 2)) * np.clip((-Xw - 0.42) / 0.30, 0.0, 1.0)
+        fj = np.maximum.reduce([fj_mouth, fj_north, fj_south])
+
+        # Continuous elevation field across all 4 zones
+        coast_line = -0.68 + 0.12 * np.sin(3.2 * Yw + 0.8)
+        inland = Xw - coast_line
+        h_sea = -3.0 - 210.0 * np.clip(-inland / 0.36, 0.0, 1.0) ** 0.90
+
+        h_alp = 680.0 + 2350.0 * (0.35 + 0.65 * ridged) + 180.0 * broad
+        h_plat = 1280.0 + 260.0 * (1.0 / (1.0 + np.exp(-8.0 * (butte_tex - 0.42)))) + 75.0 * broad
+        h_plain = 210.0 + 220.0 * np.clip((Xw + 0.58) / 0.55, 0.0, 1.0) + 65.0 * broad
+        h_fjord = 980.0 * np.clip(inland / 0.35, 0.0, 1.2) ** 0.72 * (0.45 + 0.75 * ridged) - 1080.0 * fj
+
+        # Normalize blend weights cleanly
+        w_sum = np.maximum(w_alp + w_plat + w_plain + w_sea_coast, 1e-6)
+        h_land = (w_alp * h_alp + w_plat * h_plat + w_plain * h_plain + w_sea_coast * h_fjord) / w_sum
+        # Pre-incise continuous continental grand river corridor (deeper canyon in plateau, gentle trough in plains!)
+        riv_depth = 680.0 * w_plat + 460.0 * w_alp + 95.0 * w_plain + 220.0 * w_sea_coast
+        h_land = h_land - riv_depth * np.maximum(grand_riv, 0.65 * trib_n)
+
+        h0 = np.where(inland < 0.0, h_sea, h_land)
+        ocean = h0 <= 0.0
+        uplift = np.where(
+            ocean, 0.0,
+            (32.0 * w_alp * (0.45 + 0.65 * ridged) + 9.0 * w_plat + 4.5 * w_plain + 18.0 * w_sea_coast * (0.5 + 0.5 * ridged)),
+        )
+        k_map = (0.115 * w_alp + 0.068 * w_plat + 0.135 * w_plain + 0.120 * w_sea_coast) / w_sum
+        strata_map = (0.08 * w_alp + 0.38 * w_plat + 0.04 * w_plain + 0.06 * w_sea_coast) / w_sum
+        talus_map = (0.40 * w_alp + 0.48 * w_plat + 0.16 * w_plain + 0.44 * w_sea_coast) / w_sum
+        glacial_map = 12.0 * w_alp + 15.0 * w_sea_coast
+
+        h0, uplift, artist_rivs = _apply_artist_guides(
+            h0, uplift, X, Y, size, rng, custom_ridges=custom_ridges, custom_rivers=custom_rivers,
+        )
+        ocean = h0 <= 0.0
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=k_map, m_sp=0.48, steps=40, dt=1.0,
+            strata_amp=strata_map, strata_period_m=220.0, talus_max_slope=talus_map,
+            diff_alpha=0.042, glacial_strength=glacial_map, rng=rng,
+        )
+        # Preserve flat sandstone caprock tops strictly on plateau rims
+        sl = _max_one_sided_slope(h, G.PLAN_DX)
+        cap_w = w_plat * (1.0 / (1.0 + np.exp((sl - 0.055) / 0.018)))
+        h = (1.0 - 0.60 * cap_w) * h + (0.60 * cap_w) * ndimage.gaussian_filter(h, sigma=1.0, mode="nearest")
+        ocean = h <= 0.0
+
+        # Per-cell biome family map (dominant weight at each cell)
+        stack = np.stack([w_alp, w_plat, w_plain, w_sea_coast], axis=0)
+        ids = np.array([_fam_id("glacial"), _fam_id("sandstone_pillars"), _fam_id("plains"), _fam_id("fjords")], dtype=np.int16)
+        fam_map = ids[np.argmax(stack, axis=0)]
+        return _finalize_world960(h, ocean, family="glacial", family_map=fam_map, extra_rivers=artist_rivs, min_acc_cells=14.0)
+
+    elif preset == "redstone_frontier":
+        # Arid Colorado/Painted-Desert epic (N -> S):
+        #   North (Yw < -0.28): Flat-topped Caprock Table Mesas (`table_mountains`)
+        #   Center (-0.28 <= Yw <= 0.30): Dissected Sandstone Pillars & Box Canyon River (`sandstone_pillars`)
+        #   South (Yw > 0.30): Retreating Badlands Scarp opening to Dune Erg (`badlands` / `sand_sea`)
+        w_tab = 1.0 / (1.0 + np.exp(9.5 * (Yw + 0.26)))
+        w_bad = 1.0 / (1.0 + np.exp(-9.0 * (Yw - 0.28)))
+        w_pil = np.clip(1.0 - w_tab - w_bad, 0.0, 1.0)
+        w_sum = np.maximum(w_tab + w_pil + w_bad, 1e-6)
+
+        broad = _fbm((H, W), base_period=size * 0.44, octaves=3, persistence=0.42, rng=rng)
+        massif = _domain_warp(
+            _fbm((H, W), base_period=size * 0.30, octaves=3, persistence=0.48, rng=rng)
+            + 0.30 * _fbm((H, W), base_period=size * 0.12, octaves=3, persistence=0.52, rng=rng, ridged=True),
+            amp_px=size * 0.07, period_px=size * 0.24, rng=rng,
+        )
+        mesa_step = 1.0 / (1.0 + np.exp(-10.0 * (massif - 0.05)))
+        spire_step = 1.0 / (1.0 + np.exp(-11.5 * (massif - 0.38)))
+        bad_rills = np.clip(_fbm((H, W), base_period=size * 0.12, octaves=3, persistence=0.54, rng=rng, ridged=True), 0.0, 1.0)
+
+        # Winding diagonal desert river draining SE -> SW from table mesas through pillar canyons into badlands!
+        rx = -0.28 * Yw + 0.26 * np.sin(3.4 * Yw + 0.65)
+        gorge = -620.0 * np.exp(-(((Xw - rx) / 0.082) ** 2))
+        trib = -360.0 * np.exp(-(((Yw + 0.06 - 0.52 * Xw) / 0.068) ** 2)) * np.clip((Xw - rx + 0.06) * 3.0, 0.0, 1.0)
+
+        h_tab = 1480.0 + 680.0 * mesa_step + 260.0 * spire_step + 65.0 * broad
+        h_pil = 1120.0 + 540.0 * mesa_step + 310.0 * spire_step + 55.0 * broad
+        h_bad = 540.0 + 340.0 * (1.0 / (1.0 + np.exp(7.5 * (Yw - 0.52)))) + 240.0 * bad_rills * np.exp(-(((Yw - 0.46) / 0.28) ** 2))
+
+        h0 = (w_tab * h_tab + w_pil * h_pil + w_bad * h_bad) / w_sum + 95.0 * Xw + np.minimum(gorge, trib) * (0.48 + 0.52 * (1.0 - 0.45 * w_bad))
+        ocean = np.zeros((H, W), dtype=np.bool_)
+        uplift = (5.0 * w_tab * mesa_step + 8.0 * w_pil * mesa_step + 11.0 * w_bad) + 2.0
+        k_map = (0.036 * w_tab + 0.058 * w_pil + 0.155 * w_bad) / w_sum
+        strata_map = (0.40 * w_tab + 0.36 * w_pil + 0.24 * w_bad) / w_sum
+        talus_map = (0.50 * w_tab + 0.48 * w_pil + 0.34 * w_bad) / w_sum
+
+        h0, uplift, artist_rivs = _apply_artist_guides(
+            h0, uplift, X, Y, size, rng, custom_ridges=custom_ridges, custom_rivers=custom_rivers,
+        )
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=k_map, m_sp=0.47, steps=30, dt=1.0,
+            strata_amp=strata_map, strata_period_m=185.0, talus_max_slope=talus_map,
+            diff_alpha=0.040, rng=rng,
+        )
+        sl = _max_one_sided_slope(h, G.PLAN_DX)
+        flat_w = (w_tab + 0.75 * w_pil) * (1.0 / (1.0 + np.exp((sl - 0.055) / 0.016)))
+        h = (1.0 - 0.65 * flat_w) * h + (0.65 * flat_w) * ndimage.gaussian_filter(h, sigma=1.0, mode="nearest")
+
+        stack = np.stack([w_tab, w_pil, w_bad], axis=0)
+        ids = np.array([_fam_id("table_mountains"), _fam_id("sandstone_pillars"), _fam_id("badlands")], dtype=np.int16)
+        fam_map = ids[np.argmax(stack, axis=0)]
+        return _finalize_world960(h, ocean, family="sandstone_pillars", family_map=fam_map, extra_rivers=artist_rivs, min_acc_cells=14.0)
+
+    else:  # solaris_archipelago
+        # Ocean archipelago combining a soaring volcanic caldera island (West) + tropical karst mogote peninsula (East)!
+        dx_v = (X + 0.34) * 1.55
+        dy_v = (Y + 0.06) * 1.55
+        rv = np.hypot(dx_v, dy_v)
+        th_v = np.arctan2(dy_v, dx_v)
+        az_mod = 1.0 + 0.09 * np.sin(5.0 * th_v + 0.6) + 0.06 * np.cos(9.0 * th_v - 1.2)
+        rv_w = _domain_warp(rv * az_mod, amp_px=size * 0.05, period_px=size * 0.22, rng=rng)
+        volc_cone = 2950.0 * np.exp(-((rv_w / 0.42) ** 1.38)) - 220.0
+        volc_ribs = 75.0 * np.exp(-(((rv_w - 0.22) / 0.16) ** 2)) * np.sin(7.0 * th_v + 0.3)
+
+        # East karst limestone island/peninsula with dramatic Guilin mogote towers over a flat turquoise polje coast
+        dx_k = (X - 0.42) * 1.32
+        dy_k = (Y - 0.04) * 1.18
+        rk = _domain_warp(np.hypot(dx_k, dy_k), amp_px=size * 0.08, period_px=size * 0.24, rng=rng)
+        karst_shelf = 260.0 * np.exp(-((rk / 0.58) ** 2.3)) - 135.0
+        cones_a = np.clip(_fbm((H, W), base_period=size * 0.105, octaves=4, persistence=0.56, rng=rng, ridged=True), 0.0, 1.0)
+        cones_b = np.clip(0.55 + 0.65 * _fbm((H, W), base_period=size * 0.22, octaves=3, persistence=0.48, rng=rng), 0.0, 1.3)
+        karst_land = np.clip((karst_shelf + 15.0) / 85.0, 0.0, 1.0)
+        mogote_relief = 1280.0 * (cones_a ** 1.30) * cones_b * karst_land
+        karst_h = karst_shelf + mogote_relief
+
+        ridged = _fbm((H, W), base_period=size * 0.20, octaves=4, persistence=0.50, rng=rng, ridged=True)
+        h_volc = volc_cone + volc_ribs + np.clip((volc_cone + 60.0) / 500.0, 0.0, 1.0) * 230.0 * (ridged - 0.3)
+        h0 = np.maximum(h_volc, karst_h)
+
+        w_volc = 1.0 / (1.0 + np.exp(-6.0 * (h_volc - karst_h) / 180.0))
+        w_karst = 1.0 - w_volc
+        ocean = h0 <= 0.0
+        uplift = np.where(ocean, 0.0, 22.0 * w_volc * np.exp(-((rv_w / 0.45) ** 2)) + 22.0 * w_karst * (cones_a ** 1.30) * karst_land)
+        k_map = 0.125 * w_volc + 0.025 * w_karst
+        talus_map = 0.38 * w_volc + 0.64 * w_karst
+
+        h0, uplift, artist_rivs = _apply_artist_guides(
+            h0, uplift, X, Y, size, rng, custom_ridges=custom_ridges, custom_rivers=custom_rivers,
+        )
+        ocean = h0 <= 0.0
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=k_map, m_sp=0.48, steps=32, dt=1.0,
+            talus_max_slope=talus_map, diff_alpha=0.028, rng=rng,
+        )
+        # Preserve intact summit caldera on the western volcano & crisp residual karst towers on the eastern island
+        cal_rim = 135.0 * np.exp(-(((rv - 0.088) / 0.030) ** 2)) * np.clip((h - 650.0) / 650.0, 0.0, 1.0) * w_volc
+        cal_bowl = 490.0 * np.exp(-((rv / 0.072) ** 2)) * np.clip((h - 650.0) / 650.0, 0.0, 1.0) * w_volc
+        h = h + cal_rim - cal_bowl + 0.42 * mogote_relief * w_karst * (~ocean)
+        ocean = h <= 0.0
+
+        fam_map = np.where(w_volc >= 0.5, _fam_id("volcanic_islands"), _fam_id("karst")).astype(np.int16)
+        return _finalize_world960(h, ocean, family="volcanic_islands", family_map=fam_map, extra_rivers=artist_rivs, min_acc_cells=12.0)
 
 
 def from_earth_region(lat: float, lon: float, family: str = "", size_960: int = 80,
@@ -727,7 +1226,7 @@ def build_g2_conditioning(world: World960, g2_scale: dict,
         lake_mask=lk_pad, keep_lake=has_lake,
     )
     sl = slice(G.PAD_MARGIN, G.PAD_MARGIN + G.WIN)
-    fam = G.norm_family(world.family)
+    fam = world.family_at_cell(cy, cx, half_win=28)
     fam_idx = G.FAMILIES.index(fam) if fam in G.FAMILIES else -1
     cv = G.build_cond_vec_np(
         fam_idx=fam_idx, family_keep=(fam_idx >= 0),
@@ -769,17 +1268,37 @@ def selftest():
         gy, gx = np.gradient(w.h960, G.PLAN_DX)
         sl_deg = np.degrees(np.arctan(np.hypot(gx, gy)))
         land = w.sea_mask < 0.5
+        n_riv = len(w.rivers_world_m or [])
         print(
-            f"OK {p:<16} fam={w.family:<17} | elev=[{w.h960.min():6.0f}, {w.h960.max():5.0f}] m "
+            f"OK {p:<19} fam={w.family:<17} | elev=[{w.h960.min():6.0f}, {w.h960.max():5.0f}] m "
             f"| slope p50={np.median(sl_deg[land]):4.2f} p95={np.percentile(sl_deg[land], 95):5.2f} deg "
-            f"| sea={100*w.sea_mask.mean():4.1f}% | {time.time()-t0:.2f}s"
+            f"| sea={100*w.sea_mask.mean():4.1f}% | rivers={n_riv:2d} | {time.time()-t0:.2f}s"
+        )
+    # Multi-biome worlds + artist custom ridge/river authoring
+    artist_ridge = [{"points_norm": np.array([[-0.2, -0.7], [0.1, -0.3], [0.4, 0.1]]), "height_m": 900.0, "width_norm": 0.12}]
+    artist_river = [{"points_norm": np.array([[0.7, -0.2], [0.1, 0.05], [-0.45, 0.12], [-0.85, 0.08]]), "depth_m": 280.0, "width_m": 160.0}]
+    for mp in MULTI_BIOME_PRESETS:
+        t0 = time.time()
+        w = build_multi_biome_world(
+            mp, size=128, seed=42,
+            custom_ridges=(artist_ridge if mp == "valdris_divide" else None),
+            custom_rivers=(artist_river if mp == "valdris_divide" else None),
+        )
+        assert w.family_map is not None and w.family_map.shape == (128, 128)
+        uniq_fams = [G.FAMILIES[i] for i in np.unique(w.family_map)]
+        csp, cv, sk_w, sc_w, c960_win = build_g2_conditioning(w, G.DEFAULT_SCALE_META, cy=64, cx=64)
+        assert csp.shape == (G.COND_SP_CH, G.WIN, G.WIN) and np.isfinite(csp).all()
+        assert w.rivers_world_m and len(w.rivers_world_m) >= 3
+        print(
+            f"OK MULTI {mp:<19} biomes={uniq_fams} | elev=[{w.h960.min():6.0f}, {w.h960.max():5.0f}] m "
+            f"| rivers={len(w.rivers_world_m):2d} | local_center_fam={w.family_at_cell(64, 64)} | {time.time()-t0:.2f}s"
         )
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--selftest", action="store_true")
-    ap.add_argument("--preset", choices=PRESETS, default="alpine_spine")
+    ap.add_argument("--preset", choices=PRESETS + MULTI_BIOME_PRESETS, default="alpine_spine")
     ap.add_argument("--size", type=int, default=160)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="")
@@ -787,7 +1306,10 @@ def main():
     if a.selftest:
         selftest()
         return
-    w = build_world(a.preset, size=a.size, seed=a.seed)
+    if a.preset in MULTI_BIOME_PRESETS:
+        w = build_multi_biome_world(a.preset, size=a.size, seed=a.seed)
+    else:
+        w = build_world(a.preset, size=a.size, seed=a.seed)
     if a.out:
         np.savez_compressed(a.out, h960=w.h960, sea_mask=w.sea_mask, lake_mask=w.lake_mask, drain_log=w.drain_log, family=w.family)
         print(f"Saved {a.out} ({w.h960.shape}, fam={w.family})")
