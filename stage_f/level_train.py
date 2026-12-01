@@ -522,9 +522,10 @@ def sit_exam(net, meta, dev, steps, tile=256, quick=False, amp=False, guide=1.0,
 
 
 def push_files(remote, files, sync=False):
-    """Upload files to rclone remote using snapshot copies (no race on ckpt.pt); logs failures."""
+    """Upload files to rclone remote or mounted directory using snapshot copies; logs failures."""
     if not remote:
         return
+    local_dir = Path(remote) if ":" not in str(remote) else None
     pairs = []
     for f in files:
         p = Path(f)
@@ -545,11 +546,21 @@ def push_files(remote, files, sync=False):
 
     def _run():
         with push_files._lock:
+            if local_dir is not None:
+                local_dir.mkdir(parents=True, exist_ok=True)
             for src, dst_name, cleanup in pairs:
-                r = subprocess.run(["rclone", "copyto", str(src), f"{remote.rstrip('/')}/{dst_name}"],
-                                   env=env, capture_output=True, text=True)
-                if r.returncode != 0:
-                    print(f"PUSH WARN {dst_name}: rc={r.returncode} {r.stderr.strip()[-200:]}", flush=True)
+                if local_dir is not None:
+                    try:
+                        tmp = local_dir / f".tmp.{dst_name}.{time.time_ns()}"
+                        shutil.copy2(src, tmp)
+                        os.replace(tmp, local_dir / dst_name)
+                    except Exception as exc:
+                        print(f"PUSH WARN {dst_name}: {exc}", flush=True)
+                else:
+                    r = subprocess.run(["rclone", "copyto", str(src), f"{remote.rstrip('/')}/{dst_name}"],
+                                       env=env, capture_output=True, text=True)
+                    if r.returncode != 0:
+                        print(f"PUSH WARN {dst_name}: rc={r.returncode} {r.stderr.strip()[-200:]}", flush=True)
                 if cleanup:
                     src.unlink(missing_ok=True)
 
@@ -563,6 +574,7 @@ def pull_resume_ckpt(remote, out_dir):
     """Compare local vs Drive ckpt.pt step; pull newer ckpt.pt + meta.json so VM rotation never loses progress."""
     if not remote:
         return
+    local_dir = Path(remote) if ":" not in str(remote) else None
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     ck = out_p / "ckpt.pt"
@@ -570,19 +582,33 @@ def pull_resume_ckpt(remote, out_dir):
     env = os.environ.copy()
     if "RCLONE_CONFIG" not in env and Path("/content/.rclone.conf").is_file():
         env["RCLONE_CONFIG"] = "/content/.rclone.conf"
-    r = subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/ckpt.pt", str(drv)],
-                       env=env, capture_output=True, text=True)
+    if local_dir is not None:
+        src_ck = local_dir / "ckpt.pt"
+        if src_ck.is_file():
+            shutil.copy2(src_ck, drv)
+            rc = 0
+        else:
+            rc = 1
+    else:
+        r = subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/ckpt.pt", str(drv)],
+                           env=env, capture_output=True, text=True)
+        rc = r.returncode
     def _ckpt_step(p):
         try:
             return int(torch.load(p, map_location="cpu", weights_only=False)["step"]) if p.exists() else -1
         except Exception:
             return -1
     sp, sd = _ckpt_step(ck), _ckpt_step(drv)
-    print(json.dumps({"ckpt_sync": {"local": sp, "drive": sd, "rclone_rc": r.returncode}}), flush=True)
+    print(json.dumps({"ckpt_sync": {"local": sp, "drive": sd, "rclone_rc": rc}}), flush=True)
     if sd > sp:
         os.replace(drv, ck)
-        subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/meta.json", str(out_p / "meta.json")],
-                       env=env, capture_output=True, text=True)
+        if local_dir is not None:
+            src_meta = local_dir / "meta.json"
+            if src_meta.is_file():
+                shutil.copy2(src_meta, out_p / "meta.json")
+        else:
+            subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/meta.json", str(out_p / "meta.json")],
+                           env=env, capture_output=True, text=True)
     else:
         drv.unlink(missing_ok=True)
 

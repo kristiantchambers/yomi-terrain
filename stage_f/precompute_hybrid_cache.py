@@ -10,6 +10,7 @@ quantized river distance fields (`acc >= 80` dense & `acc >= 180` main trunks) o
 from __future__ import annotations
 
 import argparse
+import functools
 import glob
 import hashlib
 import json
@@ -28,13 +29,13 @@ import hygiene as HYG  # noqa: E402
 import lv30_inputs as I  # noqa: E402
 
 
-def _process_shard(shard_str: str) -> dict:
+def _process_shard(shard_str: str, force: bool = False) -> dict:
     t0 = time.time()
     d = Path(shard_str)
     meta = json.loads((d / "meta.json").read_text())
     N = len(meta)
     ph_p, rd_p = d / "phys_res.npy", d / "riv_dist.npy"
-    if ph_p.exists() and rd_p.exists():
+    if not force and ph_p.exists() and rd_p.exists():
         try:
             if len(np.load(ph_p, mmap_mode="r")) == N and len(np.load(rd_p, mmap_mode="r")) == N:
                 return {"shard": d.name, "windows": N, "status": "cached", "sec": 0.0}
@@ -72,6 +73,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--packs", required=True, help="Glob pattern matching lv30-* shard directories")
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--force", action="store_true", help="Recompute caches even if phys_res.npy and riv_dist.npy already exist")
     a = ap.parse_args()
 
     dirs = sorted(
@@ -85,11 +87,12 @@ def main():
     HH.warmup_jit()
     t0 = time.time()
     n_comp, n_skip, tot_w = 0, 0, 0
+    fn = functools.partial(_process_shard, force=bool(a.force))
     if a.workers <= 1 or len(dirs) == 1:
-        res = [_process_shard(d) for d in dirs]
+        res = [fn(d) for d in dirs]
     else:
         with ProcessPoolExecutor(max_workers=int(a.workers)) as ex:
-            res = list(ex.map(_process_shard, dirs))
+            res = list(ex.map(fn, dirs))
     for r in res:
         tot_w += r["windows"]
         if r["status"] == "computed":
