@@ -1219,6 +1219,7 @@ MULTI_BIOME_PRESETS = (
     "valdris_divide",
     "redstone_frontier",
     "solaris_archipelago",
+    "yomi_prime",
 )
 
 
@@ -1898,7 +1899,7 @@ def build_multi_biome_world(
         fam_map = ids[np.argmax(stack, axis=0)]
         return _finalize_world960(h, ocean, family="sandstone_pillars", family_map=fam_map, extra_rivers=artist_rivs, min_acc_cells=14.0)
 
-    else:  # solaris_archipelago
+    elif preset == "solaris_archipelago":
         # Ocean archipelago combining a soaring volcanic caldera island (West) + tropical karst mogote peninsula (East)!
         dx_v = (X + 0.34) * 1.55
         dy_v = (Y + 0.06) * 1.55
@@ -1954,6 +1955,145 @@ def build_multi_biome_world(
 
         fam_map = np.where(w_volc >= 0.5, _fam_id("volcanic_islands"), _fam_id("karst")).astype(np.int16)
         return _finalize_world960(h, ocean, family="volcanic_islands", family_map=fam_map, extra_rivers=artist_rivs, min_acc_cells=12.0)
+
+    else:  # yomi_prime
+        # ONE cohesive 153.6 km multi-province geological super-world uniting ALL 4 iconic Earth systems:
+        #   - NW Coastal Fjords (`fjords`): branching drowned glacial fjords with sheer crystalline sea-cave headlands
+        #   - NE Chinese Karst (`karst`): Guilin/Wulong limestone mogote spires, incised karst gorge, aquifers & caves
+        #   - SE/S Utah Sandstone Plateau (`sandstone_pillars`): stratified Wingate canyon, mesas, pillars & natural arches
+        #   - SW Offshore Volcanic Island Arc (`volcanic_islands`): stratovolcano summit caldera, radial flanks & lava tubes
+        # Connected by ONE continuous continental river system draining SE Utah Canyon + NE Karst Gorge -> NW Fjord Sea!
+
+        # 1) Mainland coastline SDF (open sea on West & wide SW strait framing the offshore volcanic caldera island!)
+        border_taper_n = np.clip((-Y - 0.66) / 0.34, 0.0, 1.0) ** 2
+        sw_bay = 0.66 * (1.0 / (1.0 + np.exp(-8.5 * (Yw - 0.12))))
+        coast_x = -0.60 + sw_bay + 0.06 * np.sin(3.2 * Yw + 0.4) - 0.36 * border_taper_n
+        inland_raw = Xw - coast_x
+
+        # Grand continental canyon river draining SE -> NW straight into the main NW glacial fjord!
+        grand_y = 0.56 * Xw + 0.09 * np.sin(3.6 * Xw - 0.3) - 0.02
+        grand_riv = np.exp(-(((Yw - grand_y) / 0.066) ** 2)) * np.clip((Xw + 0.65) * 2.5, 0.0, 1.0)
+        # NE Chinese Karst gorge tributary flowing NE -> central confluence!
+        karst_riv_y = -0.50 - 0.34 * (Xw - 0.48) + 0.07 * np.sin(4.4 * Xw)
+        karst_riv = np.exp(-(((Yw - karst_riv_y) / 0.058) ** 2)) * np.clip((Xw + 0.16) * 3.0, 0.0, 1.0) * np.clip((0.16 - Yw) * 3.0, 0.0, 1.0)
+
+        # Deep branching NW drowned glacial fjords anchored cleanly to Western Sea (zero border ponds!)
+        in_nw = (1.0 / (1.0 + np.exp(8.5 * (Yw - 0.10)))) * (1.0 - border_taper_n)
+        fj_main = 0.54 * np.exp(-(((Yw - grand_y) / 0.044) ** 2)) * np.clip((0.64 - inland_raw) / 0.32, 0.0, 1.0) * in_nw
+        fj_n1 = 0.46 * np.exp(-(((Yw + 0.44 - 0.24 * (Xw + 0.48)) / 0.038) ** 2)) * np.clip((0.58 - inland_raw) / 0.28, 0.0, 1.0) * in_nw
+        fj_n2 = 0.42 * np.exp(-(((Yw + 0.64 - 0.16 * (Xw + 0.46)) / 0.036) ** 2)) * np.clip((0.52 - inland_raw) / 0.26, 0.0, 1.0) * in_nw
+        fj_arm = 0.38 * np.exp(-((((Yw - grand_y) + 0.54 * (Xw + 0.36)) / 0.034) ** 2)) * np.clip((0.50 - inland_raw) / 0.26, 0.0, 1.0) * in_nw
+        mainland_sdf = ndimage.gaussian_filter(inland_raw - np.maximum.reduce([fj_main, fj_n1, fj_n2, fj_arm]), sigma=0.80, mode="nearest")
+        # Guarantee zero detached top-edge ocean ovals
+        mainland_sdf = np.where((Y < -0.78) & (X > -0.82), np.maximum(mainland_sdf, 0.08), mainland_sdf)
+
+        # 2) Smooth mainland province weights (NW Fjords, NE Chinese Karst, SE/S Utah Sandstone Plateau)
+        w_nw_mask = (1.0 / (1.0 + np.exp(8.5 * (Xw + 0.04)))) * (1.0 / (1.0 + np.exp(8.0 * (Yw - 0.14))))
+        w_karst_m = (1.0 / (1.0 + np.exp(-8.5 * (Xw + 0.04)))) * (1.0 / (1.0 + np.exp(8.5 * (Yw - 0.04))))
+        w_utah_m = (1.0 / (1.0 + np.exp(-8.0 * (Xw + 0.06)))) * (1.0 / (1.0 + np.exp(-8.5 * (Yw - 0.04))))
+        w_m_sum = np.maximum(w_nw_mask + w_karst_m + w_utah_m, 1e-6)
+        w_fjord = w_nw_mask / w_m_sum
+        w_karst = w_karst_m / w_m_sum
+        w_utah = w_utah_m / w_m_sum
+
+        # 3) Province geomorphology fields
+        ridged = _ridged_multifractal((H, W), base_period=size * 0.19, octaves=4, persistence=0.54, rng=rng)
+        broad = _fbm((H, W), base_period=size * 0.38, octaves=3, persistence=0.44, rng=rng)
+        # Chinese Karst (Guilin / Wulong towering mogote cones + polje valleys)
+        cones_a = np.clip(_fbm((H, W), base_period=size * 0.064, octaves=4, persistence=0.58, rng=rng, ridged=True), 0.0, 1.0)
+        cones_b = np.clip(0.55 + 0.65 * _fbm((H, W), base_period=size * 0.20, octaves=3, persistence=0.48, rng=rng), 0.0, 1.3)
+        mogote_relief = 1480.0 * (cones_a ** 1.48) * cones_b
+        # Utah Sandstone Pillars & Mesas (flat caprock benches + sharp fracture-dissected fins/pillars)
+        massif_u = _domain_warp(
+            _fbm((H, W), base_period=size * 0.28, octaves=3, persistence=0.48, rng=rng)
+            + 0.36 * _fbm((H, W), base_period=size * 0.10, octaves=3, persistence=0.54, rng=rng, ridged=True),
+            amp_px=size * 0.06, period_px=size * 0.22, rng=rng,
+        )
+        mesa_step = 1.0 / (1.0 + np.exp(-10.0 * (massif_u - 0.04)))
+        pillar_step = 1.0 / (1.0 + np.exp(-11.5 * (massif_u - 0.36)))
+
+        pos_sdf = np.maximum(mainland_sdf, 0.0)
+        # Steep coastal headland ramp (rises sharply out of fjord water -> real sheer cliffs for C++17 sea caves!)
+        coast_ramp = 1.0 - np.exp(-pos_sdf / 0.055)
+        h_sea_m = -6.0 - 210.0 * (np.clip(-mainland_sdf / 0.36, 0.0, 1.0) ** 0.85)
+
+        h_fjord = 28.0 + 1320.0 * ((1.0 - np.exp(-pos_sdf / 0.11)) + 0.18 * pos_sdf) * (0.42 + 0.82 * ridged)
+        h_karst = 360.0 + mogote_relief + 70.0 * broad
+        h_utah = 1180.0 + 520.0 * mesa_step + 290.0 * pillar_step + 55.0 * broad
+
+        h_main_land = (w_fjord * h_fjord + w_karst * h_karst + w_utah * h_utah) * (0.08 + 0.92 * coast_ramp)
+        # Incise continuous grand river canyon & karst gorge smoothly toward the NW fjord sea
+        riv_cut = (640.0 * w_utah + 340.0 * w_karst + 170.0 * w_fjord) * grand_riv + (390.0 * w_karst + 240.0 * w_utah) * karst_riv
+        h_main_land = np.maximum(h_main_land - riv_cut, 10.0)
+        h_main = np.where(mainland_sdf <= 0.0, h_sea_m, h_main_land)
+
+        # 4) SW Offshore Volcanic Caldera Island (freestanding island surrounded 360 deg by strait & open SW sea!)
+        dx_v = (X + 0.54) * 2.40
+        dy_v = (Y - 0.52) * 2.40
+        rv = np.hypot(dx_v, dy_v)
+        th_v = np.arctan2(dy_v, dx_v)
+        az_v = 1.0 + 0.08 * np.sin(5.0 * th_v + 0.5) + 0.05 * np.cos(9.0 * th_v - 1.1)
+        rv_w = _domain_warp(rv * az_v, amp_px=size * 0.032, period_px=size * 0.22, rng=rng)
+        volc_cone = 2950.0 * np.exp(-((rv_w / 0.40) ** 1.50)) - 280.0
+        volc_ribs = 72.0 * np.exp(-(((rv_w - 0.21) / 0.15) ** 2)) * np.sin(7.0 * th_v + 0.4)
+        h_volc = volc_cone + volc_ribs + np.clip((volc_cone + 40.0) / 500.0, 0.0, 1.0) * 200.0 * (ridged - 0.3)
+
+        h0 = np.maximum(h_main, h_volc)
+        w_volc = 1.0 / (1.0 + np.exp(-6.0 * (h_volc - h_main) / 120.0))
+        w_m_keep = 1.0 - w_volc
+        wf = w_fjord * w_m_keep
+        wk = w_karst * w_m_keep
+        wu = w_utah * w_m_keep
+
+        h0, ocean = _clean_ocean_mask(h0)
+        in_riv = np.clip(np.maximum(grand_riv, karst_riv), 0.0, 1.0)
+        uplift = np.where(
+            ocean, 0.0,
+            24.0 * wf * (0.42 + 0.70 * ridged)
+            + 22.0 * wk * (cones_a ** 1.45) * (1.0 - 0.70 * in_riv)
+            + (9.5 * wu * (0.35 + 0.65 * mesa_step)) * (1.0 - 0.75 * in_riv)
+            + 22.0 * w_volc * np.exp(-((rv_w / 0.44) ** 2)),
+        )
+        k_map = 0.115 * wf + 0.028 * wk + 0.055 * wu + 0.125 * w_volc
+        strata_map = 0.06 * wf + 0.14 * wk + 0.42 * wu + 0.05 * w_volc
+        talus_map = 0.48 * wf + 0.64 * wk + 0.50 * wu + 0.38 * w_volc
+        glacial_map = 14.0 * wf
+        cirque_map = 8.0 * wf
+
+        h0, uplift, artist_rivs = _apply_artist_guides(
+            h0, uplift, X, Y, size, rng, custom_ridges=custom_ridges, custom_rivers=custom_rivers,
+        )
+        h0, ocean = _clean_ocean_mask(h0)
+        h = _erode_braun_willett(
+            h0, uplift, ocean, k_base=k_map, m_sp=0.48, steps=34, dt=1.0,
+            strata_amp=strata_map, strata_period_m=220.0, talus_max_slope=talus_map,
+            diff_alpha=0.030, glacial_strength=glacial_map, cirque_strength=cirque_map, rng=rng,
+        )
+        # Crisp Utah caprock scarps + flat mesas
+        _, _, _, acc_yp, _ = _d8_route_and_fill(h, ocean)
+        val_prot = np.clip((4.5 - acc_yp.reshape(H, W)) / 2.5, 0.0, 1.0)
+        h = _eikonal_scarp_960(h, mask=wu, strata_period_m=260.0, steps=4, rate=0.16, valley_protect=val_prot)
+        sl = _max_one_sided_slope(h, G.PLAN_DX)
+        cap_w = wu * val_prot * (1.0 / (1.0 + np.exp((sl - 0.055) / 0.016)))
+        h = (1.0 - 0.50 * cap_w) * h + (0.50 * cap_w) * ndimage.gaussian_filter(h, sigma=0.85, mode="nearest")
+
+        # Preserve crisp SW volcanic caldera rim + towering NE Chinese Karst mogotes
+        pk_y, pk_x = np.unravel_index(int(np.argmax(np.where(w_volc > 0.5, h, -1e9))), (H, W))
+        r_pk = np.hypot((X - X[pk_y, pk_x]) * 2.05, (Y - Y[pk_y, pk_x]) * 2.05)
+        h_pk = float(h[pk_y, pk_x])
+        cal_gate = np.clip((h - 500.0) / 500.0, 0.0, 1.0) * w_volc
+        rim_z = h_pk - 240.0
+        trunc_w = np.exp(-((r_pk / 0.185) ** 4)) * cal_gate
+        h = (1.0 - trunc_w) * h + trunc_w * np.minimum(h, rim_z)
+        cal_rim = 230.0 * np.exp(-(((r_pk - 0.172) / 0.034) ** 2)) * cal_gate
+        cal_bowl = 580.0 * np.exp(-((r_pk / 0.125) ** 2.4)) * cal_gate
+        h = h + cal_rim - cal_bowl + 0.48 * mogote_relief * wk * (1.0 - 0.85 * in_riv) * (~ocean)
+        h, ocean = _clean_ocean_mask(h)
+
+        stack = np.stack([wf, wk, wu, w_volc], axis=0)
+        ids = np.array([_fam_id("fjords"), _fam_id("karst"), _fam_id("sandstone_pillars"), _fam_id("volcanic_islands")], dtype=np.int16)
+        fam_map = ids[np.argmax(stack, axis=0)]
+        return _finalize_world960(h, ocean, family="sandstone_pillars", family_map=fam_map, extra_rivers=artist_rivs, min_acc_cells=12.0)
 
 
 def from_earth_region(lat: float, lon: float, family: str = "", size_960: int = 80,

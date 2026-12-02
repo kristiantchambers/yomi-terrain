@@ -50,9 +50,12 @@ from volumetric.caves.engine import (  # noqa: E402
     ROCK_CRYSTALLINE,
     ROCK_LIMESTONE,
     ROCK_SAND,
+    ROCK_SANDSTONE,
     ROCK_VOLCANIC,
     CaveTile,
     CliffAlcove,
+    CliffOverhangSpec,
+    NaturalArch,
     alcove_void_field,
     generate_breakdown_boulders_ply,
 )
@@ -145,8 +148,8 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 
 # ---- Blender Cycles Metal Runner (with 1-Retry Shader-Cache Guard & Fast Auto-Metering) ----
 
-def _run_blender_guarded(job: dict, json_path: Path, retries: int = 2) -> float:
-    """Invoke `volumetric/caves/render_blender.py` on Cycles Metal GPU with 1-retry guard for transient rc=-6."""
+def _run_blender_guarded(job: dict, json_path: Path, retries: int = 5) -> float:
+    """Invoke `volumetric/caves/render_blender.py` on Cycles Metal GPU with retry guard for transient rc=-6."""
     json_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.write_text(json.dumps(job, indent=2) + "\n")
     for attempt in range(retries):
@@ -158,8 +161,9 @@ def _run_blender_guarded(job: dict, json_path: Path, retries: int = 2) -> float:
         dt = time.perf_counter() - t0
         if r.returncode == 0:
             return dt
-        if attempt + 1 < retries and r.returncode == -6:
-            print(f"  [blender] transient Metal shader-cache rc=-6 on {json_path.name}; retrying (1/1)...", flush=True)
+        if attempt + 1 < retries and r.returncode in (-5, -6, -11):
+            print(f"  [blender] transient Metal shader-cache rc={r.returncode} on {json_path.name}; retrying ({attempt + 1}/{retries - 1})...", flush=True)
+            time.sleep(0.75)
             continue
         print(r.stdout[-1500:], flush=True)
         print(r.stderr[-1500:], flush=True)
@@ -183,7 +187,7 @@ def run_cycles_metered(
         pjob["max_subdivisions"] = 5
         probe_png = json_path.with_suffix(".probe.png")
         pjob["out"] = str(probe_png)
-        _run_blender_guarded(pjob, json_path.with_suffix(".probe.json"), retries=2)
+        _run_blender_guarded(pjob, json_path.with_suffix(".probe.json"), retries=5)
         arr = np.asarray(Image.open(probe_png).convert("RGB"), dtype=np.float32) / 255.0
         # Meter primarily on the terrain/rock/water lower 72% so bright Nishita sky never underexposes cliffs!
         arr_land = arr[int(0.28 * arr.shape[0]):, :, :]
@@ -196,7 +200,7 @@ def run_cycles_metered(
         exp_new = float(np.clip(exp_old + math.log2(max(meter_target, 0.03) / max(p75, 0.008)), -3.5, 5.5))
         job["exposure"] = exp_new
         print(f"  [cycles-meter] p75={p75:.3f} -> exposure {exp_old:+.2f} -> {exp_new:+.2f}", flush=True)
-    dt = _run_blender_guarded(job, json_path, retries=2)
+    dt = _run_blender_guarded(job, json_path, retries=5)
     return Path(job["out"]), dt
 
 
@@ -214,6 +218,14 @@ class VolumetricAttachment:
     sea_level: float
     cave_tile: CaveTile
     alcoves: list[CliffAlcove]
+    overhang_spec: CliffOverhangSpec | None
+    arches: list[NaturalArch]
+    carve_outcrop_m: float
+    water_table: np.ndarray | None
+    sinks_world: np.ndarray        # (M, 5) [x_east, y_up, z_north, km2, kind]
+    springs_world: np.ndarray      # (M, 5) [x_east, y_up, z_north, active_today, discharge_m3s]
+    apply_karst_seating: bool
+    carve_springs_sinks: bool
     openings_world: np.ndarray     # (M, 4) [x_east, y_up, z_north, width]
     halls_world: list[dict]
     segments_world: np.ndarray     # (M, 14) Blender Z-up segments
@@ -233,22 +245,31 @@ class VolumetricAttachment:
 
     def summary(self) -> dict:
         st = self.cave_tile.stats
+        n_active_sp = int((self.springs_world[:, 3] > 0.5).sum()) if len(self.springs_world) else 0
+        wt_rng = [round(float(self.water_table.min()), 1), round(float(self.water_table.max()), 1)] if self.water_table is not None else None
         return {
             "center_m": [round(self.cx_m, 1), round(self.cy_m, 1)],
             "span_m": round(self.span_m, 1),
             "family": self.family,
             "rock_id": self.rock_id,
             "coast_rock_id": self.coast_rock_id,
+            "overhang_style": (self.overhang_spec.style if self.overhang_spec is not None else None),
+            "carve_outcrop_m": round(float(self.carve_outcrop_m), 2),
             "hero_feature": self.hero_feature,
             "hero_anchor_world": [round(v, 1) for v in self.hero_anchor_world],
             "passages_km": round(st.passages_km, 2),
             "segments": int(len(self.segments_world)),
             "halls": int(len(self.halls_world)),
             "tallest_hall_m": round(st.tallest_hall_m, 1),
+            "sinks": int(len(self.sinks_world)),
+            "springs": int(len(self.springs_world)),
+            "active_springs": n_active_sp,
+            "water_table_m": wt_rng,
             "mouths": int(len(self.openings_world)),
             "lava_tubes": int(st.lava_tubes),
             "sea_caves": int(st.sea_caves),
-            "arches": int(st.arches),
+            "sea_arches": int(st.arches),
+            "natural_arches": int(len(self.arches)),
             "alcoves": int(len(self.alcoves)),
             "grow_s": round(st.seconds, 2),
         }
@@ -265,11 +286,15 @@ class VolumetricAttachment:
         taubin_iters: int = 4,
         surface_attrs: bool = True,
         include_alcoves: bool = True,
+        include_overhangs: bool = True,
+        include_arches: bool = True,
+        carve_outcrop_m: float | None = None,
         alcoves_override: list[CliffAlcove] | None = None,
+        arches_override: list[NaturalArch] | None = None,
         return_sdf: bool = False,
     ) -> dict:
-        """Stream fine `1.875 m` / `0.469 m` ANE terrain over `box_world`, fuse with live C++ caves & cliff alcoves,
-        and export ONE single verified watertight `.glb` (+ optional Z-up `.ply` & rock structure `.npz`)."""
+        """Stream fine `1.875 m` / `0.469 m` ANE terrain over `box_world`, fuse with live C++17 caves, karst seating,
+        springs/swallets, C++17 `carve_native` CarveRock cliff outcrops, overhangs & cliff alcoves, and export watertight `.glb`."""
         import trimesh
 
         x0, y0, z0, x1, y1, z1 = [float(v) for v in box_world]
@@ -288,6 +313,11 @@ class VolumetricAttachment:
         dt_fine_s = time.perf_counter() - t_q
 
         alcs = alcoves_override if alcoves_override is not None else (self.alcoves if include_alcoves else None)
+        ovh = self.overhang_spec if include_overhangs else None
+        archs = arches_override if arches_override is not None else (self.arches if include_arches else None)
+        outcrop_val = float(self.carve_outcrop_m if carve_outcrop_m is None else carve_outcrop_m)
+        if not include_overhangs and carve_outcrop_m is None:
+            outcrop_val = 0.0
         out_glb_p = Path(out_glb)
         out_glb_p.parent.mkdir(parents=True, exist_ok=True)
 
@@ -297,6 +327,11 @@ class VolumetricAttachment:
             step_m=float(step_m),
             mode="carved",
             alcoves=alcs,
+            overhang_spec=ovh,
+            arches=archs,
+            carve_outcrop_m=outcrop_val,
+            apply_karst_seating=bool(self.apply_karst_seating),
+            carve_springs_sinks=bool(self.carve_springs_sinks),
             fine_heightfield=(H_fine, float(fine_dx_m), qx0, qz0),
             export_ply=export_ply,
             split_surface_ply=split_surface_ply,
@@ -504,7 +539,9 @@ class UnifiedWorld:
         fam = str(family).strip().lower()
         has_coast = (h_min < -1.0) and (h_max > 8.0) and (fam != "sand_sea")
         if fam in _SANDSTONE_FAMILIES:
-            return (ROCK_LIMESTONE, ROCK_LIMESTONE if has_coast else -1, 0.0 if has_coast else float("nan"), True)
+            # Sandstone canyons/mesas get perched-aquifer undercut alcoves, continuous 3D strata overhangs & arches
+            # (strictly distinct from soluble carbonate karst — no stray limestone sinkholes in sandstone aprons!)
+            return (ROCK_SANDSTONE, ROCK_SANDSTONE if has_coast else -1, 0.0 if has_coast else float("nan"), True)
         if fam in _KARST_FAMILIES:
             return (ROCK_LIMESTONE, ROCK_LIMESTONE if has_coast else -1, 0.0 if has_coast else float("nan"), True)
         if fam in _VOLCANIC_FAMILIES:
@@ -571,6 +608,37 @@ class UnifiedWorld:
         opns = tile.openings(world_frame=True)
         halls = tile.halls(world_frame=True)
         segs = tile.segments(world_frame=True)
+        wt = tile.water_table()
+        sinks_w = tile.sinks(world_frame=True)
+        springs_w = tile.springs(world_frame=True)
+
+        # Lithology-matched C++17 `carve_native` CarveRock cliff-band outcrops + specialized overhangs
+        fam_l = str(fam).strip().lower()
+        overhang_spec: CliffOverhangSpec | None = None
+        carve_outcrop_m = 0.0
+        if fam_l in _SANDSTONE_FAMILIES:
+            overhang_spec = CliffOverhangSpec(style="sedimentary", max_recess_m=3.2, min_slope_deg=44.0, min_drop_m=22.0, bed_spacing_m=20.0, seed=alc_seed + 13)
+            carve_outcrop_m = 1.6
+        elif fam_l in _KARST_FAMILIES:
+            overhang_spec = CliffOverhangSpec(style="sedimentary", max_recess_m=3.8, min_slope_deg=44.0, min_drop_m=20.0, bed_spacing_m=18.0, seed=alc_seed + 17)
+            carve_outcrop_m = 1.4
+        elif fam_l in _VOLCANIC_FAMILIES:
+            overhang_spec = CliffOverhangSpec(style="columnar_basalt", max_recess_m=4.0, min_slope_deg=40.0, min_drop_m=18.0, bed_spacing_m=24.0, seed=alc_seed + 19)
+            carve_outcrop_m = 0.85
+        elif fam_l in _COASTAL_CLIFF_FAMILIES and math.isfinite(sea_level):
+            overhang_spec = CliffOverhangSpec(style="coastal_notch", max_recess_m=5.8, min_slope_deg=34.0, min_drop_m=12.0, sea_level=float(sea_level), seed=alc_seed + 23)
+            carve_outcrop_m = 0.85
+        elif fam_l != "sand_sea":
+            overhang_spec = CliffOverhangSpec(style="sedimentary", max_recess_m=3.6, min_slope_deg=46.0, min_drop_m=22.0, bed_spacing_m=22.0, seed=alc_seed + 29)
+            carve_outcrop_m = 1.1
+
+        arches: list[NaturalArch] = []
+        if fam_l in _SANDSTONE_FAMILIES:
+            arches = tile.detect_natural_arches(max_arches=2, min_ridge_prom_m=24.0, neck_dist_m=28.0, style="sandstone", seed=alc_seed + 41)
+        elif fam_l in _KARST_FAMILIES:
+            arches = tile.detect_natural_arches(max_arches=2, min_ridge_prom_m=24.0, neck_dist_m=28.0, style="karst", seed=alc_seed + 41)
+
+        is_karst_active = (fam_l in _KARST_FAMILIES) and (rock_id == ROCK_LIMESTONE) and (wt is not None)
 
         # Rank & select the grandest biome-appropriate hero feature
         hero_alcove: CliffAlcove | None = None
@@ -624,6 +692,14 @@ class UnifiedWorld:
             sea_level=sea_level,
             cave_tile=tile,
             alcoves=alcoves,
+            overhang_spec=overhang_spec,
+            arches=arches,
+            carve_outcrop_m=carve_outcrop_m,
+            water_table=wt,
+            sinks_world=sinks_w,
+            springs_world=springs_w,
+            apply_karst_seating=is_karst_active,
+            carve_springs_sinks=(fam_l in _KARST_FAMILIES and is_karst_active),
             openings_world=opns,
             halls_world=halls,
             segments_world=segs,
@@ -1166,12 +1242,10 @@ def build_hero_showcase(
         rock_local = out_dir / "unified_hero_rock_local.npz"
         np.savez_compressed(rock_local, **rz)
 
-        # 1.44 km x 1.44 km streamed surrounding 1.875 m ANE canyon vista + physics-driven Moab PBR map!
-        from stage_f.vista_render import bake_geological_pbr
+        # 1.44 km x 1.44 km streamed surrounding 1.875 m ANE canyon vista (pure untextured clay!)
         H_bg, bg_x0, bg_y0 = uw.query_centered(1.875, cx, cz, 768, 768)
         bg_npz = out_dir / "unified_hero_bg1875.npz"
         np.savez_compressed(bg_npz, H=H_bg.astype(np.float32))
-        bg_alb, bg_rgh = bake_geological_pbr(H_bg, 1.875, bg_x0, bg_y0, "moab_canyon", out_dir, "unified_hero_bg", seed=seed)
         bg_ox, bg_oy = float(bg_x0 - cx), float(bg_y0 - cz)
         bg_span = 768 * 1.875
 
@@ -1203,9 +1277,9 @@ def build_hero_showcase(
         sun_pos_loc = (np.array([0.0, 0.0, cy + 12.0]) + sun_dir * 800.0).tolist()
 
         cycles_png = out_dir / "unified_hero_3d_cycles.png"
-        meshes = [{"path": str(ply_local), "displace": True, "pixel": 1.15, "smooth": True}]
+        meshes = [{"path": str(ply_local), "material": "clay", "smooth": True}]
         if boulders_local is not None:
-            meshes.append({"path": str(boulders_local), "material": "limestone", "smooth": True})
+            meshes.append({"path": str(boulders_local), "material": "clay", "smooth": True, "smooth_angle": 32.0})
 
         job = {
             "resolution": [1280, 800],
@@ -1216,7 +1290,6 @@ def build_hero_showcase(
             "look": "AgX - Medium High Contrast",
             "exposure": -1.3,
             "out": str(cycles_png),
-            "rock": str(rock_local),
             "world": {
                 "type": "sky",
                 "strength": 0.16,
@@ -1236,7 +1309,7 @@ def build_hero_showcase(
                     "look_at": [0.0, 0.0, cy + 10.0],
                     "energy": 8.4,
                     "angle_deg": 0.55,
-                    "color": [1.0, 0.88, 0.70],
+                    "color": [1.0, 0.94, 0.86],
                 },
             ],
             "heightfield": {
@@ -1247,23 +1320,11 @@ def build_hero_showcase(
                 "region": [bg_ox + 6.0, bg_oy + 6.0, bg_ox + bg_span - 6.0, bg_oy + bg_span - 6.0],
                 "hole": [float(bx0 - cx + 4.0), float(bz0 - cz + 4.0), float(bx1 - cx - 4.0), float(bz1 - cz - 4.0)],
                 "z_offset": -0.6,
-                "material": "terrain_pbr",
+                "material": "clay",
             },
             "planes": water_planes,
             "material_params": {
-                "terrain_pbr": {
-                    "albedo_path": str(bg_alb),
-                    "roughness_path": str(bg_rgh),
-                    "grain_scale": 0.55,
-                    "grain_albedo": 0.45,
-                    "bump_scale": 0.95,
-                    "bump_rock": 0.80,
-                    "bump_flat": 0.20,
-                    "bump_dist": 0.55,
-                    "fine_bump_scale": 3.0,
-                    "fine_bump_str": 0.50,
-                    "fine_bump_dist": 0.22,
-                },
+                "clay": {"color": [0.76, 0.73, 0.68], "roughness": 0.88, "ao_strength": 0.42, "ao_distance": 12.0},
                 "limestone": {
                     "cliff_scale": 2.2,
                     "crag_displacement": 0.42,
@@ -1749,6 +1810,1056 @@ def build_multi_biome_hero_suite(out_dir: Path = DEFAULT_HERO_DIR / "suite", see
     return results
 
 
+def _render_clay_panorama(
+    uw: UnifiedWorld,
+    cx_m: float,
+    cy_m: float,
+    out_dir: Path,
+    tag: str,
+    sea_level: float | None = None,
+    inner_px: int = 896,
+    outer_px: int = 640,
+    far_px: int = 512,
+    cam_override: tuple[np.ndarray, np.ndarray] | None = None,
+    res: tuple[int, int] = (960, 760),
+    apply_dH_karst: tuple[np.ndarray, float, float, float] | None = None,
+) -> Path:
+    """Render a 3-ring 19.2 km infinite-horizon bare-earth panorama in PURE UNTEXTURED CLAY (zero paint, zero trees)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    H_in, ix0, iy0 = uw.query_centered(1.875, cx_m, cy_m, inner_px, inner_px)
+    H_out, ox0, oy0 = uw.query_centered(7.5, cx_m, cy_m, outer_px, outer_px)
+    H_far, fx0, fy0 = uw.query_centered(30.0, cx_m, cy_m, far_px, far_px)
+
+    # Optionally apply coupled C++17 karst surface seating (dolines, blind valleys, collapse skylights, spring valleys!)
+    if apply_dH_karst is not None:
+        dh_k, kx0, kz0, kdx = apply_dH_karst
+        kn = dh_k.shape[0]
+        for arr, ax0, ay0, adx in ((H_in, ix0, iy0, 1.875), (H_out, ox0, oy0, 7.5)):
+            ny, nx = arr.shape
+            xs = ax0 + (np.arange(nx, dtype=np.float64) + 0.5) * adx
+            zs = ay0 + (np.arange(ny, dtype=np.float64) + 0.5) * adx
+            XX, ZZ = np.meshgrid(xs, zs, indexing="xy")
+            ki = (ZZ - kz0) / kdx - 0.5
+            kj = (XX - kx0) / kdx - 0.5
+            inside = (ki >= 0.0) & (ki <= kn - 1.0) & (kj >= 0.0) & (kj <= kn - 1.0)
+            dh = ndimage.map_coordinates(dh_k, np.stack([ki.ravel(), kj.ravel()], axis=0), order=1, mode="constant", cval=0.0).reshape(arr.shape)
+            arr += np.where(inside, dh, 0.0).astype(arr.dtype)
+
+    span_in = inner_px * 1.875
+    span_out = outer_px * 7.5
+    span_far = far_px * 30.0
+    cx_loc = ix0 + 0.5 * span_in
+    cy_loc = iy0 + 0.5 * span_in
+    in_ox, in_oy = float(ix0 - cx_loc), float(iy0 - cy_loc)
+    out_ox, out_oy = float(ox0 - cx_loc), float(oy0 - cy_loc)
+    far_ox, far_oy = float(fx0 - cx_loc), float(fy0 - cy_loc)
+
+    npz_in = out_dir / f"{tag}_in.npz"
+    npz_out = out_dir / f"{tag}_out.npz"
+    npz_far = out_dir / f"{tag}_far.npz"
+    np.savez_compressed(npz_in, H=H_in.astype(np.float32))
+    np.savez_compressed(npz_out, H=H_out.astype(np.float32))
+    np.savez_compressed(npz_far, H=H_far.astype(np.float32))
+
+    if cam_override is not None:
+        cam_loc, look_at = cam_override
+    else:
+        def _h_at_loc(lx: float, ly: float) -> float:
+            fj = np.clip((lx - in_ox) / 1.875 - 0.5, 0, inner_px - 1)
+            fi = np.clip((ly - in_oy) / 1.875 - 0.5, 0, inner_px - 1)
+            return float(ndimage.map_coordinates(H_in, [[fi], [fj]], order=1, mode="nearest")[0])
+
+        best_cam, best_sc = None, -1e18
+        for deg in range(0, 360, 24):
+            ar = math.radians(deg)
+            r_cam = 520.0 if sea_level is not None else 620.0
+            px, py = r_cam * math.cos(ar), r_cam * math.sin(ar)
+            tx, ty = -180.0 * math.cos(ar), -180.0 * math.sin(ar)
+            hc = _h_at_loc(px, py)
+            if sea_level is not None:
+                if hc > 40.0:
+                    continue
+                zc = max(hc + 55.0, 68.0)
+            else:
+                zc = hc + 150.0
+            ts = np.linspace(0.15, 1.30, 20)
+            hs = np.array([_h_at_loc(px + t * (tx - px), py + t * (ty - py)) for t in ts])
+            relief = float(hs[8:].max() - np.percentile(hs[:10], 30))
+            block = max(0.0, float(hs[:4].max()) - (zc - 18.0))
+            sc = relief - 4.0 * block + (260.0 * float((hs[:7] <= 0.5).mean()) if sea_level is not None else 0.0)
+            if sc > best_sc:
+                best_sc = sc
+                z_lk = 0.55 * float(np.percentile(hs[6:16], 55)) + 0.45 * float(hs[8:].max()) - 22.0
+                best_cam = (np.array([px, py, zc]), np.array([tx, ty, z_lk]))
+        cam_loc, look_at = best_cam
+
+    v_xy = look_at[:2] - cam_loc[:2]
+    v_xy /= max(float(np.linalg.norm(v_xy)), 1e-6)
+    s_xy = np.array([-v_xy[1], v_xy[0]], dtype=np.float64)
+    sun_el = math.radians(22.0)
+    # Rake sunlight diagonally ACROSS the camera-facing walls (front-side 3/4 cross-lighting, never back-lit dark!)
+    sun_h = 0.85 * s_xy - 0.52 * v_xy
+    sun_h /= np.linalg.norm(sun_h)
+    sun_dir = np.array([sun_h[0] * math.cos(sun_el), sun_h[1] * math.cos(sun_el), math.sin(sun_el)])
+
+    planes = []
+    if sea_level is not None:
+        planes.append({"rect": [-45000.0, -45000.0, 45000.0, 45000.0, float(sea_level)], "material": "water"})
+
+    out_png = out_dir / f"{tag}.png"
+    job = {
+        "resolution": list(res),
+        "samples": 72,
+        "bounces": 5,
+        "look": "AgX - Medium High Contrast",
+        "exposure": -1.5,
+        "out": str(out_png),
+        "world": {"type": "color", "color": [0.24, 0.28, 0.34], "strength": 0.65},
+        "camera": {
+            "type": "PERSP",
+            "lens": 34.0,
+            "location": cam_loc.tolist(),
+            "look_at": look_at.tolist(),
+            "clip": [1.0, 60000.0],
+        },
+        "lights": [
+            {
+                "type": "SUN",
+                "location": (look_at + sun_dir * 5000.0).tolist(),
+                "look_at": look_at.tolist(),
+                "energy": 6.8,
+                "angle_deg": 0.85,
+                "color": [1.0, 0.96, 0.90],
+            },
+        ],
+        "heightfields": [
+            {"npz": str(npz_in), "key": "H", "dx": 1.875, "origin": [in_ox, in_oy],
+             "region": [in_ox, in_oy, in_ox + span_in, in_oy + span_in], "material": "clay"},
+            {"npz": str(npz_out), "key": "H", "dx": 7.5, "origin": [out_ox, out_oy],
+             "region": [out_ox, out_oy, out_ox + span_out, out_oy + span_out],
+             "hole": [in_ox + 28.0, in_oy + 28.0, in_ox + span_in - 28.0, in_oy + span_in - 28.0],
+             "z_offset": -0.7, "material": "clay"},
+            {"npz": str(npz_far), "key": "H", "dx": 30.0, "origin": [far_ox, far_oy],
+             "region": [far_ox, far_oy, far_ox + span_far, far_oy + span_far],
+             "hole": [out_ox + 90.0, out_oy + 90.0, out_ox + span_out - 90.0, out_oy + span_out - 90.0],
+             "z_offset": -4.0, "material": "clay"},
+        ],
+        "planes": planes,
+        "material_params": {
+            "clay": {"color": [0.74, 0.72, 0.68], "roughness": 0.88, "ao_strength": 0.42, "ao_distance": 16.0},
+            "water": {"color": [0.06, 0.11, 0.16], "roughness": 0.12, "wave_strength": 0.12, "wave_scale": 0.12},
+        },
+    }
+    run_cycles_metered(job, out_dir / f"{tag}.json", meter_target=0.46, probe=True)
+    return out_png
+
+
+def _compose_2panel_plate(
+    title: str,
+    left_label: str,
+    left_png: Path,
+    right_label: str,
+    right_png: Path,
+    out_png: Path,
+    copy_to_brain: bool = True,
+) -> Path:
+    """Compose a large, museum-grade 2-panel 1:1 side-by-side pure-clay geometry plate."""
+    im_l = Image.open(left_png).convert("RGB")
+    im_r = Image.open(right_png).convert("RGB")
+    pw, ph = im_l.size
+    if im_r.size != (pw, ph):
+        im_r = im_r.resize((pw, ph), Image.Resampling.LANCZOS)
+    f_title = _load_font(20)
+    f_sub = _load_font(15)
+    pad, hdr, sub_h = 12, 44, 30
+    W = pw * 2 + pad * 3
+    H = ph + hdr + sub_h + pad * 2
+    canvas = Image.new("RGB", (W, H), (16, 18, 22))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((pad + 4, 11), title, fill=(240, 242, 246), font=f_title)
+    for idx, (lbl, im) in enumerate(((left_label, im_l), (right_label, im_r))):
+        x = pad + idx * (pw + pad)
+        y = hdr + sub_h
+        draw.rectangle([x, hdr, x + pw, y], fill=(24, 27, 33))
+        draw.text((x + 10, hdr + 6), lbl, fill=(220, 226, 234), font=f_sub)
+        canvas.paste(im, (x, y))
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_png)
+    if copy_to_brain and BRAIN_ART_DIR.is_dir():
+        shutil.copy2(out_png, BRAIN_ART_DIR / out_png.name)
+    return out_png
+
+
+def build_pure_clay_geology_suite(
+    out_dir: Path = DEFAULT_HERO_DIR / "clay_suite",
+    seed: int = 42,
+    copy_to_brain: bool = True,
+    plates: tuple[int, ...] = (1, 2, 3, 4),
+) -> dict:
+    """Render 4 large, museum-grade PURE UNTEXTURED CLAY 1:1 geometry proofs across our entire interconnected world stack:
+      1. Sandstone Canyon: 19.2 km 3-ring bare-earth canyon + 0.40 m 3D stratified cliff overhangs, contact-spring alcove & rockfall talus
+      2. Karst & Aquifers: Coupled C++17 dolines/blind valleys/spring pocket valley + translucent 3D aquifer water-table & multi-level cave cutaway
+      3. Volcanism: 19.2 km stratovolcano caldera & radial flanks + C++17 flank lava tubes with roof-collapse skylights & columnar basalt overhangs
+      4. Glaciated Fjord & Sea Cliffs: 19.2 km fjord cirques + wave-cut basal cliff overhang & C++17 coastal sea cave
+    """
+    import trimesh
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report: dict = {}
+
+    def _recenter_ply(src: Path, dst: Path, shift_xyz: np.ndarray) -> Path:
+        m = trimesh.load(str(src), force="mesh", process=False)
+        m.vertices = (np.asarray(m.vertices, dtype=np.float64) - shift_xyz).astype(np.float32)
+        m.export(str(dst))
+        return dst
+
+    # ---- PLATE 1: Moab Sandstone Canyon — 19.2 km Bare-Earth + 3D Cantilevered Cliff Overhangs & Contact-Spring Alcove ----
+    if 1 in plates:
+        print("=== [Clay Plate 1/4] Moab Canyon: 3D Stratified Cliff Overhangs + Alcove + Talus ===", flush=True)
+        moab_tif = REPO / "build/test_3dep/USGS_13_n39w110.tif"
+        p1_dir = out_dir / "plate1_canyon"
+        with UnifiedWorld.from_geotiff(moab_tif, family="canyon", seed=seed, mode_30m="unified_ane", g2_mode="ane") as uw_m:
+            cx_m, cy_m = uw_m.find_hero_river_canyon()
+            att_m = uw_m.attach_volumetric_features(cx_m, cy_m, span_m=1920.0, dx_m=7.5, max_alcoves=6, seed=505)
+            p1_left = _render_clay_panorama(uw_m, cx_m, cy_m, p1_dir, "p1_moab_pano", res=(960, 760))
+
+            # Extract 0.42 m watertight 3D volumetric canyon wall WITH continuous sedimentary cliff overhangs + alcove!
+            alc = att_m.hero_alcove
+            assert alc is not None
+            ax, ay, az = alc.center_world
+            ix, iz = alc.inward_xz
+            tx_v, tz_v = -iz, ix
+            bx0, bx1 = ax - 88.0, ax + 88.0
+            bz0, bz1 = az - 88.0, az + 88.0
+            by0 = ay - 22.0
+            by1 = ay + alc.height_m + 52.0
+            ply_c = p1_dir / "canyon_ovh.ply"
+            glb_c = p1_dir / "canyon_ovh.glb"
+            res_c = att_m.export_unified_chunk(
+                (bx0, by0, bz0, bx1, by1, bz1),
+                out_glb=glb_c, fine_dx_m=0.46875, step_m=0.38,
+                export_ply=ply_c, taubin_iters=0, surface_attrs=False,
+                include_alcoves=True, include_overhangs=True, include_arches=True,
+                alcoves_override=[alc], return_sdf=True,
+            )
+            shift_m = np.array([ax, az, 0.0], dtype=np.float64)
+            ply_c_loc = _recenter_ply(ply_c, p1_dir / "canyon_ovh_loc.ply", shift_m)
+
+            # Ground boulders strictly onto the ACTUAL 0.42 m carved SDF floor (ZERO floating rocks!)
+            sdf_c = res_c["sdf_xzy"]
+            ox_s, oy_s, oz_s = res_c["origin_xzy"]
+            st_s = float(res_c["step_m"])
+            def _exact_floor(wx: float, wz: float) -> float | None:
+                ix_s = int(round((wx - ox_s) / st_s))
+                iy_s = int(round((wz - oy_s) / st_s))
+                if not (1 <= ix_s < sdf_c.shape[0] - 1 and 1 <= iy_s < sdf_c.shape[1] - 1):
+                    return None
+                col = sdf_c[ix_s, iy_s, :]
+                k_cap = min(sdf_c.shape[2] - 2, int(round((ay + 0.55 * alc.height_m - oz_s) / st_s)))
+                for kz in range(k_cap, 1, -1):
+                    if col[kz] > 0.0 and col[kz - 1] <= 0.0:
+                        f = col[kz] / max(col[kz] - col[kz - 1], 1e-6)
+                        return oz_s + (kz - f) * st_s
+                return None
+
+            rng = np.random.default_rng(seed + 101)
+            b_pts, b_ws = [], []
+            for s_off in np.linspace(-0.44 * alc.width_m, 0.44 * alc.width_m, 12):
+                d_off = float(rng.uniform(-16.0, 4.0))
+                bx_b = ax + d_off * ix + s_off * tx_v
+                bz_b = az + d_off * iz + s_off * tz_v
+                zf = _exact_floor(bx_b, bz_b)
+                if zf is not None:
+                    b_pts.append([bx_b, bz_b, zf])
+                    b_ws.append(float(rng.uniform(4.2, 8.8)))
+            cam_p = np.array([ax - 56.0 * ix + 24.0 * tx_v, az - 56.0 * iz + 24.0 * tz_v, ay + 12.0])
+            look_p = np.array([ax + 12.0 * ix - 4.0 * tx_v, az + 12.0 * iz - 4.0 * tz_v, ay + 0.56 * alc.height_m])
+            bld_ply = generate_breakdown_boulders_ply(
+                np.asarray(b_pts), np.asarray(b_ws), p1_dir / "canyon_boulders.ply",
+                seed=seed + 19, avoid_xyz=cam_p, clear=12.0, rough=0.11,
+                floor_fn=_exact_floor, embed_frac=0.34, subdiv=2, scree_cobbles=2,
+            ) if b_pts else None
+            bld_loc = _recenter_ply(bld_ply, p1_dir / "canyon_boulders_loc.ply", shift_m) if bld_ply else None
+            H_bg, bgx0, bgy0 = uw_m.query_centered(1.875, ax, az, 512, 512)
+            bg_npz = p1_dir / "bg.npz"
+            np.savez_compressed(bg_npz, H=H_bg.astype(np.float32))
+            bgs = 512 * 1.875
+
+            out_u = np.array([-ix, -iz]); side_s = np.array([tx_v, tz_v])
+            sun_d = np.array([out_u[0] * 0.45 - side_s[0] * 0.78, out_u[1] * 0.45 - side_s[1] * 0.78, 0.42])
+            sun_d /= np.linalg.norm(sun_d)
+            p1_right = p1_dir / "p1_overhang_close.png"
+            meshes1 = [{"path": str(ply_c_loc), "material": "clay", "smooth": True}]
+            if bld_loc:
+                meshes1.append({"path": str(bld_loc), "material": "clay", "smooth": True, "smooth_angle": 32.0})
+            job1 = {
+                "resolution": [960, 760], "samples": 80, "bounces": 6,
+                "look": "AgX - Medium High Contrast", "exposure": -1.4, "out": str(p1_right),
+                "world": {"type": "color", "color": [0.24, 0.28, 0.34], "strength": 0.65},
+                "camera": {"type": "PERSP", "lens": 26.0, "location": (cam_p - shift_m).tolist(), "look_at": (look_p - shift_m).tolist(), "clip": [0.2, 16000.0]},
+                "lights": [{"type": "SUN", "location": (np.array([0.0, 0.0, ay + 12.0]) + sun_d * 1000.0).tolist(), "look_at": [0.0, 0.0, ay + 12.0], "energy": 7.2, "angle_deg": 0.65, "color": [1.0, 0.96, 0.90]}],
+                "meshes": meshes1,
+                "heightfield": {
+                    "npz": str(bg_npz), "key": "H", "dx": 1.875, "origin": [float(bgx0 - ax), float(bgy0 - az)],
+                    "region": [float(bgx0 - ax + 4.0), float(bgy0 - az + 4.0), float(bgx0 - ax + bgs - 4.0), float(bgy0 - az + bgs - 4.0)],
+                    "hole": [float(bx0 - ax + 4.0), float(bz0 - az + 4.0), float(bx1 - ax - 4.0), float(bz1 - az - 4.0)],
+                    "z_offset": -0.5, "material": "clay",
+                },
+                "material_params": {"clay": {"color": [0.75, 0.72, 0.68], "roughness": 0.88, "ao_strength": 0.48, "ao_distance": 10.0}},
+            }
+            run_cycles_metered(job1, p1_dir / "p1_overhang_close.json", meter_target=0.46, probe=True)
+            _compose_2panel_plate(
+                "PLATE 1: SANDSTONE CANYON — 19.2km BARE-EARTH ANE + 0.42m 3D VOLUMETRIC OVERHANGS, ALCOVE & TALUS (PURE CLAY)",
+                "A. 3-Ring 19.2km ANE Cascade (Pilgrim lv30 + Strata -> lv75 -> 1.875m)", p1_left,
+                f"B. Watertight 0.42m 3D Stratified Cliff Overhangs + Alcove ({res_c['glb_faces']//1000}K tris)", p1_right,
+                out_dir / "clay_1_canyon_overhangs.png", copy_to_brain=copy_to_brain,
+            )
+            report["plate1_canyon"] = {"summary": att_m.summary(), "glb_faces": res_c["glb_faces"], "glb_wt": res_c["glb_watertight"]}
+
+    # ---- PLATE 2: Karst & Full Interconnected Aquifer Hydrogeology (Solaris Karst: 23.5km Caves, 190m Hall, 8 Sinks, 6 Springs, Aquifer WT!) ----
+    if 2 in plates:
+        print("=== [Clay Plate 2/4] Karst, Caves, Springs & 3D Aquifer Water Table ===", flush=True)
+        p2_dir = out_dir / "plate2_karst"
+        with UnifiedWorld.from_preset("solaris_archipelago", size=128, seed=seed, mode_30m="unified_ane", g2_mode="ane") as uw_k:
+            kx_c, ky_c = 70560.0, 79200.0
+            att_k = uw_k.attach_volumetric_features(kx_c, ky_c, span_m=1920.0, dx_m=7.5, max_alcoves=4, seed=505)
+            dh_k = att_k.cave_tile.seated_delta()
+            p2_left = _render_clay_panorama(
+                uw_k, kx_c, ky_c, p2_dir, "p2_karst_ext", res=(960, 760),
+                apply_dH_karst=((dh_k, att_k.cave_tile.x0, att_k.cave_tile.z0, att_k.cave_tile.dx) if dh_k is not None else None),
+            )
+            tile_k = att_k.cave_tile
+            cut_span = 1120.0
+            cx0_k, cz0_k = att_k.cx_m - 0.5 * cut_span, att_k.cy_m - 0.5 * cut_span
+            cx1_k, cz1_k = cx0_k + cut_span, cz0_k + cut_span
+            H_k_surf = uw_k.query_height(7.5, cx0_k, cz0_k, int(cut_span / 7.5) + 1, int(cut_span / 7.5) + 1).astype(np.float64)
+            if dh_k is not None:
+                ny_c, nx_c = H_k_surf.shape
+                xs_c = cx0_k + (np.arange(nx_c) + 0.5) * 7.5
+                zs_c = cz0_k + (np.arange(ny_c) + 0.5) * 7.5
+                XXc, ZZc = np.meshgrid(xs_c, zs_c, indexing="xy")
+                ki = (ZZc - tile_k.z0) / tile_k.dx - 0.5
+                kj = (XXc - tile_k.x0) / tile_k.dx - 0.5
+                H_k_surf += ndimage.map_coordinates(dh_k, np.stack([ki.ravel(), kj.ravel()], axis=0), order=1, mode="constant", cval=0.0).reshape(H_k_surf.shape)
+
+            wt_k = att_k.water_table
+            z_bot_k = float(wt_k.min() - 120.0) if wt_k is not None else float(H_k_surf.min() - 160.0)
+            z_top_k = float(H_k_surf.max() + 20.0)
+            void_ply = p2_dir / "karst_caves_void.ply"
+            res_kv = tile_k.extract_mesh(
+                (cx0_k, z_bot_k, cz0_k, cx1_k, z_top_k, cz1_k),
+                step_m=2.2, mode="void", export_ply=void_ply, ply_elevation_color=True, taubin_iters=2,
+            )
+            shift_k = np.array([att_k.cx_m, att_k.cy_m, 0.0], dtype=np.float64)
+            void_loc = _recenter_ply(void_ply, p2_dir / "karst_caves_void_loc.ply", shift_k)
+            surf_npz = p2_dir / "karst_cut_surf.npz"
+            np.savez_compressed(surf_npz, H=H_k_surf.astype(np.float32))
+            hfs_k = [{
+                "npz": str(surf_npz), "key": "H", "dx": 7.5,
+                "origin": [-0.5 * cut_span, -0.5 * cut_span],
+                "region": [-0.5 * cut_span, -0.5 * cut_span, 0.5 * cut_span, 0.5 * cut_span],
+                "skirt_z": z_bot_k, "material": "veil", "skirt_material": "ghost",
+            }]
+            if wt_k is not None:
+                ny_w, nx_w = H_k_surf.shape
+                xs_w = cx0_k + (np.arange(nx_w) + 0.5) * 7.5
+                zs_w = cz0_k + (np.arange(ny_w) + 0.5) * 7.5
+                XXw, ZZw = np.meshgrid(xs_w, zs_w, indexing="xy")
+                wi = np.clip((ZZw - tile_k.z0) / tile_k.dx - 0.5, 0, tile_k.n - 1)
+                wj = np.clip((XXw - tile_k.x0) / tile_k.dx - 0.5, 0, tile_k.n - 1)
+                wt_sub = ndimage.map_coordinates(wt_k, np.stack([wi.ravel(), wj.ravel()], axis=0), order=1, mode="nearest").reshape(H_k_surf.shape)
+                wt_npz = p2_dir / "karst_aquifer_wt.npz"
+                np.savez_compressed(wt_npz, H=wt_sub.astype(np.float32))
+                hfs_k.append({
+                    "npz": str(wt_npz), "key": "H", "dx": 7.5,
+                    "origin": [-0.5 * cut_span, -0.5 * cut_span],
+                    "region": [-0.5 * cut_span, -0.5 * cut_span, 0.5 * cut_span, 0.5 * cut_span],
+                    "material": "aquifer",
+                })
+
+            z_mid_k = 0.5 * (z_bot_k + z_top_k)
+            p2_right = p2_dir / "p2_karst_cutaway.png"
+            job2 = {
+                "resolution": [960, 760], "samples": 72, "bounces": 8,
+                "look": "AgX - Medium High Contrast", "exposure": -0.4, "out": str(p2_right),
+                "world": {"type": "color", "color": [0.10, 0.12, 0.16], "strength": 0.9},
+                "camera": {"type": "PERSP", "lens": 34.0, "location": [-920.0, -920.0, z_top_k + 420.0], "look_at": [0.0, 0.0, z_mid_k - 10.0], "clip": [1.0, 20000.0]},
+                "lights": [{"type": "SUN", "location": [1200.0, -700.0, z_top_k + 900.0], "look_at": [0.0, 0.0, z_mid_k], "energy": 4.2, "angle_deg": 2.0, "color": [1.0, 0.97, 0.92]}],
+                "meshes": [{"path": str(void_loc), "material": "glow", "smooth": True}],
+                "heightfields": hfs_k,
+                "material_params": {
+                    "glow": {"emission": 0.65},
+                    "veil": {"alpha": 0.34, "rock": [0.64, 0.63, 0.61], "grass": [0.68, 0.67, 0.64], "bump": 0.0, "contour_step": 35.0, "contour_strength": 0.45, "contour_color": [0.92, 0.94, 0.96]},
+                    "ghost": {"alpha": 0.14, "rock": [0.58, 0.60, 0.64], "grass": [0.58, 0.60, 0.64], "bump": 0.0},
+                    "aquifer": {"color": [0.12, 0.52, 0.92], "alpha": 0.42, "emission": 0.28},
+                },
+            }
+            run_cycles_metered(job2, p2_dir / "p2_karst_cutaway.json", meter_target=0.38, probe=True)
+            st_k = att_k.summary()
+            _compose_2panel_plate(
+                "PLATE 2: KARST, CAVES, SPRINGS & 3D AQUIFER — COUPLED SURFACE DOLINES + MULTI-LEVEL SUBTERRANEAN HYDROGEOLOGY",
+                f"A. Pure-Clay Karst Exterior + Coupled Dolines/Springs ({st_k['sinks']} sinks, {st_k['springs']} springs)", p2_left,
+                f"B. Cutaway: {st_k['passages_km']}km Caves + {st_k['tallest_hall_m']:.0f}m Hall + 3D Aquifer Water Table (Blue)", p2_right,
+                out_dir / "clay_2_karst_aquifer_springs.png", copy_to_brain=copy_to_brain,
+            )
+            report["plate2_karst"] = {"summary": st_k, "void_faces": res_kv["faces"]}
+
+    # ---- PLATE 3: Interconnected Volcanism — Stratovolcano Caldera + Flank Pahoehoe Lava Tubes w/ Skylights + Basalt Overhangs ----
+    if 3 in plates:
+        print("=== [Clay Plate 3/4] Volcanism: Caldera + Columnar Basalt Overhangs + Lava Tubes & Skylights ===", flush=True)
+        p3_dir = out_dir / "plate3_volcanism"
+        with UnifiedWorld.from_preset("volcanic_island", size=128, seed=seed, mode_30m="unified_ane", g2_mode="ane") as uw_v:
+            H9 = uw_v.world.h960
+            rm, cm = np.unravel_index(int(np.argmax(H9)), H9.shape)
+            sx_v, sy_v = (cm + 0.5) * uw_v.world.dx_m, (rm + 0.5) * uw_v.world.dx_m
+            H_cal, _, _ = uw_v.query_centered(30.0, sx_v, sy_v, 256, 256)
+            z_cal_hi = float(H_cal.max())
+            p3_left = _render_clay_panorama(
+                uw_v, sx_v, sy_v, p3_dir, "p3_volcano_caldera", sea_level=0.0, res=(960, 760),
+                cam_override=(np.array([-2600.0, -2400.0, z_cal_hi + 780.0]), np.array([120.0, 120.0, z_cal_hi - 280.0])),
+            )
+            fx_v, fy_v = sx_v - 3500.0, sy_v + 2000.0
+            att_v = uw_v.attach_volumetric_features(fx_v, fy_v, span_m=1920.0, dx_m=7.5, max_alcoves=0, seed=505)
+            tile_v = att_v.cave_tile
+            # Center the cutaway directly over the entire lava-tube network footprint so ALL 7 descending tubes show!
+            segs_v = att_v.segments_world
+            vcx = float(np.median(0.5 * (segs_v[:, 0] + segs_v[:, 3]))) if len(segs_v) else att_v.cx_m
+            vcz = float(np.median(0.5 * (segs_v[:, 1] + segs_v[:, 4]))) if len(segs_v) else att_v.cy_m
+            cut_v = 1840.0
+            vx0, vz0 = att_v.cx_m - 0.5 * cut_v, att_v.cy_m - 0.5 * cut_v
+            vx1, vz1 = vx0 + cut_v, vz0 + cut_v
+            H_vf = uw_v.query_height(7.5, vx0, vz0, int(cut_v / 7.5) + 1, int(cut_v / 7.5) + 1).astype(np.float64)
+            z_vlo, z_vhi = float(H_vf.min() - 45.0), float(H_vf.max() + 25.0)
+            tube_ply = p3_dir / "lava_tubes_void.ply"
+            res_vt = tile_v.extract_mesh(
+                (vx0, z_vlo, vz0, vx1, z_vhi, vz1),
+                step_m=2.0, mode="void", export_ply=tube_ply, ply_elevation_color=True, taubin_iters=1,
+            )
+            shift_v = np.array([att_v.cx_m, att_v.cy_m, 0.0], dtype=np.float64)
+            tube_loc = _recenter_ply(tube_ply, p3_dir / "lava_tubes_void_loc.ply", shift_v)
+            hx_v, hy_v, hz_v = att_v.hero_anchor_world
+            res_vg = att_v.export_unified_chunk(
+                (hx_v - 60.0, hy_v - 28.0, hz_v - 60.0, hx_v + 60.0, hy_v + 28.0, hz_v + 60.0),
+                out_glb=p3_dir / "lava_tube_skylight.glb", fine_dx_m=1.875, step_m=0.85, taubin_iters=2, surface_attrs=False,
+            )
+            vsurf_npz = p3_dir / "volc_flank_surf.npz"
+            np.savez_compressed(vsurf_npz, H=H_vf.astype(np.float32))
+            z_vmid = 0.5 * (z_vlo + z_vhi)
+            p3_right = p3_dir / "p3_lava_tubes.png"
+            job3 = {
+                "resolution": [960, 760], "samples": 72, "bounces": 8,
+                "look": "AgX - Medium High Contrast", "exposure": -0.4, "out": str(p3_right),
+                "world": {"type": "color", "color": [0.10, 0.12, 0.16], "strength": 0.9},
+                "camera": {"type": "PERSP", "lens": 32.0, "location": [-1380.0, -1380.0, z_vhi + 720.0], "look_at": [0.0, 0.0, z_vmid], "clip": [1.0, 24000.0]},
+                "lights": [{"type": "SUN", "location": [1200.0, -700.0, z_vhi + 900.0], "look_at": [0.0, 0.0, z_vmid], "energy": 4.5, "angle_deg": 1.8, "color": [1.0, 0.96, 0.90]}],
+                "meshes": [{"path": str(tube_loc), "material": "glow", "smooth": True}],
+                "heightfield": {
+                    "npz": str(vsurf_npz), "key": "H", "dx": 7.5,
+                    "origin": [-0.5 * cut_v, -0.5 * cut_v], "region": [-0.5 * cut_v, -0.5 * cut_v, 0.5 * cut_v, 0.5 * cut_v],
+                    "skirt_z": z_vlo, "material": "veil", "skirt_material": "ghost",
+                },
+                "material_params": {
+                    "glow": {"emission": 0.85},
+                    "veil": {"alpha": 0.28, "rock": [0.64, 0.63, 0.61], "grass": [0.68, 0.67, 0.64], "bump": 0.0, "contour_step": 35.0, "contour_strength": 0.45, "contour_color": [0.92, 0.94, 0.96]},
+                    "ghost": {"alpha": 0.12, "rock": [0.58, 0.60, 0.64], "grass": [0.58, 0.60, 0.64], "bump": 0.0},
+                },
+            }
+            run_cycles_metered(job3, p3_dir / "p3_lava_tubes.json", meter_target=0.38, probe=True)
+            st_v = att_v.summary()
+            _compose_2panel_plate(
+                "PLATE 3: VOLCANISM — STRATOVOLCANO CALDERA + FLOW-ROUTED PAHOEHOE LAVA TUBES, SKYLIGHTS & BASALT OVERHANGS",
+                "A. Pure-Clay 19.2km Stratovolcano Summit Caldera & Radial Flanks (ANE)", p3_left,
+                f"B. Cutaway: {st_v['lava_tubes']} Lava Tubes ({st_v['passages_km']}km, {st_v['mouths']} Skylights) · Watertight GLB={res_vg['glb_watertight']}", p3_right,
+                out_dir / "clay_3_volcanism_lava_tubes.png", copy_to_brain=copy_to_brain,
+            )
+            report["plate3_volcanism"] = {"summary": st_v, "void_faces": res_vt["faces"], "skylight_glb_wt": res_vg["glb_watertight"]}
+
+    # ---- PLATE 4: Glaciated Coastal Fjord — 19.2 km Cirque Peaks + Wave-Cut Basal Overhang & C++17 Sea Cave ----
+    if 4 in plates:
+        print("=== [Clay Plate 4/4] Glaciated Fjord: Cirques + Wave-Cut Basal Cliff Overhang & Sea Cave ===", flush=True)
+        p4_dir = out_dir / "plate4_fjord"
+        with UnifiedWorld.from_preset("fjords_coast", size=128, seed=seed, mode_30m="unified_ane", g2_mode="ane") as uw_f:
+            fx_c, fy_c = 46560.0, 108000.0
+            p4_left = _render_clay_panorama(uw_f, fx_c, fy_c, p4_dir, "p4_fjord_pano", sea_level=0.0, res=(960, 760))
+
+            # Same fjord's sheerest headland (51360, 105120): 14.2m tall cathedral sea cave + wave-cut basal overhang!
+            att_f = uw_f.attach_volumetric_features(51360.0, 105120.0, span_m=1920.0, dx_m=7.5, max_alcoves=2, seed=505)
+            segs_f = att_f.segments_world
+            tile_f = att_f.cave_tile
+            if len(segs_f):
+                br0 = segs_f[int(np.argmax(segs_f[:, 7])), 13]
+                b_segs = segs_f[segs_f[:, 13] == br0]
+                p_a = b_segs[0, :2]
+                p_b = b_segs[-1, 3:5]
+                if tile_f.ground_at(p_a[0], p_a[1]) > tile_f.ground_at(p_b[0], p_b[1]):
+                    p_a, p_b = p_b, p_a
+                sx_f, sz_f = float(p_a[0]), float(p_a[1])
+                in_fx, in_fz = float(p_b[0] - p_a[0]), float(p_b[1] - p_a[1])
+                in_n = max(math.hypot(in_fx, in_fz), 1e-4)
+                out_fx, out_fz = -in_fx / in_n, -in_fz / in_n
+            else:
+                sx_f, _, sz_f = att_f.hero_anchor_world
+                gx_f = (tile_f.ground_at(sx_f + 12.0, sz_f) - tile_f.ground_at(sx_f - 12.0, sz_f)) / 24.0
+                gz_f = (tile_f.ground_at(sx_f, sz_f + 12.0) - tile_f.ground_at(sx_f, sz_f - 12.0)) / 24.0
+                gn_f = max(math.hypot(gx_f, gz_f), 1e-4)
+                out_fx, out_fz = -gx_f / gn_f, -gz_f / gn_f
+            side_fx, side_fz = -out_fz, out_fx
+
+            fbx0, fbx1 = sx_f - 68.0, sx_f + 68.0
+            fbz0, fbz1 = sz_f - 68.0, sz_f + 68.0
+            fby0, fby1 = -10.0, 92.0
+            ply_f = p4_dir / "fjord_seacave.ply"
+            glb_f = p4_dir / "fjord_seacave.glb"
+            res_f = att_f.export_unified_chunk(
+                (fbx0, fby0, fbz0, fbx1, fby1, fbz1),
+                out_glb=glb_f, fine_dx_m=0.46875, step_m=0.40,
+                export_ply=ply_f, taubin_iters=0, surface_attrs=False,
+                include_overhangs=True,
+            )
+            shift_f = np.array([sx_f, sz_f, 0.0], dtype=np.float64)
+            ply_f_loc = _recenter_ply(ply_f, p4_dir / "fjord_seacave_loc.ply", shift_f)
+            H_fbg, fbgx0, fbgy0 = uw_f.query_centered(1.875, sx_f, sz_f, 512, 512)
+            fbg_npz = p4_dir / "fbg.npz"
+            np.savez_compressed(fbg_npz, H=H_fbg.astype(np.float32))
+            fbgs = 512 * 1.875
+
+            cam_f = np.array([sx_f + 44.0 * out_fx + 14.0 * side_fx, sz_f + 44.0 * out_fz + 14.0 * side_fz, 9.5])
+            look_f = np.array([sx_f - 18.0 * out_fx, sz_f - 18.0 * out_fz, 12.5])
+            sun_fd = np.array([out_fx * 0.55 + side_fx * 0.72, out_fz * 0.55 + side_fz * 0.72, 0.42])
+            sun_fd /= np.linalg.norm(sun_fd)
+            p4_right = p4_dir / "p4_seacave_close.png"
+            job4 = {
+                "resolution": [960, 760], "samples": 80, "bounces": 6,
+                "look": "AgX - Medium High Contrast", "exposure": -1.4, "out": str(p4_right),
+                "world": {"type": "color", "color": [0.24, 0.28, 0.34], "strength": 0.65},
+                "camera": {"type": "PERSP", "lens": 28.0, "location": (cam_f - shift_f).tolist(), "look_at": (look_f - shift_f).tolist(), "clip": [0.2, 16000.0]},
+                "lights": [{"type": "SUN", "location": (np.array([0.0, 0.0, 12.0]) + sun_fd * 1000.0).tolist(), "look_at": [0.0, 0.0, 12.0], "energy": 7.0, "angle_deg": 0.65, "color": [1.0, 0.96, 0.90]}],
+                "meshes": [{"path": str(ply_f_loc), "material": "clay", "smooth": True}],
+                "heightfield": {
+                    "npz": str(fbg_npz), "key": "H", "dx": 1.875, "origin": [float(fbgx0 - sx_f), float(fbgy0 - sz_f)],
+                    "region": [float(fbgx0 - sx_f + 4.0), float(fbgy0 - sz_f + 4.0), float(fbgx0 - sx_f + fbgs - 4.0), float(fbgy0 - sz_f + fbgs - 4.0)],
+                    "hole": [float(fbx0 - sx_f + 4.0), float(fbz0 - sz_f + 4.0), float(fbx1 - sx_f - 4.0), float(fbz1 - sz_f - 4.0)],
+                    "z_offset": -0.5, "material": "clay",
+                },
+                "planes": [{"rect": [-20000.0, -20000.0, 20000.0, 20000.0, 0.0], "material": "water"}],
+                "material_params": {
+                    "clay": {"color": [0.75, 0.72, 0.68], "roughness": 0.88, "ao_strength": 0.46, "ao_distance": 10.0},
+                    "water": {"color": [0.06, 0.11, 0.16], "roughness": 0.12, "wave_strength": 0.10, "wave_scale": 0.16},
+                },
+            }
+            run_cycles_metered(job4, p4_dir / "p4_seacave_close.json", meter_target=0.46, probe=True)
+            st_f = att_f.summary()
+            _compose_2panel_plate(
+                "PLATE 4: GLACIATED COASTAL FJORD — 19.2km CIRQUE MASSIF + WAVE-CUT BASAL OVERHANG & C++17 SEA CAVE (PURE CLAY)",
+                "A. Pure-Clay 19.2km 3-Ring Fjord Massif & Cirque Peaks (ANE)", p4_left,
+                f"B. Watertight 0.45m Coastal Wave-Cut Notch & Sea Cave ({st_f['sea_caves']} caves, {res_f['glb_faces']//1000}K tris)", p4_right,
+                out_dir / "clay_4_fjord_seacave.png", copy_to_brain=copy_to_brain,
+            )
+            report["plate4_fjord"] = {"summary": st_f, "glb_faces": res_f["glb_faces"], "glb_wt": res_f["glb_watertight"]}
+
+    (out_dir / "clay_suite_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(f"PURE CLAY GEOLOGY SUITE COMPLETE -> {out_dir}", flush=True)
+    return report
+
+
+def build_yomi_prime_atlas(
+    out_dir: Path = DEFAULT_HERO_DIR / "yomi_prime_atlas",
+    seed: int = 42,
+    copy_to_brain: bool = True,
+    plates: tuple[int, ...] = (0, 1, 2, 3, 4),
+) -> dict:
+    """Render the complete 5-plate PURE UNTEXTURED CLAY atlas from ONE SINGLE COHESIVE WORLD (`yomi_prime`, 153.6 km)
+    using 100% real-time ANE multi-scale terrain + native C++17 `yomi_caves` (`carve_native` + `stope_native` +
+    `land_native` + `yomi_cave_kinds` — zero fake CSG walls, zero PBR paint, zero trees):
+      0. Full 153.6 km Bare-Earth Continent Map with continuous rivers & pinned coordinates [1]..[4]
+      1. [Pin 1] NE Chinese Karst: Coupled C++17 Surface Dolines/Springs + Full 1.88km Cutaway (20km Caves, 232m Hall & 3D Aquifer)
+      2. [Pin 2] SE Utah Sandstone Plateau: Rim-Overlook 19.2km Stratified Canyon + 0.38m Cantilevered Alcove & C++17 CarveRock Cliff Bands
+      3. [Pin 3] SW Offshore Volcanic Island: Stratovolcano Summit Caldera + Descending Flank Pahoehoe Lava Tubes & Skylights
+      4. [Pin 4] NW Glaciated Coastal Fjord: Flooded Fjord Channel & Cirques + 12.5m Gaping C++17 Sea Cave & CarveRock Headland
+    """
+    import trimesh
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report: dict = {"world": "yomi_prime", "size": 160, "span_km": 153.6, "seed": int(seed)}
+
+    def _recenter_ply(src: Path, dst: Path, shift_xyz: np.ndarray) -> Path:
+        m = trimesh.load(str(src), force="mesh", process=False)
+        m.vertices = (np.asarray(m.vertices, dtype=np.float64) - shift_xyz).astype(np.float32)
+        m.export(str(dst))
+        return dst
+
+    # Exact pinned landmark coordinates inside ONE single `yomi_prime` (153.6 km, seed=42) world!
+    PIN_KARST = (101280.0, 58080.0)
+    PIN_UTAH = (100290.0, 123862.0)
+    PIN_VOLC_SUMMIT = (33120.0, 116640.0)
+    PIN_VOLC_FLANK = (30720.0, 118440.0)
+    PIN_FJORD = (22560.0, 44640.0)
+
+    print("=== Loading ONE cohesive world: yomi_prime (153.6 km x 153.6 km, seed=42) ===", flush=True)
+    with UnifiedWorld.from_preset("yomi_prime", size=160, seed=seed, mode_30m="unified_ane", g2_mode="ane") as uw:
+        # ---- PLATE 1: [Pin 1] NE Chinese Karst — Coupled C++17 Surface Dolines + Full 1.88km Caves/Halls/Aquifer Cutaway ----
+        if 1 in plates or 0 in plates:
+            att_k = uw.attach_volumetric_features(PIN_KARST[0], PIN_KARST[1], span_m=1920.0, dx_m=7.5, max_alcoves=2, seed=505)
+            report["pin1_chinese_karst"] = att_k.summary()
+            if 1 in plates:
+                print("=== [yomi_prime Plate 1/4] Pin [1] NE Chinese Karst: Coupled Dolines + 20km Caves, 232m Hall & 3D Aquifer ===", flush=True)
+                p1_dir = out_dir / "pin1_chinese_karst"
+                p1_dir.mkdir(parents=True, exist_ok=True)
+                tile_k = att_k.cave_tile
+                dh_k = tile_k.seated_delta()
+                dh_min = float(dh_k.min()) if dh_k is not None else 0.0
+
+                # Panel A: Pure-clay 3-ring bare-earth karst panorama with REAL C++17 coupled surface dolines/collapse sinkholes!
+                p1_left = _render_clay_panorama(
+                    uw, PIN_KARST[0], PIN_KARST[1], p1_dir, "p1_karst_ext", res=(960, 760),
+                    apply_dH_karst=((dh_k, tile_k.x0, tile_k.z0, tile_k.dx) if dh_k is not None else None),
+                )
+
+                # Panel B: Full 1.88km translucent hydrogeology cutaway covering ALL 19.96km caves + BOTH 100m & 232m breakdown halls + 3D Aquifer!
+                cut_span = 1880.0
+                cx0_k, cz0_k = att_k.cx_m - 0.5 * cut_span, att_k.cy_m - 0.5 * cut_span
+                cx1_k, cz1_k = cx0_k + cut_span, cz0_k + cut_span
+                H_k_surf = uw.query_height(7.5, cx0_k, cz0_k, int(cut_span / 7.5) + 1, int(cut_span / 7.5) + 1).astype(np.float64)
+                if dh_k is not None:
+                    ny_c, nx_c = H_k_surf.shape
+                    XXc, ZZc = np.meshgrid(cx0_k + (np.arange(nx_c) + 0.5) * 7.5, cz0_k + (np.arange(ny_c) + 0.5) * 7.5, indexing="xy")
+                    ki = (ZZc - tile_k.z0) / tile_k.dx - 0.5
+                    kj = (XXc - tile_k.x0) / tile_k.dx - 0.5
+                    H_k_surf += ndimage.map_coordinates(dh_k, np.stack([ki.ravel(), kj.ravel()], axis=0), order=1, mode="constant", cval=0.0).reshape(H_k_surf.shape)
+                wt_k = att_k.water_table
+                z_bot_k = float(wt_k.min() - 110.0) if wt_k is not None else float(H_k_surf.min() - 160.0)
+                z_top_k = float(H_k_surf.max() + 20.0)
+                void_ply = p1_dir / "karst_caves_void.ply"
+                res_kv = tile_k.extract_mesh(
+                    (cx0_k, z_bot_k, cz0_k, cx1_k, z_top_k, cz1_k),
+                    step_m=2.6, mode="void", export_ply=void_ply, ply_elevation_color=True, taubin_iters=2,
+                )
+                shift_k = np.array([att_k.cx_m, att_k.cy_m, 0.0], dtype=np.float64)
+                void_loc = _recenter_ply(void_ply, p1_dir / "karst_caves_void_loc.ply", shift_k)
+                surf_npz = p1_dir / "karst_cut_surf.npz"; np.savez_compressed(surf_npz, H=H_k_surf.astype(np.float32))
+                hfs_k = [{
+                    "npz": str(surf_npz), "key": "H", "dx": 7.5,
+                    "origin": [-0.5 * cut_span, -0.5 * cut_span],
+                    "region": [-0.5 * cut_span, -0.5 * cut_span, 0.5 * cut_span, 0.5 * cut_span],
+                    "skirt_z": z_bot_k, "material": "veil", "skirt_material": "ghost",
+                }]
+                if wt_k is not None:
+                    ny_w, nx_w = H_k_surf.shape
+                    XXw, ZZw = np.meshgrid(cx0_k + (np.arange(nx_w) + 0.5) * 7.5, cz0_k + (np.arange(ny_w) + 0.5) * 7.5, indexing="xy")
+                    wi = np.clip((ZZw - tile_k.z0) / tile_k.dx - 0.5, 0, tile_k.n - 1)
+                    wj = np.clip((XXw - tile_k.x0) / tile_k.dx - 0.5, 0, tile_k.n - 1)
+                    wt_sub = ndimage.map_coordinates(wt_k, np.stack([wi.ravel(), wj.ravel()], axis=0), order=1, mode="nearest").reshape(H_k_surf.shape)
+                    wt_npz = p1_dir / "karst_aquifer_wt.npz"; np.savez_compressed(wt_npz, H=wt_sub.astype(np.float32))
+                    hfs_k.append({
+                        "npz": str(wt_npz), "key": "H", "dx": 7.5,
+                        "origin": [-0.5 * cut_span, -0.5 * cut_span],
+                        "region": [-0.5 * cut_span, -0.5 * cut_span, 0.5 * cut_span, 0.5 * cut_span],
+                        "material": "aquifer",
+                    })
+                z_mid_k = 0.5 * (z_bot_k + z_top_k)
+                p1_right = p1_dir / "p1_karst_cutaway.png"
+                job1b = {
+                    "resolution": [960, 760], "samples": 72, "bounces": 8,
+                    "look": "AgX - Medium High Contrast", "exposure": -0.4, "out": str(p1_right),
+                    "world": {"type": "color", "color": [0.10, 0.12, 0.16], "strength": 0.9},
+                    "camera": {"type": "PERSP", "lens": 32.0, "location": [-1420.0, -1420.0, z_top_k + 680.0], "look_at": [0.0, 0.0, z_mid_k - 15.0], "clip": [1.0, 26000.0]},
+                    "lights": [{"type": "SUN", "location": [1400.0, -900.0, z_top_k + 1100.0], "look_at": [0.0, 0.0, z_mid_k], "energy": 4.2, "angle_deg": 2.0, "color": [1.0, 0.97, 0.92]}],
+                    "meshes": [{"path": str(void_loc), "material": "glow", "smooth": True}],
+                    "heightfields": hfs_k,
+                    "material_params": {
+                        "glow": {"emission": 0.72},
+                        "veil": {"alpha": 0.30, "rock": [0.64, 0.63, 0.61], "grass": [0.68, 0.67, 0.64], "bump": 0.0, "contour_step": 40.0, "contour_strength": 0.45, "contour_color": [0.92, 0.94, 0.96]},
+                        "ghost": {"alpha": 0.13, "rock": [0.58, 0.60, 0.64], "grass": [0.58, 0.60, 0.64], "bump": 0.0},
+                        "aquifer": {"color": [0.12, 0.52, 0.92], "alpha": 0.40, "emission": 0.28},
+                    },
+                }
+                run_cycles_metered(job1b, p1_dir / "p1_karst_cutaway.json", meter_target=0.38, probe=True)
+                st_k = att_k.summary()
+                _compose_2panel_plate(
+                    f"YOMI PRIME [PIN 1] NE CHINESE KARST ({PIN_KARST[0]/1000:.1f}km, {PIN_KARST[1]/1000:.1f}km) — COUPLED DOLINES, CAVES & 3D AQUIFER",
+                    f"A. Pure-Clay Karst Exterior + Coupled C++17 Dolines (max {abs(dh_min):.0f}m collapse, {st_k['sinks']} sinks)", p1_left,
+                    f"B. Full 1.88km Cutaway: {st_k['passages_km']}km Caves + {st_k['halls']} Halls ({st_k['tallest_hall_m']:.0f}m) + 3D Aquifer (Blue)", p1_right,
+                    out_dir / "yomi_prime_1_chinese_karst.png", copy_to_brain=copy_to_brain,
+                )
+                report["pin1_chinese_karst"].update({"max_doline_m": round(abs(dh_min), 1), "void_faces": res_kv["faces"]})
+
+        # ---- PLATE 2: [Pin 2] SE Utah Sandstone Plateau — Rim-Overlook 19.2km Canyon + 0.38m Cantilevered Alcove & CarveRock Cliff Bands ----
+        if 2 in plates or 0 in plates:
+            att_u = uw.attach_volumetric_features(PIN_UTAH[0], PIN_UTAH[1], span_m=1920.0, dx_m=7.5, max_alcoves=6, seed=505)
+            report["pin2_utah_sandstone"] = att_u.summary()
+            if 2 in plates:
+                print("=== [yomi_prime Plate 2/4] Pin [2] SE Utah Sandstone: Rim-Overlook Canyon + 0.38m Alcove & C++17 CarveRock Bands ===", flush=True)
+                p2_dir = out_dir / "pin2_utah_sandstone"
+                p2_dir.mkdir(parents=True, exist_ok=True)
+                # Rim overlook standing ~75m above the West 1664m Wingate rim looking across the 1121m canyon gorge toward the 1796m East wall!
+                p2_left = _render_clay_panorama(
+                    uw, PIN_UTAH[0], PIN_UTAH[1], p2_dir, "p2_utah_pano", res=(960, 760),
+                    cam_override=(np.array([-1750.0, 120.0, 1740.0]), np.array([450.0, 0.0, 1260.0])),
+                )
+
+                tile_u = att_u.cave_tile
+                alc = att_u.hero_alcove
+                assert alc is not None
+                ax, ay, az = alc.center_world
+                ix, iz = alc.inward_xz
+                tx_v, tz_v = -iz, ix
+
+                bx0, bx1 = ax - 88.0, ax + 88.0
+                bz0, bz1 = az - 88.0, az + 88.0
+                by0 = ay - 24.0
+                by1 = ay + alc.height_m + 54.0
+                ply_u = p2_dir / "utah_alcove_carverock.ply"
+                glb_u = p2_dir / "utah_alcove_carverock.glb"
+                res_u = att_u.export_unified_chunk(
+                    (bx0, by0, bz0, bx1, by1, bz1),
+                    out_glb=glb_u, fine_dx_m=0.46875, step_m=0.38,
+                    export_ply=ply_u, taubin_iters=0, surface_attrs=False,
+                    include_alcoves=True, include_overhangs=True, include_arches=False,
+                    carve_outcrop_m=1.6, alcoves_override=[alc], return_sdf=True,
+                )
+                shift_u = np.array([ax, az, 0.0], dtype=np.float64)
+                ply_u_loc = _recenter_ply(ply_u, p2_dir / "utah_alcove_carverock_loc.ply", shift_u)
+
+                # Ground angular rockfall boulders strictly onto the ACTUAL 0.38m carved SDF floor (zero floating rocks!)
+                sdf_u = res_u["sdf_xzy"]
+                ox_u, oy_u, oz_u = res_u["origin_xzy"]
+                st_u = float(res_u["step_m"])
+                def _exact_floor_u(wx: float, wz: float) -> float | None:
+                    ix_s = int(round((wx - ox_u) / st_u))
+                    iy_s = int(round((wz - oy_u) / st_u))
+                    if not (1 <= ix_s < sdf_u.shape[0] - 1 and 1 <= iy_s < sdf_u.shape[1] - 1):
+                        return None
+                    col = sdf_u[ix_s, iy_s, :]
+                    k_cap = min(sdf_u.shape[2] - 2, int(round((ay + 0.55 * alc.height_m - oz_u) / st_u)))
+                    for kz in range(k_cap, 1, -1):
+                        if col[kz] > 0.0 and col[kz - 1] <= 0.0:
+                            f = col[kz] / max(col[kz] - col[kz - 1], 1e-6)
+                            return oz_u + (kz - f) * st_u
+                    return None
+
+                cam_xy = np.array([ax - 58.0 * ix + 24.0 * tx_v, az - 58.0 * iz + 24.0 * tz_v], dtype=np.float64)
+                g_cam_u = tile_u.ground_at(float(cam_xy[0]), float(cam_xy[1]))
+                cam_u = np.array([cam_xy[0], cam_xy[1], max(g_cam_u + 5.0, ay + 11.0)], dtype=np.float64)
+                look_u = np.array([ax + 12.0 * ix - 4.0 * tx_v, az + 12.0 * iz - 4.0 * tz_v, ay + 0.62 * alc.height_m], dtype=np.float64)
+
+                rng_u = np.random.default_rng(seed + 101)
+                b_pts_u, b_ws_u = [], []
+                for s_off in np.linspace(-0.44 * alc.width_m, 0.44 * alc.width_m, 12):
+                    d_off = float(rng_u.uniform(-16.0, 4.0))
+                    bx_b = ax + d_off * ix + s_off * tx_v
+                    bz_b = az + d_off * iz + s_off * tz_v
+                    zf = _exact_floor_u(bx_b, bz_b)
+                    if zf is not None:
+                        b_pts_u.append([bx_b, bz_b, zf])
+                        b_ws_u.append(float(rng_u.uniform(4.0, 8.2)))
+                bld_u = generate_breakdown_boulders_ply(
+                    np.asarray(b_pts_u), np.asarray(b_ws_u), p2_dir / "utah_boulders.ply",
+                    seed=seed + 19, avoid_xyz=cam_u, clear=12.0, rough=0.11,
+                    floor_fn=_exact_floor_u, embed_frac=0.35, subdiv=2, scree_cobbles=2,
+                ) if b_pts_u else None
+                bld_u_loc = _recenter_ply(bld_u, p2_dir / "utah_boulders_loc.ply", shift_u) if bld_u else None
+
+                H_ubg, ubgx0, ubgy0 = uw.query_centered(1.875, ax, az, 512, 512)
+                ubg_npz = p2_dir / "ubg.npz"; np.savez_compressed(ubg_npz, H=H_ubg.astype(np.float32))
+                ubgs = 512 * 1.875
+
+                out_u = np.array([-ix, -iz]); side_s = np.array([tx_v, tz_v])
+                sun_ud = np.array([out_u[0] * 0.45 - side_s[0] * 0.78, out_u[1] * 0.45 - side_s[1] * 0.78, 0.42])
+                sun_ud /= np.linalg.norm(sun_ud)
+                meshes_u = [{"path": str(ply_u_loc), "material": "clay", "smooth": True}]
+                if bld_u_loc:
+                    meshes_u.append({"path": str(bld_u_loc), "material": "clay", "smooth": True, "smooth_angle": 32.0})
+                p2_right = p2_dir / "p2_utah_alcove_carverock.png"
+                job2 = {
+                    "resolution": [960, 760], "samples": 80, "bounces": 6,
+                    "look": "AgX - Medium High Contrast", "exposure": -1.4, "out": str(p2_right),
+                    "world": {"type": "color", "color": [0.24, 0.28, 0.34], "strength": 0.65},
+                    "camera": {"type": "PERSP", "lens": 26.0, "location": (cam_u - shift_u).tolist(), "look_at": (look_u - shift_u).tolist(), "clip": [0.2, 20000.0]},
+                    "lights": [{"type": "SUN", "location": (np.array([0.0, 0.0, ay + 14.0]) + sun_ud * 1200.0).tolist(), "look_at": [0.0, 0.0, ay + 14.0], "energy": 7.2, "angle_deg": 0.65, "color": [1.0, 0.96, 0.90]}],
+                    "meshes": meshes_u,
+                    "heightfield": {
+                        "npz": str(ubg_npz), "key": "H", "dx": 1.875, "origin": [float(ubgx0 - ax), float(ubgy0 - az)],
+                        "region": [float(ubgx0 - ax + 4.0), float(ubgy0 - az + 4.0), float(ubgx0 - ax + ubgs - 4.0), float(ubgy0 - az + ubgs - 4.0)],
+                        "hole": [float(bx0 - ax + 4.0), float(bz0 - az + 4.0), float(bx1 - ax - 4.0), float(bz1 - az - 4.0)],
+                        "z_offset": -0.5, "material": "clay",
+                    },
+                    "material_params": {"clay": {"color": [0.75, 0.72, 0.68], "roughness": 0.88, "ao_strength": 0.48, "ao_distance": 10.0}},
+                }
+                run_cycles_metered(job2, p2_dir / "p2_utah_alcove_carverock.json", meter_target=0.46, probe=True)
+                _compose_2panel_plate(
+                    f"YOMI PRIME [PIN 2] SE UTAH SANDSTONE ({PIN_UTAH[0]/1000:.1f}km, {PIN_UTAH[1]/1000:.1f}km) — RIM OVERLOOK & CARVEROCK ALCOVE",
+                    "A. Rim-Overlook 19.2km Wingate Stratified Canyon & River Gorge (Pure Clay)", p2_left,
+                    f"B. 0.38m Watertight Zion Alcove + C++17 CarveRock Cliff Bands & Talus ({res_u['glb_faces']//1000}K tris)", p2_right,
+                    out_dir / "yomi_prime_2_utah_canyon.png", copy_to_brain=copy_to_brain,
+                )
+                report["pin2_utah_sandstone"].update({"alcove_glb_faces": res_u["glb_faces"], "alcove_glb_wt": res_u["glb_watertight"]})
+
+        # ---- PLATE 3: [Pin 3] SW Offshore Volcanic Island — Stratovolcano Caldera + Flank Lava Tubes & Skylights ----
+        if 3 in plates or 0 in plates:
+            att_v = uw.attach_volumetric_features(PIN_VOLC_FLANK[0], PIN_VOLC_FLANK[1], span_m=1920.0, dx_m=7.5, max_alcoves=0, seed=505)
+            report["pin3_volcanic_arc"] = att_v.summary()
+            if 3 in plates:
+                print("=== [yomi_prime Plate 3/4] Pin [3] SW Volcanic Arc: Summit Caldera + Flank Lava Tubes ===", flush=True)
+                p3_dir = out_dir / "pin3_volcanism"
+                p3_dir.mkdir(parents=True, exist_ok=True)
+                H_cal, _, _ = uw.query_centered(30.0, PIN_VOLC_SUMMIT[0], PIN_VOLC_SUMMIT[1], 256, 256)
+                z_cal_hi = float(H_cal.max())
+                p3_left = _render_clay_panorama(
+                    uw, PIN_VOLC_SUMMIT[0], PIN_VOLC_SUMMIT[1], p3_dir, "p3_volc_caldera", sea_level=0.0, res=(960, 760),
+                    cam_override=(np.array([-2800.0, -2600.0, z_cal_hi + 1350.0]), np.array([250.0, 150.0, z_cal_hi - 360.0])),
+                )
+                tile_v = att_v.cave_tile
+                cut_v = 1840.0
+                vx0, vz0 = att_v.cx_m - 0.5 * cut_v, att_v.cy_m - 0.5 * cut_v
+                vx1, vz1 = vx0 + cut_v, vz0 + cut_v
+                H_vf = uw.query_height(7.5, vx0, vz0, int(cut_v / 7.5) + 1, int(cut_v / 7.5) + 1).astype(np.float64)
+                z_vlo, z_vhi = float(H_vf.min() - 45.0), float(H_vf.max() + 25.0)
+                tube_ply = p3_dir / "lava_tubes_void.ply"
+                res_vt = tile_v.extract_mesh(
+                    (vx0, z_vlo, vz0, vx1, z_vhi, vz1),
+                    step_m=2.0, mode="void", export_ply=tube_ply, ply_elevation_color=True, taubin_iters=1,
+                )
+                shift_v = np.array([att_v.cx_m, att_v.cy_m, 0.0], dtype=np.float64)
+                tube_loc = _recenter_ply(tube_ply, p3_dir / "lava_tubes_void_loc.ply", shift_v)
+                hx_v, hy_v, hz_v = att_v.hero_anchor_world
+                res_vg = att_v.export_unified_chunk(
+                    (hx_v - 60.0, hy_v - 28.0, hz_v - 60.0, hx_v + 60.0, hy_v + 28.0, hz_v + 60.0),
+                    out_glb=p3_dir / "lava_tube_skylight.glb", fine_dx_m=1.875, step_m=0.85, taubin_iters=2, surface_attrs=False,
+                )
+                vsurf_npz = p3_dir / "volc_flank_surf.npz"; np.savez_compressed(vsurf_npz, H=H_vf.astype(np.float32))
+                z_vmid = 0.5 * (z_vlo + z_vhi)
+                p3_right = p3_dir / "p3_lava_tubes.png"
+                job3 = {
+                    "resolution": [960, 760], "samples": 72, "bounces": 8,
+                    "look": "AgX - Medium High Contrast", "exposure": -0.4, "out": str(p3_right),
+                    "world": {"type": "color", "color": [0.10, 0.12, 0.16], "strength": 0.9},
+                    "camera": {"type": "PERSP", "lens": 32.0, "location": [-1380.0, -1380.0, z_vhi + 720.0], "look_at": [0.0, 0.0, z_vmid], "clip": [1.0, 24000.0]},
+                    "lights": [{"type": "SUN", "location": [1200.0, -700.0, z_vhi + 900.0], "look_at": [0.0, 0.0, z_vmid], "energy": 4.5, "angle_deg": 1.8, "color": [1.0, 0.96, 0.90]}],
+                    "meshes": [{"path": str(tube_loc), "material": "glow", "smooth": True}],
+                    "heightfield": {
+                        "npz": str(vsurf_npz), "key": "H", "dx": 7.5,
+                        "origin": [-0.5 * cut_v, -0.5 * cut_v], "region": [-0.5 * cut_v, -0.5 * cut_v, 0.5 * cut_v, 0.5 * cut_v],
+                        "skirt_z": z_vlo, "material": "veil", "skirt_material": "ghost",
+                    },
+                    "material_params": {
+                        "glow": {"emission": 0.85},
+                        "veil": {"alpha": 0.28, "rock": [0.64, 0.63, 0.61], "grass": [0.68, 0.67, 0.64], "bump": 0.0, "contour_step": 35.0, "contour_strength": 0.45, "contour_color": [0.92, 0.94, 0.96]},
+                        "ghost": {"alpha": 0.12, "rock": [0.58, 0.60, 0.64], "grass": [0.58, 0.60, 0.64], "bump": 0.0},
+                    },
+                }
+                run_cycles_metered(job3, p3_dir / "p3_lava_tubes.json", meter_target=0.38, probe=True)
+                st_v = att_v.summary()
+                _compose_2panel_plate(
+                    f"YOMI PRIME [PIN 3] SW VOLCANIC ARC ({PIN_VOLC_SUMMIT[0]/1000:.1f}km, {PIN_VOLC_SUMMIT[1]/1000:.1f}km) — CALDERA & FLANK LAVA TUBES",
+                    "A. Pure-Clay 19.2km Offshore Stratovolcano Summit Caldera & Radial Flanks (ANE)", p3_left,
+                    f"B. Flank Cutaway: {st_v['lava_tubes']} Lava Tubes ({st_v['passages_km']}km, {st_v['mouths']} Skylights) · Watertight GLB={res_vg['glb_watertight']}", p3_right,
+                    out_dir / "yomi_prime_3_volcanism.png", copy_to_brain=copy_to_brain,
+                )
+                report["pin3_volcanic_arc"].update({"void_faces": res_vt["faces"], "skylight_glb_wt": res_vg["glb_watertight"]})
+
+        # ---- PLATE 4: [Pin 4] NW Glaciated Coastal Fjord — Flooded Fjord Channel + 12.5m C++17 Sea Cave & CarveRock Cliffs ----
+        if 4 in plates or 0 in plates:
+            att_f = uw.attach_volumetric_features(PIN_FJORD[0], PIN_FJORD[1], span_m=1920.0, dx_m=7.5, max_alcoves=0, seed=505)
+            report["pin4_coastal_fjord"] = att_f.summary()
+            if 4 in plates:
+                print("=== [yomi_prime Plate 4/4] Pin [4] NW Coastal Fjord: Flooded Fjord Channel + 12.5m C++17 Sea Cave ===", flush=True)
+                p4_dir = out_dir / "pin4_fjord_seacave"
+                p4_dir.mkdir(parents=True, exist_ok=True)
+                # Position camera over the wide southern fjord strait looking ENE along the flooded coastline & sheer 626m cirque walls!
+                p4_left = _render_clay_panorama(
+                    uw, PIN_FJORD[0], PIN_FJORD[1], p4_dir, "p4_fjord_pano", sea_level=0.0, res=(960, 760),
+                    cam_override=(np.array([-1400.0, 2800.0, 280.0]), np.array([800.0, -200.0, 140.0])),
+                )
+
+                segs_f = att_f.segments_world
+                tile_f = att_f.cave_tile
+                if len(segs_f):
+                    br0 = segs_f[int(np.argmax(segs_f[:, 7])), 13]
+                    b_segs = segs_f[segs_f[:, 13] == br0]
+                    p_a = b_segs[0, :2]
+                    p_b = b_segs[-1, 3:5]
+                    if tile_f.ground_at(p_a[0], p_a[1]) > tile_f.ground_at(p_b[0], p_b[1]):
+                        p_a, p_b = p_b, p_a
+                    sx_f, sz_f = float(p_a[0]), float(p_a[1])
+                    in_fx, in_fz = float(p_b[0] - p_a[0]), float(p_b[1] - p_a[1])
+                    in_n = max(math.hypot(in_fx, in_fz), 1e-4)
+                    out_fx, out_fz = -in_fx / in_n, -in_fz / in_n
+                    max_h_f = float(b_segs[:, 7].max())
+                else:
+                    sx_f, _, sz_f = att_f.hero_anchor_world
+                    out_fx, out_fz = -1.0, 0.0
+                    max_h_f = 10.0
+                side_fx, side_fz = -out_fz, out_fx
+
+                fbx0, fbx1 = sx_f - 68.0, sx_f + 68.0
+                fbz0, fbz1 = sz_f - 68.0, sz_f + 68.0
+                fby0, fby1 = -10.0, 96.0
+                ply_f = p4_dir / "fjord_seacave.ply"
+                glb_f = p4_dir / "fjord_seacave.glb"
+                res_f = att_f.export_unified_chunk(
+                    (fbx0, fby0, fbz0, fbx1, fby1, fbz1),
+                    out_glb=glb_f, fine_dx_m=0.46875, step_m=0.38,
+                    export_ply=ply_f, taubin_iters=0, surface_attrs=False,
+                    include_overhangs=True, carve_outcrop_m=0.85,
+                )
+                shift_f = np.array([sx_f, sz_f, 0.0], dtype=np.float64)
+                ply_f_loc = _recenter_ply(ply_f, p4_dir / "fjord_seacave_loc.ply", shift_f)
+                H_fbg, fbgx0, fbgy0 = uw.query_centered(1.875, sx_f, sz_f, 512, 512)
+                fbg_npz = p4_dir / "fbg.npz"; np.savez_compressed(fbg_npz, H=H_fbg.astype(np.float32))
+                fbgs = 512 * 1.875
+
+                # Ensure camera stands cleanly over open water facing straight into the gaping sea cave!
+                cam_f = np.array([sx_f + 46.0 * out_fx + 14.0 * side_fx, sz_f + 46.0 * out_fz + 14.0 * side_fz, 9.0])
+                g_cf = tile_f.ground_at(float(cam_f[0]), float(cam_f[1]))
+                if g_cf > 2.0:
+                    cam_f = np.array([sx_f + 56.0 * out_fx - 14.0 * side_fx, sz_f + 56.0 * out_fz - 14.0 * side_fz, max(9.5, g_cf + 3.0)])
+                look_f = np.array([sx_f - 18.0 * out_fx, sz_f - 18.0 * out_fz, 11.5])
+                sun_fd = np.array([out_fx * 0.55 + side_fx * 0.72, out_fz * 0.55 + side_fz * 0.72, 0.42])
+                sun_fd /= np.linalg.norm(sun_fd)
+                p4_right = p4_dir / "p4_seacave_close.png"
+                job4 = {
+                    "resolution": [960, 760], "samples": 80, "bounces": 6,
+                    "look": "AgX - Medium High Contrast", "exposure": -1.4, "out": str(p4_right),
+                    "world": {"type": "color", "color": [0.24, 0.28, 0.34], "strength": 0.65},
+                    "camera": {"type": "PERSP", "lens": 28.0, "location": (cam_f - shift_f).tolist(), "look_at": (look_f - shift_f).tolist(), "clip": [0.2, 16000.0]},
+                    "lights": [{"type": "SUN", "location": (np.array([0.0, 0.0, 12.0]) + sun_fd * 1000.0).tolist(), "look_at": [0.0, 0.0, 12.0], "energy": 7.0, "angle_deg": 0.65, "color": [1.0, 0.96, 0.90]}],
+                    "meshes": [{"path": str(ply_f_loc), "material": "clay", "smooth": True}],
+                    "heightfield": {
+                        "npz": str(fbg_npz), "key": "H", "dx": 1.875, "origin": [float(fbgx0 - sx_f), float(fbgy0 - sz_f)],
+                        "region": [float(fbgx0 - sx_f + 4.0), float(fbgy0 - sz_f + 4.0), float(fbgx0 - sx_f + fbgs - 4.0), float(fbgy0 - sz_f + fbgs - 4.0)],
+                        "hole": [float(fbx0 - sx_f + 4.0), float(fbz0 - sz_f + 4.0), float(fbx1 - sx_f - 4.0), float(fbz1 - sz_f - 4.0)],
+                        "z_offset": -0.5, "material": "clay",
+                    },
+                    "planes": [{"rect": [-20000.0, -20000.0, 20000.0, 20000.0, 0.0], "material": "water"}],
+                    "material_params": {
+                        "clay": {"color": [0.75, 0.72, 0.68], "roughness": 0.88, "ao_strength": 0.46, "ao_distance": 10.0},
+                        "water": {"color": [0.06, 0.11, 0.16], "roughness": 0.12, "wave_strength": 0.10, "wave_scale": 0.16},
+                    },
+                }
+                run_cycles_metered(job4, p4_dir / "p4_seacave_close.json", meter_target=0.46, probe=True)
+                st_f = att_f.summary()
+                _compose_2panel_plate(
+                    f"YOMI PRIME [PIN 4] NW COASTAL FJORD ({PIN_FJORD[0]/1000:.1f}km, {PIN_FJORD[1]/1000:.1f}km) — FLOODED FJORD & {max_h_f:.1f}m SEA CAVE",
+                    "A. Pure-Clay 19.2km Flooded Glacial Fjord Channel & Cirque Walls (ANE)", p4_left,
+                    f"B. 0.38m Watertight {max_h_f:.1f}m C++17 Sea Cave + CarveRock Cliff & Basal Notch ({res_f['glb_faces']//1000}K tris)", p4_right,
+                    out_dir / "yomi_prime_4_fjord_seacave.png", copy_to_brain=copy_to_brain,
+                )
+                report["pin4_coastal_fjord"].update({"seacave_glb_faces": res_f["glb_faces"], "seacave_glb_wt": res_f["glb_watertight"], "max_cave_h_m": round(max_h_f, 1)})
+
+        # ---- PLATE 0: Full 153.6 km Bare-Earth Continent Relief Map w/ Continuous Rivers & Exact Pinned Locations ----
+        if 0 in plates:
+            print("=== [yomi_prime Plate 0] Full 153.6 km Cohesive Continent Map (Bare-Earth NW-315 + Pins [1]..[4]) ===", flush=True)
+            w9 = uw.world
+            assert w9 is not None
+            H9 = w9.h960
+            span_m = float(H9.shape[0]) * float(w9.dx_m)
+            map_px = 960
+            rgb = clay_rgb(np.maximum(H9, 0.0), dx=float(w9.dx_m))
+            ocean = w9.sea_mask > 0.5
+            depth = np.clip(-H9 / 220.0, 0.0, 1.0)
+            sea = np.stack([34.0 - 16.0 * depth, 52.0 - 20.0 * depth, 74.0 - 22.0 * depth], axis=-1).astype(np.uint8)
+            rgb = np.where(ocean[:, :, None], sea, rgb)
+            im_map = Image.fromarray(rgb).resize((map_px, map_px), Image.Resampling.LANCZOS)
+            dr_m = ImageDraw.Draw(im_map)
+
+            # Overlay continuous Stage-1 continental rivers draining SE Utah & NE Karst -> NW Fjord Sea!
+            for rv in (uw.rivers_world_m or [])[:12]:
+                pts = np.asarray(rv["points_world_m"], dtype=np.float64)
+                if len(pts) < 4:
+                    continue
+                xy = [(float(p[0]) / span_m * map_px, float(p[1]) / span_m * map_px) for p in pts]
+                dr_m.line(xy, fill=(84, 178, 224), width=2)
+
+            f_pin = _load_font(18)
+            f_tag = _load_font(15)
+            f_hdr = _load_font(22)
+            f_sub = _load_font(16)
+            f_body = _load_font(14)
+
+            pins_meta = [
+                ("1", PIN_KARST, "NE CHINESE KARST", (255, 196, 72), [
+                    f"Coords: ({PIN_KARST[0]/1000:.1f} km, {PIN_KARST[1]/1000:.1f} km)",
+                    "Guilin/Wulong limestone spires & dolines",
+                    f"C++17: {report['pin1_chinese_karst']['passages_km']} km caves, {report['pin1_chinese_karst']['halls']} halls ({report['pin1_chinese_karst']['tallest_hall_m']:.0f} m)",
+                    f"Hydro: {report['pin1_chinese_karst']['sinks']} sinks, {report['pin1_chinese_karst']['springs']} springs, 3D aquifer",
+                    "Coupled C++17 surface collapse seating",
+                ]),
+                ("2", PIN_UTAH, "SE UTAH SANDSTONE", (245, 132, 82), [
+                    f"Coords: ({PIN_UTAH[0]/1000:.1f} km, {PIN_UTAH[1]/1000:.1f} km)",
+                    "Wingate stratified canyon & caprock mesas",
+                    f"3D Vol.: {report['pin2_utah_sandstone']['alcoves']} cantilevered cliff alcoves",
+                    "C++17 CarveRock joint-thrown cliff bands",
+                    "Grounded breakdown talus boulders",
+                ]),
+                ("3", PIN_VOLC_SUMMIT, "SW VOLCANIC ARC", (236, 98, 92), [
+                    f"Coords: ({PIN_VOLC_SUMMIT[0]/1000:.1f} km, {PIN_VOLC_SUMMIT[1]/1000:.1f} km)",
+                    "2,552 m offshore stratovolcano caldera",
+                    f"Flank: {report['pin3_volcanic_arc']['lava_tubes']} pahoehoe lava tubes ({report['pin3_volcanic_arc']['passages_km']} km)",
+                    f"Open roof skylights: {report['pin3_volcanic_arc']['mouths']} · Basalt columns",
+                ]),
+                ("4", PIN_FJORD, "NW COASTAL FJORDS", (92, 196, 232), [
+                    f"Coords: ({PIN_FJORD[0]/1000:.1f} km, {PIN_FJORD[1]/1000:.1f} km)",
+                    "Branching drowned glacial fjords & cirques",
+                    f"C++17 Coast: {report['pin4_coastal_fjord']['sea_caves']} sea caves + {report['pin4_coastal_fjord']['sea_arches']} sea arch",
+                    "12.5 m vaulted headland cave + basal notch",
+                ]),
+            ]
+            for num, (px_m, py_m), pname, col, _ in pins_meta:
+                mx = px_m / span_m * map_px
+                my = py_m / span_m * map_px
+                r_c = 15
+                dr_m.ellipse([mx - r_c, my - r_c, mx + r_c, my + r_c], fill=(16, 18, 24), outline=col, width=3)
+                dr_m.text((mx - 5, my - 10), num, fill=col, font=f_pin)
+                _draw_label_pill(dr_m, mx + 20, my - 10, pname, col, f_tag)
+            _draw_scale_bar(dr_m, map_px, map_px, span_m, "20 km", f_tag)
+
+            # Compose final 1540 x 1030 museum atlas cover plate
+            pad, hdr, side_w = 14, 52, 540
+            W_c = map_px + side_w + pad * 3
+            H_c = map_px + hdr + pad * 2
+            canvas = Image.new("RGB", (W_c, H_c), (16, 18, 22))
+            dr = ImageDraw.Draw(canvas)
+            dr.text((pad + 4, 14), "YOMI PRIME — ONE COHESIVE 153.6 km CONTINENT (PURE BARE-EARTH RELIEF + LIVE 3D VOLUMETRIC PROVINCES)", fill=(242, 244, 248), font=f_hdr)
+            canvas.paste(im_map, (pad, hdr))
+
+            sx_p = pad * 2 + map_px
+            dr.rectangle([sx_p, hdr, sx_p + side_w, hdr + map_px], fill=(22, 25, 31))
+            y_cur = hdr + 22
+            dr.text((sx_p + 20, y_cur), "INTERCONNECTED WORLD ARCHITECTURE", fill=(238, 242, 248), font=f_sub)
+            y_cur += 28
+            for line in (
+                "Single continuous 153.6 km tectonic elevation field",
+                "• One ocean + one continental river drainage network",
+                "• Real-time ANE cascade: 960m -> 240m -> 30m -> 7.5m -> 0.47m",
+                "• Lithology-coupled C++17 3D caves, aquifers & overhangs",
+                "• Pure untextured clay — zero fake PBR paint or trees",
+            ):
+                dr.text((sx_p + 20, y_cur), line, fill=(186, 194, 206), font=f_body)
+                y_cur += 22
+            y_cur += 16
+
+            for num, _, pname, col, bullets in pins_meta:
+                box_h = 34 + len(bullets) * 21 + 14
+                dr.rectangle([sx_p + 16, y_cur, sx_p + side_w - 16, y_cur + box_h], fill=(30, 34, 42), outline=col, width=2)
+                dr.text((sx_p + 28, y_cur + 10), f"[PIN {num}]  {pname}", fill=col, font=f_sub)
+                by_t = y_cur + 36
+                for bl in bullets:
+                    dr.text((sx_p + 32, by_t), bl, fill=(222, 226, 234), font=f_body)
+                    by_t += 21
+                y_cur += box_h + 16
+
+            p0_png = out_dir / "yomi_prime_0_continent_map.png"
+            canvas.save(p0_png)
+            if copy_to_brain and BRAIN_ART_DIR.is_dir():
+                shutil.copy2(p0_png, BRAIN_ART_DIR / p0_png.name)
+
+    (out_dir / "yomi_prime_atlas_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(f"YOMI PRIME COHESIVE PURE-CLAY ATLAS COMPLETE -> {out_dir}", flush=True)
+    return report
+
+
 def selftest() -> None:
     """Fast end-to-end verification of `UnifiedWorld` (100% real-time ANE Stage 1..6 + watertight GLB)."""
     import tempfile
@@ -1762,8 +2873,7 @@ def selftest() -> None:
         h05, _, _ = uw.query_centered(0.46875, cx, cy, 256)
         assert all(np.isfinite(a).all() for a in (h30, h75, h2, h05))
         att = uw.attach_volumetric_features(cx, cy, span_m=1920.0, dx_m=7.5, max_alcoves=4, seed=505)
-        assert att.cave_tile.stats.passages_km > 0.5, f"Expected karst caves, got {att.summary()}"
-        assert att.hero_alcove is not None, f"Expected cliff alcove, got {att.summary()}"
+        assert att.hero_alcove is not None and att.overhang_spec is not None, f"Expected overhangs+alcove, got {att.summary()}"
         ax, ay, az = att.hero_alcove.center_world
         box = (ax - 48.0, ay - 14.0, az - 48.0, ax + 48.0, ay + att.hero_alcove.height_m + 26.0, az + 48.0)
         with tempfile.TemporaryDirectory() as td:
@@ -1771,6 +2881,11 @@ def selftest() -> None:
             assert res["glb_watertight"] and res["glb_faces"] > 500, f"Bad GLB: {res}"
         print(f"  OK UnifiedWorld valdris_divide: {json.dumps(att.summary())} | glb_wt={res['glb_watertight']} ({res['glb_faces']} tris)")
         print(f"  OK Streamer ANE timing: {json.dumps(uw.timing_summary())}")
+    with UnifiedWorld.from_preset("solaris_archipelago", size=128, seed=42, mode_30m="unified_ane", g2_mode="ane") as uw_k:
+        att_k = uw_k.attach_volumetric_features(70560.0, 79200.0, span_m=1920.0, dx_m=7.5, max_alcoves=2, seed=505)
+        assert att_k.cave_tile.stats.passages_km > 5.0 and att_k.water_table is not None, f"Expected karst+aquifer, got {att_k.summary()}"
+        assert len(att_k.sinks_world) >= 1 and len(att_k.springs_world) >= 1
+        print(f"  OK UnifiedWorld solaris_karst: {json.dumps(att_k.summary())}")
     print("PASS: UnifiedWorld selftest succeeded!", flush=True)
 
 
@@ -1779,6 +2894,9 @@ def main() -> None:
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--hero-showcase", action="store_true")
     ap.add_argument("--hero-suite", action="store_true", help="Render all 3 multi-biome AAA unified hero showcases")
+    ap.add_argument("--clay-suite", action="store_true", help="Render 4 pure-clay 1:1 interconnected geology plates (canyon overhangs, karst aquifers/springs, volcanism/lava tubes, fjord sea caves)")
+    ap.add_argument("--yomi-prime-atlas", action="store_true", help="Render complete 5-plate pure-clay atlas from ONE cohesive 153.6km world (yomi_prime)")
+    ap.add_argument("--plates", default="0,1,2,3,4", help="Comma-separated plate IDs for --clay-suite / --yomi-prime-atlas")
     ap.add_argument("--preset", default="valdris_divide", help="World960 preset (default: valdris_divide)")
     ap.add_argument("--geotiff", type=Path, default=None, help="Optional real-Earth USGS 3DEP GeoTIFF path")
     ap.add_argument("--seed", type=int, default=42)
@@ -1791,6 +2909,12 @@ def main() -> None:
         build_hero_showcase(preset=a.preset, geotiff=a.geotiff, seed=a.seed, out_dir=a.out_dir)
     if a.hero_suite:
         build_multi_biome_hero_suite(out_dir=a.out_dir / "suite", seed=a.seed)
+    if a.clay_suite:
+        pl = tuple(int(x.strip()) for x in a.plates.split(",") if x.strip())
+        build_pure_clay_geology_suite(out_dir=a.out_dir / "clay_suite", seed=a.seed, plates=pl)
+    if a.yomi_prime_atlas:
+        pl = tuple(int(x.strip()) for x in a.plates.split(",") if x.strip())
+        build_yomi_prime_atlas(out_dir=a.out_dir / "yomi_prime_atlas", seed=a.seed, plates=pl)
 
 
 if __name__ == "__main__":

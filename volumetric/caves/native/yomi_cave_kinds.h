@@ -327,10 +327,13 @@ inline Site grow(const Input& in) {
     }
     const bool shore = !std::isnan(in.sea) && in.shore_rock != ROCK_SAND && in.shore_rock >= 0;
     const bool lava = in.rock_id == ROCK_VOLCANIC;
-    if (!lava && !shore) return S;
-    if (S.ground.empty()) {   // (a tile with no karst: its own tables)
-        if (shore || lava) window_joints(in, jd);
+    if (S.ground.empty()) {   // (a non-karst tile such as sandstone, volcanic or coast: build its CarveRock beds & joints!)
+        window_joints(in, jd);
         plain_tables(S, in, jd);
+    }
+    if (!lava && !shore) {
+        S.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return S;
     }
     // (the share joined to the surface over every kind's length: the karst's by its graph, the others' by passage)
     double all = S.passages_km * 1000.0, joined = S.connected_share * all;

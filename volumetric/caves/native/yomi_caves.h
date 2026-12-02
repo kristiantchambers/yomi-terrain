@@ -113,4 +113,15 @@ int yomi_caves_site_rock_info(const void* site, double* part_out, double* rates_
 // Evaluates bed undulation (nx*ny) and joint plane offsets/apertures (i1 - i0 + 1) using exact C++ CarveRock parameters.
 void yomi_caves_site_rock_fields(const void* site, double ox, double oy, int nx, int ny, double h_und, double* und_out,
                                  int k_joint, int64_t i0, int64_t i1, double* pos_out, double* ap_out);
+// Active aquifer hydraulic head / water-table grid (gny * gnx doubles, site frame); returns cell count.
+int yomi_caves_site_water_table(const void* site, double* out, int cap);
+// Karst surface seating delta (S->ground[k] - S->ground_orig[k]: dolines, blind valleys, spring pocket valleys, collapse skylights).
+int yomi_caves_site_seated_delta(const void* site, double* out, int cap);
+// Active karst sinks / swallets / dolines: rows of 5 doubles [x, y, z, km2, kind] (site frame); returns sink count.
+int yomi_caves_site_sinks(const void* site, double* out, int cap);
+// Surface resurgence springs & paleo spring mouths: rows of 5 doubles [x, y, z, active_today, discharge_m3s] (site frame).
+int yomi_caves_site_springs(const void* site, double* out, int cap);
+// Evaluate carve_native's authentic CarveRock undulating joint-thrown cliff-band outcrop field on an (sx, sy, sz) grid.
+void yomi_caves_site_outcrop_field(const void* site, double x0, double y0, double z0, int sx, int sy, int sz,
+                                   double step, double outcrop_m, double* out);
 }

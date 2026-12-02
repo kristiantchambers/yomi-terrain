@@ -720,4 +720,104 @@ void yomi_caves_site_rock_fields(const void* site, double ox, double oy, int nx,
         carve_joint_planes(&S->rp, k_joint, i0, i1, pos_out, ap_out);
     }
 }
+int yomi_caves_site_water_table(const void* site, double* out, int cap) {
+    const auto* S = static_cast<const yomi::caves::Site*>(site);
+    const int n = int(S->water_table.size());
+    if (out != nullptr && cap >= n && n > 0) {
+        std::copy(S->water_table.begin(), S->water_table.end(), out);
+    }
+    return n;
+}
+int yomi_caves_site_seated_delta(const void* site, double* out, int cap) {
+    const auto* S = static_cast<const yomi::caves::Site*>(site);
+    const int n = int(std::min(S->ground.size(), S->ground_orig.size()));
+    if (out != nullptr && cap >= n && n > 0) {
+        for (int k = 0; k < n; ++k) {
+            out[k] = S->ground[size_t(k)] - S->ground_orig[size_t(k)];
+        }
+    }
+    return n;
+}
+int yomi_caves_site_sinks(const void* site, double* out, int cap) {
+    const auto* S = static_cast<const yomi::caves::Site*>(site);
+    const int n = int(S->sinks_out.size() / 5);
+    if (out != nullptr && cap > 0 && n > 0) {
+        const int m = std::min(n, cap);
+        std::copy(S->sinks_out.begin(), S->sinks_out.begin() + size_t(m) * 5, out);
+    }
+    return n;
+}
+int yomi_caves_site_springs(const void* site, double* out, int cap) {
+    const auto* S = static_cast<const yomi::caves::Site*>(site);
+    const int n = int(S->springs_out.size() / 5);
+    if (out != nullptr && cap > 0 && n > 0) {
+        const int m = std::min(n, cap);
+        std::copy(S->springs_out.begin(), S->springs_out.begin() + size_t(m) * 5, out);
+    }
+    return n;
+}
+void yomi_caves_site_outcrop_field(const void* site, double x0, double y0, double z0, int sx, int sy, int sz,
+                                   double step, double outcrop_m, double* out) {
+    const auto* S = static_cast<const yomi::caves::Site*>(site);
+    const size_t total = size_t(sx) * size_t(sy) * size_t(sz);
+    std::fill(out, out + total, 0.0);
+    if (!S || S->part.empty() || !(outcrop_m > 0.0)) return;
+
+    const CarveRock& P = S->rp;
+    const int np = int(S->part.size());
+    const double* part = S->part.data();
+    const uint8_t* hard = S->hard.data();
+    auto smooth01 = [](double t) { return t * t * (3.0 - 2.0 * t); };
+    auto clamp01 = [](double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); };
+
+    // Match carve_native.cpp's exact undulating beds + joint-block vertical throws (+-throw_amp) + gully breakup!
+    for (int ix = 0; ix < sx; ++ix) {
+        const double qx = (x0 - S->east) + ix * step;
+        for (int iz = 0; iz < sz; ++iz) {
+            const double qy = (z0 - S->north) + iz * step;
+            double und = P.und_amp * caves::fbm2s(qx, qy, P.und_wl, P.seed + 101, step)
+                       + 0.15 * caves::fbm2s(qx, qy, 8.0, P.seed + 202, step, 2);
+            double dj_min = 1e9;
+            if (P.n_joints >= 2 && P.throw_amp > 0.0) {
+                int64_t blk[2] = {0, 0};
+                for (int k = 0; k < P.n_joints; ++k) {
+                    const double t = qx * P.jn[2 * k] + qy * P.jn[2 * k + 1];
+                    const int64_t i0 = int64_t(std::floor(t / P.joint_spacing));
+                    int64_t b = i0;
+                    for (int64_t i = i0 - 1; i <= i0 + 1; ++i) {
+                        const double off = (caves::hash3(i, k, 71, P.seed) * 0.5 + 0.5) * 0.6 * P.joint_spacing;
+                        const double pos = i * P.joint_spacing + off;
+                        const double d = std::fabs(t - pos);
+                        if (d < dj_min) dj_min = d;
+                        if (i == i0 && t < pos) b = i0 - 1;
+                    }
+                    blk[k] = b;
+                }
+                und += P.throw_amp * caves::hash3(blk[0], blk[1], 0, P.seed + 303);
+            }
+            const double gully = smooth01(clamp01((caves::fbm2(qx, qy, 70.0, P.seed + 77) + 0.15) / 0.3));
+            const double j_w = std::max(0.45, 0.75 * step);
+            const double j_flute = 0.28 * std::exp(-(dj_min / j_w) * (dj_min / j_w));
+            for (int iy = 0; iy < sy; ++iy) {
+                const double qz = y0 + iy * step;
+                const double ze = qz + und;
+                // Smoothly sample bed hardness & parting groove over 1.25 * step tent (AT135 anti-aliasing: zero thin wafers!)
+                double band_sum = 0.0;
+                const double offs[3] = {-0.65 * step, 0.0, 0.65 * step};
+                const double wts[3] = {0.25, 0.50, 0.25};
+                for (int s = 0; s < 3; ++s) {
+                    const double zs = ze + offs[s];
+                    const int b = int(std::upper_bound(part, part + np, zs) - part);
+                    const double thick = (b > 0 && b < np) ? (part[b] - part[b - 1]) : 0.0;
+                    const double bd = (hard[std::min(b, np)] && thick > 1.35) ? -0.55 : 0.65;
+                    band_sum += wts[s] * bd;
+                }
+                // Positive value = inward recess (soft bed & joint slot); negative = slight hard caprock projection!
+                const double ragged = 0.18 * caves::fbm3s(qx, qy, qz, 5.5, P.seed + 88, step);
+                out[(size_t(ix) * size_t(sy) + size_t(iy)) * size_t(sz) + size_t(iz)] =
+                    outcrop_m * (band_sum * gully + j_flute + ragged);
+            }
+        }
+    }
+}
 }

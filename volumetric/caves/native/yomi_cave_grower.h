@@ -61,7 +61,11 @@ struct Site {
     int gny = 0, gnx = 0;
     double gdx = 7.5;
     // the judgment (caves.md step 2)
-    std::vector<double> openings;   // every mouth to the surface: x, y, z, width (site frame)
+    std::vector<double> openings;     // every mouth to the surface: x, y, z, width (site frame)
+    std::vector<double> water_table;  // active aquifer hydraulic head (ny x nx, site frame, metres)
+    std::vector<double> ground_orig;  // pre-seating natural ground (ny x nx) -> dH_karst = ground - ground_orig
+    std::vector<double> sinks_out;    // every active sink/swallet/doline: x, y, z, km2, kind (5 doubles/row)
+    std::vector<double> springs_out;  // every surface spring/paleo mouth: x, y, z, active_today, discharge_m3s (5 doubles/row)
     double passages_km = 0, connected_share = 0, seconds = 0;
     int segments = 0, halls = 0, sinks = 0, springs = 0, routed_sinks = 0, mouths = 0, stages = 0;
     int tubes = 0, sea_caves = 0, arches = 0;   // (step 5's kinds: yomi_cave_kinds.h)
@@ -162,6 +166,24 @@ inline Site grow_karst(const Input& in) {
     S.stages = int(net.size());
     const cavegen::Stage& now = net.back();
     S.sinks = int(now.sinks.size()); S.springs = int(now.springs.size()); S.routed_sinks = now.routed;
+    S.water_table = now.wt;
+    S.ground_orig = H;
+    for (const auto& k : now.sinks) {
+        S.sinks_out.insert(S.sinks_out.end(), {k.x, k.y, k.z, k.km2, double(k.kind)});
+    }
+    // Sum routed discharge (m3/s) arriving at each active spring node from now.edges/now.flow
+    auto spring_discharge = [&](const double* xyz) -> double {
+        if (now.nodes.empty() || now.edges.empty()) return 0.0;
+        const auto nd = cavegen::nearest_node(now.nodes, xyz);
+        if (nd.first < 0 || nd.second > 60.0) return 0.0;
+        double q_sum = 0.0;
+        for (size_t e = 0; e * 2 < now.edges.size(); ++e) {
+            if (now.edges[2 * e] == nd.first || now.edges[2 * e + 1] == nd.first) {
+                q_sum += now.flow[e];
+            }
+        }
+        return q_sum;
+    };
     // the passages
     const uint64_t seed = ::caves::region_seed(WORLD_SEED, in.tx, in.ty, 200);
     cavegen::Passages P = cavegen::passages(net, ny, nx, dx, rock.joints_deg, 1.0, seed);
@@ -215,7 +237,12 @@ inline Site grow_karst(const Input& in) {
         post_surface_springs(ny, nx, dx, Hs.data(), int64_t(q.size() / 3), q.data(), keep.data());
         for (size_t i = 0; i * 3 < q.size(); ++i) {
             spring_pts.insert(spring_pts.end(), &q[3 * i], &q[3 * i] + 3);   // (every stage's, for the entrances)
-            if (keep[i]) sp.insert(sp.end(), {q[3 * i], q[3 * i + 1], q[3 * i + 2], st + 1 == net.size() ? 1.0 : 0.0});
+            if (keep[i]) {
+                const bool is_today = (st + 1 == net.size());
+                sp.insert(sp.end(), {q[3 * i], q[3 * i + 1], q[3 * i + 2], is_today ? 1.0 : 0.0});
+                const double q_m3s = is_today ? spring_discharge(&q[3 * i]) : 0.0;
+                S.springs_out.insert(S.springs_out.end(), {q[3 * i], q[3 * i + 1], q[3 * i + 2], is_today ? 1.0 : 0.0, q_m3s});
+            }
         }
     }
     const size_t n = W.size();
