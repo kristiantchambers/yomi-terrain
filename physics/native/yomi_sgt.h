@@ -101,7 +101,7 @@ inline void run_sgt_transport_and_mass_wasting(
 
     // Parallel mini-batch SGT: accumulate thread-local delta buffers & merge cleanly every batch
     // (100% deterministic, zero race conditions, high cache locality on 18 M5 Max cores!)
-    const int n_batches = 12;
+    const int n_batches = 24;
     const int per_batch = std::max(1, p.n_particles / n_batches);
     const int nt = default_threads();
     const double inv_dx = 1.0 / std::max(dx_m, 1e-3);
@@ -257,14 +257,53 @@ inline void run_sgt_transport_and_mass_wasting(
                         if (flow_accum_out) add_f += fl_thr[size_t(t)][i];
                     }
                     // Clamp extreme single-batch spikes to preserve smooth continuous channels
-                    double max_dz = 0.14 * dx_m;
+                    double max_dz = 0.08 * dx_m;
+                    double z_prev = h_tot[i];
                     h_bed[i] += clampd(add_b, -max_dz, 0.0);
-                    h_sed[i] = std::max(0.0, h_sed[i] + clampd(add_s, -max_dz, max_dz));
+                    double new_sed = std::max(0.0, h_sed[i] + clampd(add_s, -max_dz, max_dz));
+                    // Physical base-level cap: a river entering the sea builds low-lying prograding delta lobes
+                    // near sea level (never stacks vertically into a conical mountain at the mouth!)
+                    if (has_sea && z_prev <= p.sea_level + 3.0 && add_s > 0.0) {
+                        double z_cap = p.sea_level + 3.2;
+                        if (h_bed[i] + new_sed > z_cap) {
+                            new_sed = std::max(h_sed[i], z_cap - h_bed[i]);
+                        }
+                    }
+                    h_sed[i] = new_sed;
                     h_tot[i] = h_bed[i] + h_sed[i];
                     if (flow_accum_out) flow_accum_out[i] += add_f;
                 }
             }
         });
+
+        // Subaqueous & delta-front foreset spreading: spreads freshly deposited river-mouth sediment laterally
+        // seaward into realistic prograding fan/delta lobes rather than piling up at one pixel!
+        if (has_sea) {
+            std::vector<double> ds_f(N, 0.0);
+            const double delta_tan = 0.09;
+            for (int r = 1; r < H - 1; ++r) {
+                for (int c = 1; c < W - 1; ++c) {
+                    size_t i = size_t(r) * W + size_t(c);
+                    if (h_sed[i] <= 0.05 || h_tot[i] > p.sea_level + 5.0) continue;
+                    double z0 = h_tot[i];
+                    double ex_sum = 0.0, ex[4] = {0};
+                    size_t nb[4] = {i - W, i + W, i - 1, i + 1};
+                    for (int k = 0; k < 4; ++k) {
+                        double dz = z0 - h_tot[nb[k]] - delta_tan * dx_m;
+                        if (dz > 0.0) { ex[k] = dz; ex_sum += dz; }
+                    }
+                    if (ex_sum > 1e-5) {
+                        double mv = std::min(h_sed[i], 0.35 * ex_sum / 4.0);
+                        ds_f[i] -= mv;
+                        for (int k = 0; k < 4; ++k) if (ex[k] > 0.0) ds_f[nb[k]] += mv * (ex[k] / ex_sum);
+                    }
+                }
+            }
+            for (size_t i = 0; i < N; ++i) {
+                h_sed[i] = std::max(0.0, h_sed[i] + ds_f[i]);
+                h_tot[i] = h_bed[i] + h_sed[i];
+            }
+        }
     }
 
     // ---- Coupled Mohr-Coulomb Cliff Failure + Talus Angle-of-Repose Relaxation ----
