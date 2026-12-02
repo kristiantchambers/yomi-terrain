@@ -36,10 +36,13 @@ except Exception:
     _HAS_NUMBA = False
 
 HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+REPO_ROOT = HERE.parent
+for _p in (str(HERE), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import geometry as G  # noqa: E402
+import physics as PH  # noqa: E402
 
 
 @dataclass
@@ -53,6 +56,28 @@ class World960:
     dx_m: float = G.PLAN_DX
     family_map: np.ndarray | None = None     # optional (H, W) int16 G.FAMILIES index per cell (multi-biome!)
     rivers_world_m: list[dict] | None = None # continuous world-coordinate river polylines for 240m->30m->7.5m
+    # ---- Coupled 10-Pillar Physical State Fields (optional, populated by physical world solvers!) ----
+    lithology_cfg: PH.LithologyConfig | None = None
+    hardness_960: np.ndarray | None = None      # Pillar 1: 3D structural rock hardness [0.08, 1.0]
+    sediment_960: np.ndarray | None = None      # Pillar 2: SGT alluvium / fan / delta / talus thickness (m)
+    regolith_960: np.ndarray | None = None      # Pillar 9: Heimsath soil/regolith + peat mantle (m)
+    ice_960: np.ndarray | None = None           # Pillar 4: Glen SIA glacier equilibrium ice thickness (m)
+    moraine_960: np.ndarray | None = None       # Pillar 4: Glacial terminal/lateral moraine till (m)
+    sand_960: np.ndarray | None = None          # Pillar 5+7: Coastal beach/spit + aeolian erg sand (m)
+    wave_power_960: np.ndarray | None = None    # Pillar 5: Snell wave-refraction coastline energy focusing
+    precip_960: np.ndarray | None = None        # Pillar 9: Orographic precipitation & rain shadow
+    biomass_960: np.ndarray | None = None       # Pillar 9: Equilibrium biogeomorphic vegetation density [0, 1]
+    root_cohesion_960: np.ndarray | None = None # Pillar 9: Vegetation root-cohesion slope stabilization [0, 1]
+
+    def sample_field_world_m(self, field_name: str, wx_m: float, wy_m: float, default: float = 0.0) -> float:
+        """Bilinearly sample any coupled physical field (e.g. 'wave_power_960', 'precip_960') at world `(wx_m, wy_m)`."""
+        arr = getattr(self, field_name, None)
+        if arr is None:
+            return float(default)
+        H, W = arr.shape
+        fx = float(np.clip(wx_m / self.dx_m - 0.5, 0.0, W - 1.0))
+        fy = float(np.clip(wy_m / self.dx_m - 0.5, 0.0, H - 1.0))
+        return float(ndimage.map_coordinates(arr.astype(np.float64), [[fy], [fx]], order=1, mode="nearest")[0])
 
     def family_at_cell(self, cy: int, cx: int, half_win: int = 16) -> str:
         """Return dominant land biome family around `(cy, cx)` for spatially varying G2 / 30 m physics."""
@@ -2077,23 +2102,141 @@ def build_multi_biome_world(
         cap_w = wu * val_prot * (1.0 / (1.0 + np.exp((sl - 0.055) / 0.016)))
         h = (1.0 - 0.50 * cap_w) * h + (0.50 * cap_w) * ndimage.gaussian_filter(h, sigma=0.85, mode="nearest")
 
-        # Preserve crisp SW volcanic caldera rim + towering NE Chinese Karst mogotes
+        # Preserve crisp SW volcanic caldera via Pillar 8 Ring-Fault Trapdoor Collapse + Exhumed Shiprock Neck & Dikes,
+        # plus towering NE Chinese Karst mogotes + ALL 10 COUPLED C++17 PHYSICAL WORLD-BUILDING PILLARS!
+        span_m_yp = float(size) * G.PLAN_DX
         pk_y, pk_x = np.unravel_index(int(np.argmax(np.where(w_volc > 0.5, h, -1e9))), (H, W))
-        r_pk = np.hypot((X - X[pk_y, pk_x]) * 2.05, (Y - Y[pk_y, pk_x]) * 2.05)
-        h_pk = float(h[pk_y, pk_x])
-        cal_gate = np.clip((h - 500.0) / 500.0, 0.0, 1.0) * w_volc
-        rim_z = h_pk - 240.0
-        trunc_w = np.exp(-((r_pk / 0.185) ** 4)) * cal_gate
-        h = (1.0 - trunc_w) * h + trunc_w * np.minimum(h, rim_z)
-        cal_rim = 230.0 * np.exp(-(((r_pk - 0.172) / 0.034) ** 2)) * cal_gate
-        cal_bowl = 580.0 * np.exp(-((r_pk / 0.125) ** 2.4)) * cal_gate
-        h = h + cal_rim - cal_bowl + 0.48 * mogote_relief * wk * (1.0 - 0.85 * in_riv) * (~ocean)
+        cal_cx = (float(pk_x) + 0.5) * G.PLAN_DX
+        cal_cy = (float(pk_y) + 0.5) * G.PLAN_DX
+        # Pillar 8A: Real scalloped 2-bench ring-fault trapdoor caldera + resurgent magma dome!
+        h = PH.apply_ring_fault_caldera(
+            h, 0.0, 0.0, G.PLAN_DX,
+            PH.CalderaConfig(
+                cx=cal_cx, cy=cal_cy, rx=4800.0, ry=4100.0, angle_rad=0.35,
+                drop_m=520.0, rim_uplift_m=185.0, trapdoor_tilt=0.26, resurgent_m=155.0, n_benches=2, seed=seed + 81,
+            ),
+        )
+        # Pillar 1: Continent-wide 3D Structural Geology Volume (folded/dipping strata + 2 crustal faults + Shiprock intrusion!)
+        neck_cx = cal_cx + 6400.0
+        neck_cy = cal_cy + 6800.0
+        litho_yp = PH.LithologyConfig(
+            seed=seed + 101, dip_x=0.028, dip_y=0.012, fold_amp_m=55.0, fold_wl_m=14000.0, fold_az_rad=0.42,
+            bed_period_m=110.0, strata_contrast=0.88, joint_spacing_m=64.0, joint_az_rad=0.30,
+            joint_throw_m=0.35, joint_weakness=0.52, solubility_base=0.65,
+            faults=[
+                PH.FaultSpec(0.65 * span_m_yp, 0.80 * span_m_yp, strike_rad=0.48, dip_rad=1.02, throw_m=190.0, half_len_m=24000.0, damage_width_m=1200.0),
+                PH.FaultSpec(0.66 * span_m_yp, 0.38 * span_m_yp, strike_rad=-0.55, dip_rad=0.95, throw_m=-140.0, half_len_m=22000.0, damage_width_m=1100.0),
+            ],
+            intrusions=[
+                PH.IntrusionSpec(kind=2, cx=neck_cx, cy=neck_cy, cz=950.0, rx=1400.0, ry=1400.0, rz=900.0, hardness=0.96),
+                PH.IntrusionSpec(kind=1, cx=0.72 * span_m_yp, cy=0.68 * span_m_yp, cz=1250.0, rx=4500.0, ry=4200.0, rz=650.0, hardness=0.94, dome_lift_m=140.0),
+            ],
+        )
+        litho_s = PH.eval_lithology_surface(h, 0.0, 0.0, G.PLAN_DX, litho_yp)
+        hard_960 = litho_s["hardness"].copy()
+
+        # Pillar 8B: Exhumed Shiprock Volcanic Neck & Radiating Feeder Dikes on the volcanic arc flank!
+        h, hard_960 = PH.apply_exhumed_volcanic_neck(
+            h, 0.0, 0.0, G.PLAN_DX,
+            PH.VolcanicNeckConfig(
+                cx=neck_cx, cy=neck_cy, neck_radius_m=1450.0, neck_height_m=560.0,
+                n_dikes=4, dike_len_m=9500.0, dike_width_m=520.0, dike_height_m=230.0, base_angle_rad=0.55, seed=seed + 89,
+            ),
+            hardness=hard_960,
+        )
+        h = h + 0.48 * mogote_relief * wk * (1.0 - 0.85 * in_riv) * (~ocean)
         h, ocean = _clean_ocean_mask(h)
 
-        stack = np.stack([wf, wk, wu, w_volc], axis=0)
-        ids = np.array([_fam_id("fjords"), _fam_id("karst"), _fam_id("sandstone_pillars"), _fam_id("volcanic_islands")], dtype=np.int16)
+        # Pillar 9: Orographic Precipitation (westerly sea winds -> wet NW Fjords/Karst, dry leeward SE Erg!) + Regolith + Root Cohesion!
+        bio_yp = PH.run_biogeomorphology(
+            h, None, dx_m=G.PLAN_DX,
+            cfg=PH.BiogeomorphConfig(
+                steps=22, wind_dir_rad=0.14, sea_level=0.0, base_precip=1.05,
+                orog_lift_gain=1.55, rain_shadow_decay=0.014, treeline_m=2050.0,
+                p0_weather=0.26, h_star_m=3.5, creep_coeff=0.12, peat_rate=0.14, max_regolith_m=14.0,
+            ),
+            hardness=hard_960, flow=acc_yp.reshape(H, W),
+        )
+        h_bed = bio_yp["h_bed"]
+        h_reg = bio_yp["h_reg"]
+
+        # Pillar 4: Glen's Flow Law (n=3) SIA Glacier + Cirque Frost-Shattering + Terminal Moraine across NW Fjord/Alpine province!
+        gl_yp = PH.run_glacial_dynamics(
+            h_bed, dx_m=G.PLAN_DX,
+            cfg=PH.GlacialConfig(
+                steps=72, dt_yr=10.0, ela_m=920.0, accum_max=1.75, ablation_grad=0.0042,
+                k_quarry=0.0020, k_frost=0.0042, moraine_ratio=0.35, sea_level=0.0, calving_rate=0.40,
+            ),
+            hardness=hard_960, mask=wf,
+        )
+        h_bed = gl_yp["h_bed"]
+        h_mor = gl_yp["h_moraine"]
+        h_ice = gl_yp["h_ice"]
+
+        # Pillar 2: SIGGRAPH 2026 Momentum-Conserving SGT + Mass Wasting (driven by Pillar 9 precip & root cohesion + Pillar 1 hardness!)
+        sgt_yp = PH.run_sgt_transport(
+            h_bed + h_mor, h_reg, dx_m=G.PLAN_DX,
+            cfg=PH.SGTConfig(
+                n_particles=220000, max_steps=110, inertia=0.54, k_capacity=3.6,
+                k_erode_sed=0.32, k_erode_bed=0.09, k_deposit=0.45, meander_bias=0.20,
+                sea_level=0.0, delta_decel=0.75, talus_iters=10, rock_crit_tan=0.82, sed_repose_tan=0.58, seed=seed + 202,
+            ),
+            hardness=hard_960, precip=bio_yp["precip"], root_cohesion=bio_yp["root_cohesion"],
+        )
+        h_bed = sgt_yp["h_bed"]
+        h_sed = sgt_yp["h_sed"]
+
+        # Pillar 5: Snell's-Law Wave-Ray Refraction (focuses energy onto NW headlands & SW volcano!) + CERC Longshore Drift!
+        h_sand_c = np.where((np.abs(h_bed + h_sed) < 28.0) & (~ocean), 6.0, 0.0)
+        co_yp = PH.run_coastal_waves(
+            h_bed + h_sed, h_sand_c, dx_m=G.PLAN_DX,
+            cfg=PH.CoastalConfig(
+                n_rays=36000, morph_steps=16, sea_level=0.0, wave_dir_rad=0.18,
+                wave_spread_rad=0.30, k_cliff=0.50, k_longshore=0.55, seed=seed + 505,
+            ),
+            hardness=hard_960,
+        )
+        h_post_co = co_yp["h_bed"]
+        h_sand = co_yp["h_sand"]
+        wave_p_960 = co_yp["wave_power"]
+
+        # Pillar 7: Leeward Rain-Shadow Aeolian Erg Province (`sand_sea`) tucked in dry far-SE corner (X > 0.56, Y > 0.16)!
+        w_erg = (1.0 / (1.0 + np.exp(-9.0 * (Xw - 0.56)))) * (1.0 / (1.0 + np.exp(-8.5 * (Yw - 0.16)))) * (~ocean)
+        erg_seed_sand = w_erg * (16.0 + 9.0 * np.clip(_fbm((H, W), base_period=size * 0.14, octaves=3, persistence=0.5, rng=rng), -1.0, 1.0))
+        h_sand = h_sand + np.maximum(erg_seed_sand, 0.0)
+        ae_yp = PH.run_aeolian_dunes(
+            h_post_co, h_sand, dx_m=G.PLAN_DX,
+            cfg=PH.AeolianConfig(steps=65, wind_dir_rad=0.22, wind_speed=1.15, q_salt=0.35, k_yardang=0.02, avalanche_substeps=5, periodic_bc=False),
+            hardness=hard_960, mask=w_erg,
+        )
+        h = ae_yp["h_total"]
+        h_sand = ae_yp["h_sand"]
+        h, ocean = _clean_ocean_mask(h)
+        # Breach any closed inland depressions outside the erg so continental rivers remain 100% continuous to sea!
+        h = _breach_depressions(h, ocean, min_grad_m=0.05)
+
+        wf_f = wf * (1.0 - w_erg)
+        wk_f = wk * (1.0 - w_erg)
+        wu_f = wu * (1.0 - w_erg)
+        stack = np.stack([wf_f, wk_f, wu_f, w_volc, w_erg], axis=0)
+        ids = np.array([
+            _fam_id("fjords"), _fam_id("karst"), _fam_id("sandstone_pillars"),
+            _fam_id("volcanic_islands"), _fam_id("sand_sea"),
+        ], dtype=np.int16)
         fam_map = ids[np.argmax(stack, axis=0)]
-        return _finalize_world960(h, ocean, family="sandstone_pillars", family_map=fam_map, extra_rivers=artist_rivs, min_acc_cells=12.0)
+        w_out = _finalize_world960(h, ocean, family="sandstone_pillars", family_map=fam_map, extra_rivers=artist_rivs, min_acc_cells=12.0)
+        w_out.lithology_cfg = litho_yp
+        w_out.hardness_960 = hard_960.astype(np.float32)
+        w_out.sediment_960 = h_sed.astype(np.float32)
+        w_out.regolith_960 = h_reg.astype(np.float32)
+        w_out.ice_960 = h_ice.astype(np.float32)
+        w_out.moraine_960 = h_mor.astype(np.float32)
+        w_out.sand_960 = h_sand.astype(np.float32)
+        w_out.wave_power_960 = wave_p_960.astype(np.float32)
+        w_out.precip_960 = bio_yp["precip"].astype(np.float32)
+        w_out.biomass_960 = bio_yp["biomass"].astype(np.float32)
+        w_out.root_cohesion_960 = bio_yp["root_cohesion"].astype(np.float32)
+        return w_out
 
 
 def from_earth_region(lat: float, lon: float, family: str = "", size_960: int = 80,
