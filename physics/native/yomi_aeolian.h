@@ -45,12 +45,43 @@ inline void run_aeolian_dunes_and_yardangs(
 
     auto wrap_or_clamp = [&](double& x, double& y) -> bool {
         if (p.periodic_bc) {
-            x = std::fmod(x + double(W) * 4.0, double(W));
-            y = std::fmod(y + double(H) * 4.0, double(H));
+            x = std::fmod(x, double(W));
+            if (x < 0.0) x += double(W);
+            y = std::fmod(y, double(H));
+            if (y < 0.0) y += double(H);
             return true;
         }
         if (x < 0.0 || x > double(W - 1) || y < 0.0 || y > double(H - 1)) return false;
         return true;
+    };
+
+    auto sample_grid = [&](const double* g, double fx, double fy) -> double {
+        if (!p.periodic_bc) return sample_bilinear(g, H, W, fx, fy);
+        fx = std::fmod(fx, double(W)); if (fx < 0.0) fx += double(W);
+        fy = std::fmod(fy, double(H)); if (fy < 0.0) fy += double(H);
+        int x0 = int(std::floor(fx)) % W;
+        int y0 = int(std::floor(fy)) % H;
+        int x1 = (x0 + 1) % W;
+        int y1 = (y0 + 1) % H;
+        double tx = fx - std::floor(fx), ty = fy - std::floor(fy);
+        double a = g[size_t(y0) * W + size_t(x0)] * (1.0 - tx) + g[size_t(y0) * W + size_t(x1)] * tx;
+        double b = g[size_t(y1) * W + size_t(x0)] * (1.0 - tx) + g[size_t(y1) * W + size_t(x1)] * tx;
+        return a * (1.0 - ty) + b * ty;
+    };
+
+    auto splat_grid = [&](double* g, double fx, double fy, double val) {
+        if (!p.periodic_bc) { splat_bilinear(g, H, W, fx, fy, val); return; }
+        fx = std::fmod(fx, double(W)); if (fx < 0.0) fx += double(W);
+        fy = std::fmod(fy, double(H)); if (fy < 0.0) fy += double(H);
+        int x0 = int(std::floor(fx)) % W;
+        int y0 = int(std::floor(fy)) % H;
+        int x1 = (x0 + 1) % W;
+        int y1 = (y0 + 1) % H;
+        double tx = fx - std::floor(fx), ty = fy - std::floor(fy);
+        g[size_t(y0) * W + size_t(x0)] += val * (1.0 - tx) * (1.0 - ty);
+        g[size_t(y0) * W + size_t(x1)] += val * tx * (1.0 - ty);
+        g[size_t(y1) * W + size_t(x0)] += val * (1.0 - tx) * ty;
+        g[size_t(y1) * W + size_t(x1)] += val * tx * ty;
     };
 
     const int max_shadow_steps = std::min(48, std::max(H, W) / 2);
@@ -80,7 +111,7 @@ inline void run_aeolian_dunes_and_yardangs(
                         double ux = double(c) - wx * double(k);
                         double uy = double(r) - wy * double(k);
                         if (!wrap_or_clamp(ux, uy)) break;
-                        double zu = sample_bilinear(h_tot.data(), H, W, ux, uy);
+                        double zu = sample_grid(h_tot.data(), ux, uy);
                         double slope = (zu - z0) / (double(k) * dx_m);
                         if (slope > max_ang) max_ang = slope;
                         if (max_ang > p.shadow_tan * 1.45) break;
@@ -107,8 +138,8 @@ inline void run_aeolian_dunes_and_yardangs(
                 double dx_p = double(c) + wx * 1.5, dy_p = double(r) + wy * 1.5;
                 double slope_w = 0.0;
                 if (wrap_or_clamp(ux, uy) && wrap_or_clamp(dx_p, dy_p)) {
-                    double z_up = sample_bilinear(h_tot.data(), H, W, ux, uy);
-                    double z_dn = sample_bilinear(h_tot.data(), H, W, dx_p, dy_p);
+                    double z_up = sample_grid(h_tot.data(), ux, uy);
+                    double z_dn = sample_grid(h_tot.data(), dx_p, dy_p);
                     slope_w = (z_dn - z_up) / (3.0 * dx_m);
                 }
 
@@ -134,20 +165,22 @@ inline void run_aeolian_dunes_and_yardangs(
                 double px = double(c), py = double(r);
                 double hop = p.saltation_hop_cells * p.wind_speed * (0.75 + 0.35 * speedup);
 
-                // Multi-hop saltation: skips fast across bare bedrock (p_stick=0.12), builds dunes on sand (0.55),
-                // and dumps 100% instantly inside any 15 deg leeward wind shadow (p_stick=1.0)!
+                // Multi-hop saltation with sub-cell stochastic jitter (eliminates discrete grid-hop chevron marks `))))`
+                // at slip-face toes while preserving sharp crest amplification!)
+                uint64_t h_seed = uint64_t(st) * 0x9E3779B97F4A7C15ULL ^ uint64_t(i) * 0xBF58476D1CE4E5B9ULL;
                 for (int h_it = 0; h_it < 4 && rem > 1e-6; ++h_it) {
-                    px += wx * hop;
-                    py += wy * hop;
+                    double j_along = 0.90 + 0.20 * (0.5 + 0.5 * hash2_signed(int64_t(c) + h_it * 17, int64_t(r) + st * 31, h_seed));
+                    double j_lat = 0.18 * hash2_signed(int64_t(r) - h_it * 23, int64_t(c) + st * 13, h_seed ^ 0x517CC1B7ULL);
+                    px += wx * (hop * j_along) - wy * j_lat;
+                    py += wy * (hop * j_along) + wx * j_lat;
                     if (!wrap_or_clamp(px, py)) { rem = 0.0; break; }
-                    double sh_l = sample_bilinear(shadow.data(), H, W, px, py);
-                    double hs_l = sample_bilinear(h_sand, H, W, px, py);
-                    // Bare rock has low trapping -> sweeps bare interdune corridors clean so barchans emerge!
+                    double sh_l = sample_grid(shadow.data(), px, py);
+                    double hs_l = sample_grid(h_sand, px, py);
                     double base_stick = (hs_l > 0.25) ? 0.52 : 0.14;
                     double p_stick = clampd(base_stick + (1.0 - base_stick) * smoothstep(0.05, 0.45, sh_l), 0.12, 1.0);
                     if (h_it == 3) p_stick = 1.0;
                     double dep = rem * p_stick;
-                    splat_bilinear(d_sand.data(), H, W, px, py, dep);
+                    splat_grid(d_sand.data(), px, py, dep);
                     rem -= dep;
                     hop *= 0.85;
                 }
@@ -160,7 +193,8 @@ inline void run_aeolian_dunes_and_yardangs(
             h_tot[i] = h_bed[i] + h_sand[i];
         }
 
-        // 3) Exact 33 deg Dry-Sand Angle-of-Repose Avalanching -> Razor-Sharp Dune Brinks & Smooth Concave Slip Faces!
+        // 3) Isotropic 33 deg Dry-Sand Angle-of-Repose Avalanching + Along-Crest Anti-Zipper Polish!
+        static const double W_ISO[8] = {0.70710678, 1.0, 0.70710678, 1.0, 1.0, 0.70710678, 1.0, 0.70710678};
         for (int av = 0; av < p.avalanche_substeps; ++av) {
             std::fill(d_sand.begin(), d_sand.end(), 0.0);
             for (int r = 0; r < H; ++r) {
@@ -185,12 +219,12 @@ inline void run_aeolian_dunes_and_yardangs(
                         double dz = z0 - h_tot[size_t(rr) * W + size_t(cc)];
                         double lim = p.sand_repose_tan * DIST[k] * dx_m;
                         if (dz > lim) {
-                            ex[k] = dz - lim;
+                            ex[k] = (dz - lim) * W_ISO[k];
                             ex_sum += ex[k];
                         }
                     }
                     if (ex_sum > 1e-6) {
-                        double move = std::min(h_sand[i], 0.48 * ex_sum / 8.0);
+                        double move = std::min(h_sand[i], 0.45 * ex_sum / 6.828427);
                         d_sand[i] -= move;
                         for (int k = 0; k < 8; ++k) {
                             if (ex[k] > 0.0 && nr_arr[k] >= 0) {
@@ -204,6 +238,27 @@ inline void run_aeolian_dunes_and_yardangs(
                 h_sand[i] = std::max(0.0, h_sand[i] + d_sand[i]);
                 h_tot[i] = h_bed[i] + h_sand[i];
             }
+        }
+        // Gentle anisotropic along-crest reptation polish in mature phase: erases diagonal
+        // zipper aliasing along sharp brinks while preserving full 33-deg slip-face relief & height!
+        if ((st >= p.steps / 2) && ((st % 16) == 15 || st == p.steps - 1) && p.q_rept > 0.0) {
+            std::vector<double> hs_new(N);
+            for (int r = 0; r < H; ++r) {
+                for (int c = 0; c < W; ++c) {
+                    size_t i = size_t(r) * W + size_t(c);
+                    double gx = 0.5 * (sample_grid(h_tot.data(), double(c) + 1.0, double(r)) -
+                                       sample_grid(h_tot.data(), double(c) - 1.0, double(r)));
+                    double gy = 0.5 * (sample_grid(h_tot.data(), double(c), double(r) + 1.0) -
+                                       sample_grid(h_tot.data(), double(c), double(r) - 1.0));
+                    double gn = std::hypot(gx, gy);
+                    if (gn < 1e-4) { hs_new[i] = h_sand[i]; continue; }
+                    double tx = -gy / gn, ty = gx / gn;
+                    double s_p = sample_grid(h_sand, double(c) + tx, double(r) + ty);
+                    double s_m = sample_grid(h_sand, double(c) - tx, double(r) - ty);
+                    hs_new[i] = 0.80 * h_sand[i] + 0.10 * (s_p + s_m);
+                }
+            }
+            for (size_t i = 0; i < N; ++i) h_sand[i] = std::max(0.0, hs_new[i]);
         }
     }
 }
