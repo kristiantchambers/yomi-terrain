@@ -79,7 +79,9 @@ inline void apply_ring_fault_caldera(
                 }
 
                 // Post-collapse central resurgent magma dome inside caldera floor
-                double resurgent = c.resurgent_m * std::exp(-std::pow(rn / 0.38, 2.2)) *
+                // Clamp base >= 0.0 so negative scallop near rn_raw ~ 0 never triggers std::pow(neg, 2.2) -> NaN!
+                double rn_dome = std::max(rn_raw + 0.35 * scallop, 0.0);
+                double resurgent = c.resurgent_m * std::exp(-std::pow(rn_dome / 0.38, 2.2)) *
                                    (0.88 + 0.24 * fbm2(wx, wy, std::max(c.rx * 0.35, 60.0), 3, c.seed + 53));
 
                 h_bed[size_t(r) * W + size_t(col)] += rim - drop + resurgent;
@@ -113,13 +115,13 @@ inline void apply_exhumed_volcanic_neck_and_dikes(
                 double dist = std::hypot(dx, dy);
                 if (dist > v.dike_len_m * 1.45) continue;
 
-                // 1) Central fluted Shiprock diatreme tower (steep jagged basalt plug!)
+                // 1) Central cragged Shiprock diatreme monolith (angular volcanic breccia plug, NOT pleated radial tent!)
                 double ang = std::atan2(dy, dx);
-                double flute = 1.0 + 0.22 * fbm2(std::cos(ang) * 4.0, std::sin(ang) * 4.0, 1.1, 3, v.seed + 71)
-                             + 0.14 * std::cos(7.0 * ang + 0.9);
-                double rn = dist / std::max(v.neck_radius_m * flute, 1.0);
-                double neck_lift = v.neck_height_m * std::exp(-std::pow(rn, 2.8));
-                double neck_mask = std::exp(-std::pow(rn / 1.15, 3.0));
+                double crag = 1.0 + 0.28 * fbm2(wx, wy, std::max(v.neck_radius_m * 0.75, 40.0), 4, v.seed + 71)
+                            + 0.10 * std::cos(3.0 * ang + 0.9);
+                double rn = dist / std::max(v.neck_radius_m * clampd(crag, 0.55, 1.55), 1.0);
+                double neck_lift = v.neck_height_m * std::exp(-std::pow(rn, 3.4));
+                double neck_mask = std::exp(-std::pow(rn / 1.12, 3.2));
 
                 // 2) Radiating vertical feeder dike walls (sharp fin ridges radiating out across eroded plains!)
                 double dike_lift = 0.0;
@@ -193,18 +195,21 @@ inline double columnar_basalt_sdf_delta(double wx, double wy, double wz,
             }
         }
     }
-    // Distance to nearest hexagonal column fracture wall
+    // Distance to nearest hexagonal column fracture wall (crisp flat prismatic walls, well-resolved on voxel grid!)
     double edge_d = 0.5 * (d2 - d1);
-    double crack_w = 0.10 * s;
+    double crack_w = 0.12 * s;
     double crack = std::exp(-(edge_d * edge_d) / std::max(crack_w * crack_w, 1e-4));
 
-    // Per-column quantized vertical fracture step (broken hexagonal organ-pipe shelves!)
+    // Per-column height/depth offset & SPARSE irregular horizontal chisel cross-joints (NO "corn-on-the-cob" stacked barrels!)
     double col_off = hash2_signed(best_ix, best_iy, seed + 131);
-    double horiz_j = std::fabs(std::sin(PI * (wz / (s * 1.45) + col_off)));
-    double cross_crack = std::exp(-std::pow(horiz_j / 0.14, 2.0));
+    double j_period = s * (3.6 + 2.8 * (0.5 + 0.5 * hash2_signed(best_ix, best_iy, seed + 251)));
+    double j_phase = 0.5 + 0.5 * hash2_signed(best_ix, best_iy, seed + 389);
+    double j_frac = std::fmod(wz / j_period + j_phase + 100.0, 1.0);
+    double j_dist = std::min(j_frac, 1.0 - j_frac) * j_period;
+    double cross_crack = std::exp(-std::pow(j_dist / (0.07 * s), 2.0));
 
-    // Positive = inward joint groove, negative = protruding flat hexagonal prism face!
-    return amp_m * (-0.38 * col_off + 0.65 * crack + 0.25 * cross_crack);
+    // Positive = sharp inward cooling-joint groove, negative = clean protruding flat polygonal basalt prism face!
+    return amp_m * (-0.42 * col_off + 0.54 * crack + 0.13 * cross_crack);
 }
 
 }  // namespace yomi::phys
