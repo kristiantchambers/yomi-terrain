@@ -770,50 +770,49 @@ void yomi_caves_site_outcrop_field(const void* site, double x0, double y0, doubl
     auto smooth01 = [](double t) { return t * t * (3.0 - 2.0 * t); };
     auto clamp01 = [](double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); };
 
-    // Match carve_native.cpp's exact undulating beds + joint-block vertical throws (+-throw_amp) + gully breakup!
+    // Smooth undulating sedimentary strata & organic primary joint fractures (zero +-45 deg diamond grid or pinhole discontinuities!)
     for (int ix = 0; ix < sx; ++ix) {
         const double qx = (x0 - S->east) + ix * step;
         for (int iz = 0; iz < sz; ++iz) {
             const double qy = (z0 - S->north) + iz * step;
             double und = P.und_amp * caves::fbm2s(qx, qy, P.und_wl, P.seed + 101, step)
-                       + 0.15 * caves::fbm2s(qx, qy, 8.0, P.seed + 202, step, 2);
-            double dj_min = 1e9;
-            if (P.n_joints >= 2 && P.throw_amp > 0.0) {
-                int64_t blk[2] = {0, 0};
-                for (int k = 0; k < P.n_joints; ++k) {
-                    const double t = qx * P.jn[2 * k] + qy * P.jn[2 * k + 1];
-                    const int64_t i0 = int64_t(std::floor(t / P.joint_spacing));
-                    int64_t b = i0;
-                    for (int64_t i = i0 - 1; i <= i0 + 1; ++i) {
-                        const double off = (caves::hash3(i, k, 71, P.seed) * 0.5 + 0.5) * 0.6 * P.joint_spacing;
-                        const double pos = i * P.joint_spacing + off;
-                        const double d = std::fabs(t - pos);
-                        if (d < dj_min) dj_min = d;
-                        if (i == i0 && t < pos) b = i0 - 1;
-                    }
-                    blk[k] = b;
+                       + 0.14 * caves::fbm2s(qx, qy, 12.0, P.seed + 202, step, 2);
+            // Smooth single-family tectonic fracture chimney modulation (organic warped spacing, NO criss-cross waffle grid
+            // and NO zero-width discontinuous block step throws that punch 1-voxel pinholes!)
+            double j_flute = 0.0;
+            if (P.n_joints >= 1 && P.joint_spacing > 2.0) {
+                const double jw_x = qx + 3.8 * caves::fbm2(qx, qy, 38.0, P.seed + 419);
+                const double jw_y = qy + 3.8 * caves::fbm2(qx + 71.3, qy - 43.7, 38.0, P.seed + 523);
+                const double t = jw_x * P.jn[0] + jw_y * P.jn[1];
+                const double sp = std::max(P.joint_spacing * 1.45, 9.0);
+                const int64_t i0 = int64_t(std::floor(t / sp));
+                double dj_min = 1e9;
+                for (int64_t i = i0 - 1; i <= i0 + 1; ++i) {
+                    const double off = (caves::hash3(i, 0, 71, P.seed) * 0.5 + 0.5) * 0.65 * sp;
+                    const double pos = i * sp + off;
+                    const double d = std::fabs(t - pos);
+                    if (d < dj_min) dj_min = d;
                 }
-                und += P.throw_amp * caves::hash3(blk[0], blk[1], 0, P.seed + 303);
+                const double j_w = std::max(0.95, 1.8 * step);
+                const double j_mask = smooth01(clamp01((caves::fbm2(qx, qy, 44.0, P.seed + 613) + 0.10) / 0.45));
+                j_flute = 0.16 * j_mask * std::exp(-(dj_min / j_w) * (dj_min / j_w));
             }
-            const double gully = smooth01(clamp01((caves::fbm2(qx, qy, 70.0, P.seed + 77) + 0.15) / 0.3));
-            const double j_w = std::max(0.45, 0.75 * step);
-            const double j_flute = 0.28 * std::exp(-(dj_min / j_w) * (dj_min / j_w));
+            const double gully = smooth01(clamp01((caves::fbm2(qx, qy, 70.0, P.seed + 77) + 0.25) / 0.45));
             for (int iy = 0; iy < sy; ++iy) {
                 const double qz = y0 + iy * step;
                 const double ze = qz + und;
-                // Smoothly sample bed hardness & parting groove over 1.25 * step tent (AT135 anti-aliasing: zero thin wafers!)
+                // Wide 5-tap anti-aliased stratigraphic bedding bands (zero harsh horizontal slot gouges or pinholes!)
                 double band_sum = 0.0;
-                const double offs[3] = {-0.65 * step, 0.0, 0.65 * step};
-                const double wts[3] = {0.25, 0.50, 0.25};
-                for (int s = 0; s < 3; ++s) {
+                const double offs[5] = {-1.4 * step, -0.7 * step, 0.0, 0.7 * step, 1.4 * step};
+                const double wts[5] = {0.10, 0.22, 0.36, 0.22, 0.10};
+                for (int s = 0; s < 5; ++s) {
                     const double zs = ze + offs[s];
                     const int b = int(std::upper_bound(part, part + np, zs) - part);
                     const double thick = (b > 0 && b < np) ? (part[b] - part[b - 1]) : 0.0;
-                    const double bd = (hard[std::min(b, np)] && thick > 1.35) ? -0.55 : 0.65;
+                    const double bd = (hard[std::min(b, np)] && thick > 1.8) ? -0.45 : 0.48;
                     band_sum += wts[s] * bd;
                 }
-                // Positive value = inward recess (soft bed & joint slot); negative = slight hard caprock projection!
-                const double ragged = 0.18 * caves::fbm3s(qx, qy, qz, 5.5, P.seed + 88, step);
+                const double ragged = 0.14 * caves::fbm3s(qx, qy, qz, 6.5, P.seed + 88, step);
                 out[(size_t(ix) * size_t(sy) + size_t(iy)) * size_t(sz) + size_t(iz)] =
                     outcrop_m * (band_sum * gully + j_flute + ragged);
             }
