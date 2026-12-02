@@ -218,8 +218,8 @@ inline void run_coastal_wave_mechanics(
                 double s_avail = h_sand[i];
                 if (s_avail <= 1e-5) continue;
                 double z = h_tot[i];
-                // Active surf / swash zone (-18 m .. +10 m)
-                if (z < p.sea_level - 18.0 || z > p.sea_level + 10.0) continue;
+                // Active surf / swash zone (-16 m .. +4.5 m): waves cannot move or pile sand on dry cliffs above storm berm!
+                if (z < p.sea_level - 16.0 || z > p.sea_level + 4.5) continue;
 
                 // Local shoreline outward normal (pointing from sea toward land = grad h_tot)
                 double nx = (h_tot[i + 1] - h_tot[i - 1]) * (0.5 * inv_dx);
@@ -260,10 +260,17 @@ inline void run_coastal_wave_mechanics(
             }
         }
 
-        // Apply cliff retreat & longshore sand drift + equilibrium beach profile relaxation in surf zone
+        // Apply cliff retreat & longshore sand drift + strict physical storm-berm ceiling (waves cannot pile sand above storm berm!)
+        const double z_berm = p.sea_level + 4.5;
         for (size_t i = 0; i < N; ++i) {
             h_bed[i] += d_bed[i];
-            h_sand[i] = std::max(0.0, h_sand[i] + d_snd[i]);
+            double ns = std::max(0.0, h_sand[i] + d_snd[i]);
+            if (d_snd[i] > 0.0 && h_bed[i] + ns > z_berm) {
+                // Never allow wave swash to build sand higher than the storm berm (or add sand onto higher dry ground!)
+                ns = std::max(h_sand[i], std::max(0.0, z_berm - h_bed[i]));
+                if (h_bed[i] + h_sand[i] >= z_berm) ns = h_sand[i];
+            }
+            h_sand[i] = std::max(0.0, ns);
             h_tot[i] = h_bed[i] + h_sand[i];
         }
         // Smooth foreshore sand equilibration (angle <= beach_slope_tan in swash zone)
