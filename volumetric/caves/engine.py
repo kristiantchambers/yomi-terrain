@@ -330,25 +330,25 @@ def alcove_void_field(
         alc_sdf = _smax(d_dome, d_floor, k=1.1)
         alc_sdf = _smax(alc_sdf, d_front, k=1.2)
 
-        # Optional recessed dark inner seepage cavern mouth / joint chimney in the shadowed rear corner
+        # Optional recessed wide horizontal basal bedding-plane spring-seepage shadow recess (Zion Weeping Rock style —
+        # low flat shale-contact undercut rather than a symmetrical centered cartoon mousehole doorway!)
         if alc.cavern_throat:
             t_side = 1.0 if (int(alc.seed) % 2 == 0) else -1.0
-            w_t0 = t_side * 0.24 * hw
-            # Curving joint-guided throat plunging deeper into the sandstone massif
-            w_curve = w - (w_t0 + 0.18 * np.maximum(u - 0.55 * depth, 0.0) * (-t_side) + 1.2 * n_macro)
-            v_t_fl = v_floor - 0.2 + 0.06 * np.maximum(u - 0.6 * depth, 0.0)
-            t_w = 4.6 + 0.7 * n_med
-            t_h = 8.2 + 1.1 * n_macro
+            w_t0 = t_side * 0.18 * hw
+            w_curve = w - (w_t0 + 1.4 * n_macro)
+            v_t_fl = v_floor - 1.2 + 0.04 * np.maximum(u - 0.6 * depth, 0.0)
+            t_w = 0.44 * hw + 1.2 * n_med
+            t_h = 4.6 + 0.8 * n_macro
             vt_n = np.maximum(v - v_t_fl, 0.0) / np.maximum(t_h, 2.0)
-            wt_n = w_curve / np.maximum(t_w, 2.0)
-            u_t_end = 1.65 * depth
-            u_t_start = 0.42 * depth
-            d_t_arch = (np.sqrt(wt_n * wt_n + vt_n * vt_n) - 1.0) * np.minimum(t_w, t_h) + 0.55 * n_med
+            wt_n = w_curve / np.maximum(t_w, 3.0)
+            u_t_end = 1.22 * depth
+            u_t_start = 0.52 * depth
+            d_t_arch = (np.sqrt(wt_n * wt_n + (vt_n ** 2.4)) - 1.0) * np.minimum(t_w, t_h) + 0.50 * n_med
             d_t_fl = v_t_fl - v
             d_t_back = u - u_t_end
             d_t_front = u_t_start - u
-            throat_sdf = _smax(_smax(d_t_arch, d_t_fl, k=1.4), _smax(d_t_back, d_t_front, k=2.0), k=1.8)
-            alc_sdf = _smin(alc_sdf, throat_sdf, k=2.4)
+            throat_sdf = _smax(_smax(d_t_arch, d_t_fl, k=1.8), _smax(d_t_back, d_t_front, k=2.8), k=2.6)
+            alc_sdf = _smin(alc_sdf, throat_sdf, k=4.2)
 
         out[ix0:ix1, iy0:iy1, iz0:iz1] = np.minimum(out[ix0:ix1, iy0:iy1, iz0:iz1], alc_sdf)
 
@@ -416,6 +416,108 @@ def arch_void_field(
         d_arch = _smax(_smax(d_tube, d_floor, k=1.4), d_ends, k=1.8)
         out[ix0:ix1, iy0:iy1, iz0:iz1] = np.minimum(out[ix0:ix1, iy0:iy1, iz0:iz1], d_arch)
     return out
+
+
+def coastal_stratified_rock_delta(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    zs: np.ndarray,
+    x_ref: float,
+    z_ref: float,
+    seed: int = 307,
+) -> np.ndarray:
+    """Shared Pillar 1+5 dipping angular sedimentary bedrock & jittered-Voronoi fracture relief `(sx, sy, sz)`.
+
+    Produces authentic non-uniform flat-faced rock courses, sharp recessed shale partings, and irregular vertical
+    joint cleavage blocks (ZERO sinusoidal corduroy pillows, ZERO periodic Cartesian waffle grids!). Shared by
+    main coastal sea cliffs, cave arch roofs, AND detached offshore sea stacks so strata match bed-for-bed.
+    """
+    sx, sy, sz = len(xs), len(ys), len(zs)
+    dx_r = xs[:, None] - float(x_ref)
+    dz_r = zs[None, :] - float(z_ref)
+    # Gentle tectonic dip + broad natural fold (continuous across cliffs & offshore sea stacks)
+    fold_xz = 1.5 * np.sin(dx_r / 34.0 + 0.4) + 1.0 * np.cos(dz_r / 29.0 - 0.3)
+    dip_xz = 0.048 * dx_r - 0.022 * dz_r + fold_xz  # (sx, sz)
+
+    # Non-uniform irregular sedimentary stratigraphic column from y=-24m to y=+140m (varying 1.65..3.65m beds
+    # so every 12m cliff buttress or offshore sea stack slices through 4-5 distinct crisp stone courses!)
+    rng = np.random.default_rng(int(seed))
+    edges_list = [-24.0]
+    while edges_list[-1] < 145.0:
+        edges_list.append(edges_list[-1] + float(rng.uniform(1.65, 3.65)))
+    bed_edges = np.asarray(edges_list, dtype=np.float64)
+    n_beds = len(bed_edges) - 1
+    # Alternating hard blocky sandstone/limestone courses (-outward) and recessed shale beds (+inward)
+    bed_resist = rng.uniform(-0.56, 0.48, size=n_beds)
+    for bi in range(1, n_beds):
+        if bed_resist[bi] * bed_resist[bi - 1] > 0.06:
+            bed_resist[bi] *= -0.82
+    bed_part_amp = rng.uniform(0.24, 0.46, size=len(bed_edges))
+
+    # Build fast 1D stratigraphic lookup table (0.05m resolution) — strictly C-infinity smooth at 0.36m voxel scale
+    # so Marching Cubes produces crisp angular rock ledges with ZERO Minecraft staircasing or rounded corduroy!
+    lut_y0, lut_y1, lut_dy = -24.0, 145.0, 0.05
+    lut_y = np.arange(lut_y0, lut_y1 + 0.5 * lut_dy, lut_dy, dtype=np.float64)
+    lut_bed = np.zeros_like(lut_y)
+    lut_part = np.zeros_like(lut_y)
+    for bi in range(n_beds):
+        y_a, y_b = bed_edges[bi], bed_edges[bi + 1]
+        # Crisp flat-faced sedimentary rock courses with smooth 0.52m bevels (resolvable cleanly on 0.36m voxels!)
+        w_in = 0.5 * (np.tanh((lut_y - y_a) / 0.52) - np.tanh((lut_y - y_b) / 0.52))
+        lut_bed += w_in * bed_resist[bi]
+    for ci, yc in enumerate(bed_edges):
+        # Crisp recessed horizontal bedding-plane parting crevice between stone courses
+        lut_part += bed_part_amp[ci] * np.exp(-(((lut_y - yc) / 0.44) ** 2))
+    lut_total = lut_bed + lut_part  # positive = recessed into rock, negative = proud hard rock course
+
+    # 2D non-periodic jittered Voronoi vertical fracture crevices (strictly continuous edge distance -> ZERO jumps!)
+    cell_s = 9.2
+    wx_2 = xs[:, None]
+    wz_2 = zs[None, :]
+    ix0 = np.floor(wx_2 / cell_s).astype(np.int64)
+    iz0 = np.floor(wz_2 / cell_s).astype(np.int64)
+
+    def _h2(ia: np.ndarray, ib: np.ndarray, sd: np.uint64) -> np.ndarray:
+        with np.errstate(over="ignore"):
+            h = (ia.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) ^ (ib.astype(np.uint64) * np.uint64(0xBF58476D1CE4E5B9)) ^ sd
+            h = h + np.uint64(0x9E3779B97F4A7C15)
+            h = (h ^ (h >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+            h = (h ^ (h >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+            h = h ^ (h >> np.uint64(31))
+        return (h >> np.uint64(40)).astype(np.float64) * (1.0 / 8388608.0) - 1.0
+
+    sd64 = np.uint64(seed + 911)
+    d1 = np.full((sx, sz), 1e18, dtype=np.float64)
+    d2 = np.full((sx, sz), 1e18, dtype=np.float64)
+    for dz_i in (-1, 0, 1):
+        for dx_i in (-1, 0, 1):
+            cx_i = ix0 + dx_i
+            cz_i = iz0 + dz_i
+            ox_c = (cx_i.astype(np.float64) + 0.5 + 0.38 * _h2(cx_i, cz_i, sd64 + np.uint64(17))) * cell_s
+            oz_c = (cz_i.astype(np.float64) + 0.5 + 0.38 * _h2(cx_i, cz_i, sd64 + np.uint64(59))) * cell_s
+            dc = np.hypot(wx_2 - ox_c, wz_2 - oz_c)
+            m1 = dc < d1
+            m2 = (~m1) & (dc < d2)
+            d2 = np.where(m1, d1, np.where(m2, dc, d2))
+            d1 = np.where(m1, dc, d1)
+
+    edge_d = 0.5 * (d2 - d1)
+    # Continuous vertical joint cleavage clefts (0.68m half-width resolves smoothly without voxel stepping!)
+    joint_cleft = 0.30 * np.exp(-((edge_d / 0.68) ** 2))
+
+    # Continuous multi-scale 3D angular rock fracture undulation (breaks horizontal beds into natural cliff buttresses!)
+    X3 = xs[:, None, None]
+    Y3 = ys[None, :, None]
+    Z3 = zs[None, None, :]
+    crag_var = _rock_fbm3(X3, Y3 * 1.4, Z3, seed + 41, (14.0, 5.8, 2.4), (0.38, 0.24, 0.11))
+    # Modulate stratigraphic elevation slightly by smooth 3D rock fracture warp so ledges crack & pinch naturally
+    y_strat = Y3 + dip_xz[:, None, :] + 0.45 * crag_var
+    li = np.clip(np.round((y_strat - lut_y0) / lut_dy).astype(np.int32), 0, len(lut_y) - 1)
+    bed_val = lut_total[li]
+    # Modulate bed projection smoothly laterally so hard ledges break into natural cliff outcrops
+    lat_mod = 0.72 + 0.42 * _rock_fbm3(X3, Y3 * 0.45, Z3, seed + 83, (18.0, 7.5), (0.65, 0.35))
+    out = bed_val * np.clip(lat_mod, 0.30, 1.35) + joint_cleft[:, None, :] + 0.55 * crag_var
+    return ndimage.gaussian_filter(out, sigma=0.45, mode="nearest")
 
 
 def cliff_overhang_recess(
@@ -1391,11 +1493,18 @@ class CaveTile:
         fine_heightfield: tuple[np.ndarray, float, float, float] | None = None,
         watertight_export: bool = True,
         return_sdf: bool = False,
+        stress_weathering=None,
+        lithology_cfg=None,
+        columnar_basalt_amp_m: float = 0.0,
+        columnar_basalt_dia_m: float = 2.0,
+        ply_stress_color: bool = False,
     ) -> dict:
         """Sample C++17 void field + `carve_native` CarveRock cliff-band outcrops + karst seating + springs/swallets
-        + alcoves/arches, run Marching Cubes, and export Z-up `.ply` + watertight Y-up `.glb`/`.obj`."""
+        + 3D Voronoi columnar basalt + 3D Voxel-FEM stress-coupled weathering & Walk-on-Spheres PDE + alcoves/arches,
+        run Marching Cubes, and export Z-up `.ply` + watertight Y-up `.glb`/`.obj`."""
         from skimage.measure import marching_cubes
         import trimesh
+        import physics as PH
 
         x0, y0, z0, x1, y1, z1 = [float(v) for v in box_world]
         sx = max(4, int(math.floor((x1 - x0) / step_m)) + 1)
@@ -1463,32 +1572,99 @@ class CaveTile:
                     ).reshape((sx, sz))
                     ht = ht + np.where(in_tile, dh_samp, 0.0)
 
-            gz_ht, gx_ht = np.gradient(ht, step_m)
+            # Smooth heightfield ONLY for slope gating (kills isolated 1-pixel ANE gradient spikes -> ZERO pinhole dimples!)
+            ht_g = ndimage.gaussian_filter(ht, sigma=max(0.85, 1.4 / max(step_m, 0.3)), mode="nearest")
+            gz_ht, gx_ht = np.gradient(ht_g, step_m)
             grad_ht = np.hypot(gx_ht, gz_ht)
             invn = 1.0 / np.sqrt(1.0 + grad_ht * grad_ht)
             natural_sdf = (ys[None, :, None] - ht[:, None, :]) * invn[:, None, :]
 
-            # Authentic C++17 `carve_native` CarveRock undulating joint-thrown cliff-band outcrops on steep rock faces!
+            # Authentic C++17 `carve_native` CarveRock undulating cliff-band outcrops on sheer cliffs only
+            # (pre-smoothed slope gate + continuous smooth outcrop -> zero pinhole dimples or waffle grids!)
             if float(carve_outcrop_m) > 0.0:
-                steep = np.clip((grad_ht - 0.58) / 0.42, 0.0, 1.0)
+                steep = np.clip((grad_ht - 0.85) / 0.60, 0.0, 1.0)
                 steep = steep * steep * (3.0 - 2.0 * steep)
                 if float(steep.max()) > 1e-4:
                     depth_s = ht[:, None, :] - ys[None, :, None]
-                    near_f = np.exp(-((depth_s / 14.0) ** 2))
+                    near_f = np.exp(-((depth_s / 12.0) ** 2))
                     h_sm_b = ndimage.gaussian_filter(ht, sigma=max(2.0, 8.0 / max(step_m, 0.5)), mode="nearest")
                     back_g = np.clip((h_sm_b - (ht - 8.0)) / 8.0, 0.0, 1.0)
                     outcrop_d = self.outcrop_field(x0, y0, z0, sx, sy, sz, step_m, outcrop_m=float(carve_outcrop_m))
                     natural_sdf = natural_sdf + outcrop_d * steep[:, None, :] * back_g[:, None, :] * near_f
 
-            # Optional specialized cliff recess (basalt columns / wave-cut basal notch)
-            if overhang_spec is not None and overhang_spec.style in ("columnar_basalt", "coastal_notch"):
+            # Pillar 8: Exact 3D Voronoi Polygonal Hexagonal Columnar Basalt Cooling Joints on steep basalt cliffs!
+            cb_amp = float(columnar_basalt_amp_m)
+            if cb_amp <= 0.0 and overhang_spec is not None and overhang_spec.style == "columnar_basalt":
+                cb_amp = 1.25
+            if cb_amp > 0.0:
+                steep_b = np.clip((grad_ht - 0.55) / 0.45, 0.0, 1.0)
+                steep_b = steep_b * steep_b * (3.0 - 2.0 * steep_b)
+                if float(steep_b.max()) > 1e-4:
+                    depth_b = ht[:, None, :] - ys[None, :, None]
+                    near_b = np.exp(-((depth_b / 10.0) ** 2))
+                    cb_d = PH.eval_columnar_basalt_3d(
+                        (sx, sy, sz), (x0, y0, z0), step_m,
+                        col_dia_m=float(columnar_basalt_dia_m), amp_m=cb_amp, seed=777,
+                    ).astype(np.float64)
+                    natural_sdf = natural_sdf + cb_d * steep_b[:, None, :] * near_b
+
+            # Pillar 5: Wave-cut basal cliff notch + angular fractured dipping coastal sedimentary bedrock
+            # across the ENTIRE headland, cave arch brow, and sheer cliff walls (ZERO smooth putty drape,
+            # ZERO sinusoidal corduroy pillows, ZERO Cartesian waffle grids, ZERO vertical heightfield curtaining!)
+            if overhang_spec is not None and overhang_spec.style == "coastal_notch":
+                # Taper relief cleanly to zero near the chunk x/z perimeter -> 0.000m seam vs outer terrain!
+                ex_f = np.minimum(xs - x0, (x0 + (sx - 1) * step_m) - xs)
+                ez_f = np.minimum(zs - z0, (z0 + (sz - 1) * step_m) - zs)
+                edge_f = np.clip(np.minimum(ex_f[:, None], ez_f[None, :]) / 11.0, 0.0, 1.0)
+                edge_f = edge_f * edge_f * (3.0 - 2.0 * edge_f)
+
+                # Relax tiny 2.5D ANE vertical ridge-flute curtains strictly on near-vertical walls (>52 deg)
+                vert_w = np.clip((grad_ht - 1.25) / 0.85, 0.0, 1.0)
+                vert_w = vert_w * vert_w * (3.0 - 2.0 * vert_w) * edge_f
+                if float(vert_w.max()) > 1e-4:
+                    ht_rel = ndimage.gaussian_filter(ht, sigma=max(2.5, 2.2 / max(step_m, 0.3)), mode="nearest")
+                    ht_use = (1.0 - 0.72 * vert_w) * ht + (0.72 * vert_w) * ht_rel
+                    natural_sdf = (ys[None, :, None] - ht_use[:, None, :]) * invn[:, None, :]
+
                 sl_deg = np.degrees(np.arctan(grad_ht))
                 win = max(5, int(round(22.0 / max(step_m, 0.5))))
                 drop_xz = ndimage.maximum_filter(ht, size=win) - ndimage.minimum_filter(ht, size=win)
                 recess = cliff_overhang_recess(overhang_spec, xs, ys, zs, ht, sl_deg, drop_xz)
-                natural_sdf = natural_sdf + recess
+                natural_sdf = natural_sdf + recess * edge_f[:, None, :]
 
-            sdf = np.maximum(natural_sdf, -void)
+                # Carry bedrock stratification continuously across the ENTIRE coastal headland & cave arch brow
+                # (starting gently at ~7 deg slope so lower-left flanks and cave arch NEVER melt into smooth clay!)
+                rock_w = np.clip((grad_ht - 0.12) / 0.28, 0.0, 1.0)
+                rock_w = rock_w * rock_w * (3.0 - 2.0 * rock_w)
+                above_sea = np.clip((ys[None, :, None] + 2.5) / 3.0, 0.0, 1.0)
+                if float(rock_w.max()) > 1e-4:
+                    near_c = np.exp(-((natural_sdf / 4.8) ** 2))
+                    x_ref = float(x0 + 0.5 * (sx - 1) * step_m)
+                    z_ref = float(z0 + 0.5 * (sz - 1) * step_m)
+                    crag_3d = coastal_stratified_rock_delta(xs, ys, zs, x_ref=x_ref, z_ref=z_ref)
+                    natural_sdf = natural_sdf + crag_3d * (rock_w * edge_f)[:, None, :] * near_c * above_sea
+
+            # Organically weathered cave/archway intersection (crisp fractured brow on coastal caves too!)
+            k_smax = 1.25
+            sdf = _smax(natural_sdf, -void, k=k_smax)
+
+            # Pillar 6 + Pillar 1 + Pillar 10: Real 3D Voxel-FEM Linear Elasticity Gravity Stress + Bruthans Lock-In
+            # + Walk-on-Spheres 3D Weathering Exposure + Exact Zhao 3D Fast Sweeping directly on the real terrain SDF!
+            stress_comp_pa = None
+            wos_exposure = None
+            if stress_weathering is not None:
+                lcfg = lithology_cfg if lithology_cfg is not None else PH.LithologyConfig(
+                    seed=101, dip_x=0.03, dip_y=0.015, fold_amp_m=1.2, fold_wl_m=60.0,
+                    bed_period_m=6.0, strata_contrast=0.88, joint_spacing_m=18.0, joint_weakness=0.48,
+                )
+                h3d_vol, _ = PH.eval_lithology_volume((sx, sy, sz), (x0, y0, z0), step_m, lcfg)
+                sw_res = PH.run_stress_weathering(
+                    sdf.astype(np.float32), (x0, y0, z0), step_m,
+                    cfg=stress_weathering, hardness_3d=h3d_vol, return_diagnostics=True,
+                )
+                sdf = sw_res["phi"].astype(np.float64)
+                stress_comp_pa = sw_res["stress_comp_pa"]
+                wos_exposure = sw_res["wos_exposure"]
         else:
             raise ValueError(f"Unknown mode={mode!r}, use 'carved' or 'void'")
 
@@ -1521,7 +1697,18 @@ class CaveTile:
             verts_ply = _taubin_smooth(verts_ply, faces, iters=taubin_iters)
 
         vcol = None
-        if ply_elevation_color:
+        if ply_stress_color and mode == "carved" and stress_comp_pa is not None:
+            # Map live 3D Voxel-FEM principal compressive stress (Pa) onto extracted surface vertices!
+            vf_xzy = np.transpose(stress_comp_pa, (0, 2, 1))
+            coords_v = np.stack([verts_local[:, 0] / step_m, verts_local[:, 1] / step_m, verts_local[:, 2] / step_m], axis=0)
+            vals = ndimage.map_coordinates(vf_xzy, coords_v, order=1, mode="nearest")
+            hi = max(float(np.percentile(vals, 98)), 1e-4)
+            t = np.clip(vals / hi, 0.0, 1.0)
+            stops = np.array([0.0, 0.30, 0.65, 1.0], dtype=np.float64)
+            pal = np.array([[0.12, 0.22, 0.45], [0.10, 0.72, 0.78], [0.96, 0.78, 0.16], [0.95, 0.20, 0.14]], dtype=np.float64)
+            rgb = np.stack([np.interp(t, stops, pal[:, c]) for c in range(3)], axis=1) * 255.0
+            vcol = np.clip(rgb, 0, 255).astype(np.uint8)
+        elif ply_elevation_color:
             # High-contrast 4-stop multi-tier karst survey ramp (deep sapphire -> cyan-teal -> golden amber -> coral)
             zv = verts_ply[:, 2]
             z_lo, z_hi = float(np.percentile(zv, 2)), float(np.percentile(zv, 98))
@@ -1605,6 +1792,10 @@ class CaveTile:
         if return_sdf:
             res["sdf_xzy"] = sdf_xzy
             res["origin_xzy"] = (x0, z0, y0)
+        if mode == "carved" and stress_comp_pa is not None:
+            res["max_comp_mpa"] = round(float(stress_comp_pa.max()) / 1e6, 3)
+            res["stress_comp_pa"] = stress_comp_pa
+            res["wos_exposure"] = wos_exposure
         return res
 
 
