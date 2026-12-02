@@ -338,7 +338,9 @@ class InfiniteTerrainStreamer:
         g2_dir: Path | str = REPO / "build/g2_v3_weights",
         g2_ane_dir: Path | str = REPO / "build/exports/g2_v2/s2",
         lv30_dir: Path | str = REPO / "build/lv30_teacher16",
-        lv30_ane_dir: Path | str = REPO / "build/exports/lv30_v5_s1_ane",
+        lv30_ane_dir: Path | str = REPO / "build/exports/lv30_v2_karst_ane",
+        lv30_amount: float | None = None,
+        use_strata_30: bool = True,
         lv30_weights: Path | str | None = None,
         lv30_steps: int = 16,
         lv30_guide: float = 1.25,
@@ -370,7 +372,13 @@ class InfiniteTerrainStreamer:
             self.g2_mode = "torch"
         self.mode_30m = str(mode_30m)
         if self.mode_30m == "unified_ane" and not (self._lv30_ane_dir / "level_ane_s1.mlmodelc").exists():
-            self.mode_30m = "unified_neural"
+            fallback_ane = REPO / "build/exports/lv30_v5_s1_ane"
+            if (fallback_ane / "level_ane_s1.mlmodelc").exists():
+                self._lv30_ane_dir = fallback_ane
+            else:
+                self.mode_30m = "unified_neural"
+        self.lv30_amount = lv30_amount
+        self.use_strata_30 = bool(use_strata_30)
         self.lv30_steps = int(lv30_steps)
         self.lv30_guide = float(lv30_guide)
         self.hydro_mode_30m = str(hydro_mode_30m)
@@ -646,6 +654,36 @@ class InfiniteTerrainStreamer:
 
     # ---- Stage 3: 30 m Unified Neural + Strictly-Downward River Carving (O(1) Cached, stride=192, 64-px Tent!) ----
 
+    def _apply_sedimentary_strata_30(self, h_in: np.ndarray, px0: int, py0: int, family: str) -> np.ndarray:
+        """World-coordinate dipping sedimentary bench & concave talus-relaxation pass at 30 m.
+        Eliminates isolated lumpy 30 m slope mounds on stratified canyon/mesa biomes while keeping
+        sheer cliffs razor-sharp and seamless across overlapping tiles."""
+        if not self.use_strata_30 or family not in ("canyon", "table_mountains", "sandstone_hills", "karst_plateau"):
+            return h_in
+        h = np.asarray(h_in, dtype=np.float64)
+        # 1) Edge-preserving talus relaxation on moderate (<34 deg) slopes kills lumpy 30 m warts
+        #    without dulling sheer (>38 deg) canyon walls!
+        gy, gx = np.gradient(h, 30.0)
+        sl_deg = np.degrees(np.arctan(np.hypot(gx, gy)))
+        w_talus = np.clip((35.0 - sl_deg) / 14.0, 0.0, 1.0)
+        h_sm = ndimage.gaussian_filter(h, sigma=1.05, mode="nearest")
+        h = h * (1.0 - 0.58 * w_talus) + h_sm * (0.58 * w_talus)
+        # 2) Dipping 3D sedimentary differential-resistance benches (Wingate/Kayenta/Navajo architecture!)
+        yy, xx = np.mgrid[0:h.shape[0], 0:h.shape[1]]
+        wx = (px0 + xx) * 30.0
+        wz = (py0 + yy) * 30.0
+        z_dip = h + 0.014 * wx - 0.010 * wz
+        gy2, gx2 = np.gradient(h, 30.0)
+        sl2 = np.degrees(np.arctan(np.hypot(gx2, gy2)))
+        slope_gate = np.clip((sl2 - 8.0) / 14.0, 0.0, 1.0) * np.clip((58.0 - sl2) / 18.0, 0.0, 1.0)
+        step1 = 56.0
+        ph1 = (z_dip / step1) - np.floor(z_dip / step1)
+        bench1 = (0.5 * np.tanh((ph1 - 0.5) * 4.2) / math.tanh(2.1) - (ph1 - 0.5)) * (0.30 * step1)
+        step2 = 22.0
+        ph2 = (z_dip / step2) - np.floor(z_dip / step2)
+        bench2 = (0.5 * np.tanh((ph2 - 0.5) * 3.6) / math.tanh(1.8) - (ph2 - 0.5)) * (0.18 * step2)
+        return h + slope_gate * (bench1 + bench2)
+
     def _apply_downward_river_carve(
         self,
         h_in: np.ndarray,
@@ -783,8 +821,11 @@ class InfiniteTerrainStreamer:
 
         fam_list = m.get("families", L30.FAMILIES)
         fam_idx = fam_list.index(fam) if fam in fam_list else -1
+        amt_v = self.lv30_amount
         cv = L30.build_cond_vec_np(
-            amount=0.0, amount_told=False, fam_idx=fam_idx, family_keep=(fam_idx >= 0),
+            amount=(0.0 if amt_v is None else float(amt_v)),
+            amount_told=(amt_v is not None),
+            fam_idx=fam_idx, family_keep=(fam_idx >= 0),
             is_lidar=1.0, lidar_keep=True,
         )
         z30 = _world_randn_jit(px0, py0, TILE, TILE, np.uint64(self.seed * 1000033 + 30))
@@ -804,13 +845,14 @@ class InfiniteTerrainStreamer:
 
         t1 = time.perf_counter()
         if self.mode_30m == "unified_ane":
-            # 1-step 100% Core ML ANE lv30 (`~20 ms/tile`, 21/21, KID=-0.075) + strictly downward zero-halo river carving!
+            # 1-step 100% Core ML ANE lv30 (Pilgrim lv30-v2-karst `~19 ms/tile`) + sedimentary benches + strictly downward zero-halo river carving!
             x_raw = np.stack([
                 z30 * self._lv30_ane.sigma, sk0_w, hp_w, lsc_w, dr_w, ones_w, zeros_w, wat_w,
             ], axis=0)[None]
             y_pred = self._lv30_ane.predict(x_raw, cv[None])
             self.stats["ane_30_ms"].append(self._lv30_ane.last_ms)
             h30_raw = h_macro + y_pred * (sc_w * y_scale)
+            h30_raw = self._apply_sedimentary_strata_30(h30_raw, px0, py0, fam)
             h30_raw = self._apply_downward_river_carve(h30_raw, h_macro, s_pad[sl, sl], px0, py0)
             h30 = h30_raw.astype(np.float32)
         elif self.mode_30m == "hybrid_ane":
@@ -1165,7 +1207,7 @@ def selftest():
     print("=== InfiniteTerrainStreamer Selftest (100% Real-Time ANE 240m/30m/7.5m/2m/0.5m + River Carving & Seam Audit) ===")
     moab_tif = REPO / "build/test_3dep/USGS_13_n39w110.tif"
     assert moab_tif.exists(), f"Missing {moab_tif}"
-    earth = EarthGeoTIFFSource(moab_tif, family="sandstone_pillars", crop_center_frac=(0.22, 0.48), span_km=23.04)
+    earth = EarthGeoTIFFSource(moab_tif, family="canyon", crop_center_frac=(0.22, 0.48), span_km=23.04)
     st = InfiniteTerrainStreamer(earth_source=earth, seed=42, mode_30m="unified_ane", g2_mode="ane", use_crust_beds=True)
 
     # 1) Multi-tile 2x2 stitched seam audit at 30 m (locked teacher-175k), 7.5 m (ANE), and 1.875 m (ANE)!

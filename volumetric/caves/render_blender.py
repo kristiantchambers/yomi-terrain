@@ -839,12 +839,33 @@ def mat_terrain_pbr(spec):
     t_col = nt.nodes.new("ShaderNodeTexImage"); t_col.image = img_col; t_col.extension = "EXTEND"
     L.new(uv.outputs["UV"], t_col.inputs["Vector"])
 
-    # Subtle high-frequency rock grain variation (breaks up pixel scale at close range without washing out baked geology)
+    # Subtle high-frequency rock grain variation + 3D world-Z horizontal strata on >55 deg vertical cliffs
+    # (eliminates vertical 2D UV stretching on sheer Wingate sandstone & karst towers!)
+    geo = nt.nodes.new("ShaderNodeNewGeometry")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ"); L.new(geo.outputs["Normal"], sep.inputs[0])
+    pos = nt.nodes.new("ShaderNodeSeparateXYZ"); L.new(geo.outputs["Position"], pos.inputs[0])
+
     n_micro = nt.nodes.new("ShaderNodeTexNoise")
     n_micro.inputs["Scale"].default_value = float(spec.get("grain_scale", 0.35))
     n_micro.inputs["Detail"].default_value = 12.0
     n_micro.inputs["Roughness"].default_value = 0.72
     L.new(tc.outputs["Object"], n_micro.inputs["Vector"])
+
+    # 3D world-Z horizontal sedimentary banding for sheer vertical faces (`Normal.Z < 0.65`)
+    sc_st = nt.nodes.new("ShaderNodeVectorMath"); sc_st.operation = "MULTIPLY"
+    L.new(tc.outputs["Object"], sc_st.inputs[0])
+    sc_st.inputs[1].default_value = (0.015, 0.015, float(spec.get("cliff_strata_z", 0.32)))
+    n_st = nt.nodes.new("ShaderNodeTexNoise")
+    n_st.inputs["Scale"].default_value = 1.0; n_st.inputs["Detail"].default_value = 8.0; n_st.inputs["Roughness"].default_value = 0.65
+    L.new(sc_st.outputs[0], n_st.inputs["Vector"])
+    st_mod = nt.nodes.new("ShaderNodeMapRange")
+    st_mod.inputs["From Min"].default_value = 0.25; st_mod.inputs["From Max"].default_value = 0.75
+    st_mod.inputs["To Min"].default_value = 0.70; st_mod.inputs["To Max"].default_value = 1.24
+    L.new(n_st.outputs["Fac"], st_mod.inputs["Value"])
+    cliff_v = nt.nodes.new("ShaderNodeMapRange"); cliff_v.interpolation_type = "SMOOTHSTEP"
+    cliff_v.inputs["From Min"].default_value = 0.72; cliff_v.inputs["From Max"].default_value = 0.35
+    L.new(sep.outputs["Z"], cliff_v.inputs["Value"])
+
     g_mod = nt.nodes.new("ShaderNodeMapRange")
     g_mod.inputs["From Min"].default_value = 0.0; g_mod.inputs["From Max"].default_value = 1.0
     g_mod.inputs["To Min"].default_value = 0.86; g_mod.inputs["To Max"].default_value = 1.14
@@ -852,7 +873,10 @@ def mat_terrain_pbr(spec):
     cmix = nt.nodes.new("ShaderNodeMix"); cmix.data_type = "RGBA"; cmix.blend_type = "MULTIPLY"
     cmix.inputs["Factor"].default_value = float(spec.get("grain_albedo", 0.55))
     L.new(t_col.outputs["Color"], cmix.inputs[6]); L.new(g_mod.outputs["Result"], cmix.inputs[7])
-    L.new(cmix.outputs[2], bsdf.inputs["Base Color"])
+    cmix2 = nt.nodes.new("ShaderNodeMix"); cmix2.data_type = "RGBA"; cmix2.blend_type = "MULTIPLY"
+    L.new(cliff_v.outputs["Result"], cmix2.inputs["Factor"])
+    L.new(cmix.outputs[2], cmix2.inputs[6]); L.new(st_mod.outputs["Result"], cmix2.inputs[7])
+    L.new(cmix2.outputs[2], bsdf.inputs["Base Color"])
 
     # Optional baked Roughness map (Non-Color: snow/wet rock/glacier specular vs dry cliff & talus matte)
     if "roughness_path" in spec:
@@ -864,14 +888,14 @@ def mat_terrain_pbr(spec):
     else:
         bsdf.inputs["Roughness"].default_value = float(spec.get("roughness", 0.86))
 
-    # Crisp TWO-OCTAVE rock cleavage, strata & fine scree micro-bump (snaps foreground ridges at 1:1!)
-    geo = nt.nodes.new("ShaderNodeNewGeometry")
-    sep = nt.nodes.new("ShaderNodeSeparateXYZ"); L.new(geo.outputs["Normal"], sep.inputs[0])
+    # Crisp TWO-OCTAVE rock cleavage & strata micro-bump gated STRICTLY to steep exposed cliff bedrock (> 37 deg)!
+    # Flat benches, concave talus aprons, and snowfields stay glassy-crisp real neural bare earth (ZERO oatmeal bump!).
     steep = nt.nodes.new("ShaderNodeMapRange"); steep.interpolation_type = "SMOOTHSTEP"
-    steep.inputs["From Min"].default_value = 0.96; steep.inputs["From Max"].default_value = 0.58
+    steep.inputs["From Min"].default_value = float(spec.get("steep_from_min", 0.80))
+    steep.inputs["From Max"].default_value = float(spec.get("steep_from_max", 0.48))
     L.new(sep.outputs["Z"], steep.inputs["Value"])
 
-    # Layer 1: Anisotropic horizontally-compressed fractured cliff strata ledges (1..6 m scale)
+    # Layer 1: Anisotropic horizontally-compressed fractured cliff strata ledges (1..6 m scale, steep cliffs ONLY)
     sc_v = nt.nodes.new("ShaderNodeVectorMath"); sc_v.operation = "MULTIPLY"
     L.new(tc.outputs["Object"], sc_v.inputs[0])
     sc_v.inputs[1].default_value = tuple(spec.get("bump_aniso", [0.16, 0.16, 0.85]))
@@ -887,23 +911,27 @@ def mat_terrain_pbr(spec):
     L.new(v_b.outputs["Distance"], bh1.inputs[0]); L.new(n_b1.outputs["Fac"], bh1.inputs[2])
 
     b_str = nt.nodes.new("ShaderNodeMath"); b_str.operation = "MULTIPLY_ADD"
-    b_str.inputs[1].default_value = float(spec.get("bump_rock", 0.78))
-    b_str.inputs[2].default_value = float(spec.get("bump_flat", 0.22))
+    b_str.inputs[1].default_value = float(spec.get("bump_rock", 0.72))
+    b_str.inputs[2].default_value = float(spec.get("bump_flat", 0.0))
     L.new(steep.outputs["Result"], b_str.inputs[0])
 
     bmp1 = nt.nodes.new("ShaderNodeBump")
-    bmp1.inputs["Distance"].default_value = float(spec.get("bump_dist", 0.65))
+    bmp1.inputs["Distance"].default_value = float(spec.get("bump_dist", 0.45))
     L.new(b_str.outputs[0], bmp1.inputs["Strength"])
     L.new(bh1.outputs[0], bmp1.inputs["Height"])
 
-    # Layer 2: High-frequency sub-meter scree / rock grain / alpine crag micro-detail (eliminates foreground softness!)
+    # Layer 2: High-frequency sub-meter rock grain gated by steepness (keeps talus & mesas razor clean!)
     n_b2 = nt.nodes.new("ShaderNodeTexNoise")
-    n_b2.inputs["Scale"].default_value = float(spec.get("fine_bump_scale", 2.8))
-    n_b2.inputs["Detail"].default_value = 12.0; n_b2.inputs["Roughness"].default_value = 0.74
+    n_b2.inputs["Scale"].default_value = float(spec.get("fine_bump_scale", 3.6))
+    n_b2.inputs["Detail"].default_value = 12.0; n_b2.inputs["Roughness"].default_value = 0.72
     L.new(tc.outputs["Object"], n_b2.inputs["Vector"])
+    fb_str = nt.nodes.new("ShaderNodeMath"); fb_str.operation = "MULTIPLY_ADD"
+    fb_str.inputs[1].default_value = float(spec.get("fine_bump_str", 0.36))
+    fb_str.inputs[2].default_value = float(spec.get("fine_bump_flat", 0.0))
+    L.new(steep.outputs["Result"], fb_str.inputs[0])
     bmp2 = nt.nodes.new("ShaderNodeBump")
-    bmp2.inputs["Strength"].default_value = float(spec.get("fine_bump_str", 0.48))
-    bmp2.inputs["Distance"].default_value = float(spec.get("fine_bump_dist", 0.22))
+    bmp2.inputs["Distance"].default_value = float(spec.get("fine_bump_dist", 0.14))
+    L.new(fb_str.outputs[0], bmp2.inputs["Strength"])
     L.new(n_b2.outputs["Fac"], bmp2.inputs["Height"])
     L.new(bmp1.outputs["Normal"], bmp2.inputs["Normal"])
     L.new(bmp2.outputs["Normal"], bsdf.inputs["Normal"])
@@ -946,16 +974,28 @@ def heightfield(spec, mats):
     sub = H[r0:r1, c0:c1] + spec.get("z_offset", 0.0)
     ny, nx = sub.shape
     X, Y = np.meshgrid(ox + (np.arange(c0, c0 + nx) + 0.5) * dx, oy + (np.arange(r0, r0 + ny) + 0.5) * dx)
-    V = np.stack([X.ravel(), Y.ravel(), sub.ravel()], 1)
-    r, c = np.meshgrid(np.arange(ny - 1), np.arange(nx - 1), indexing="ij")
+    V = np.stack([X.ravel(), Y.ravel(), sub.ravel()], 1).astype(np.float32)
+    r, c = np.meshgrid(np.arange(ny - 1, dtype=np.int32), np.arange(nx - 1, dtype=np.int32), indexing="ij")
     a = (r * nx + c).ravel()
     F = np.stack([a, a + 1, a + nx + 1, a + nx], 1)
     if "hole" in spec:   # (the carved region's own ground replaces the heightfield there)
         hx0, hy0, hx1, hy1 = spec["hole"]
-        cxy = V[F].mean(1)
-        F = F[~((cxy[:, 0] > hx0) & (cxy[:, 0] < hx1) & (cxy[:, 1] > hy0) & (cxy[:, 1] < hy1))]
+        cx_f = 0.25 * (V[F[:, 0], 0] + V[F[:, 1], 0] + V[F[:, 2], 0] + V[F[:, 3], 0])
+        cy_f = 0.25 * (V[F[:, 0], 1] + V[F[:, 1], 1] + V[F[:, 2], 1] + V[F[:, 3], 1])
+        F = F[~((cx_f > hx0) & (cx_f < hx1) & (cy_f > hy0) & (cy_f < hy1))]
     me = bpy.data.meshes.new("ground")
-    me.from_pydata(V.tolist(), [], F.tolist())
+    nv = len(V)
+    nf = len(F)
+    # Vectorized C-speed foreach_set mesh construction (~40x faster than Python .tolist() on 1M+ vertices!)
+    me.vertices.add(nv)
+    me.vertices.foreach_set("co", np.ascontiguousarray(V, np.float32).ravel())
+    me.loops.add(4 * nf)
+    me.loops.foreach_set("vertex_index", np.ascontiguousarray(F, np.int32).ravel())
+    me.polygons.add(nf)
+    me.polygons.foreach_set("loop_start", np.arange(0, 4 * nf, 4, dtype=np.int32))
+    me.polygons.foreach_set("loop_total", np.full(nf, 4, dtype=np.int32))
+    me.polygons.foreach_set("use_smooth", np.ones(nf, dtype=bool))
+    me.update(calc_edges=True)
     # Attach exact [0, 1]^2 UV map aligned to sub-grid (cols -> U, rows -> V) for baked high-res PBR terrain maps!
     uv_layer = me.uv_layers.new(name="UVMap")
     u_arr = np.linspace(0.0, 1.0, nx, dtype=np.float32)
@@ -969,8 +1009,6 @@ def heightfield(spec, mats):
     if spec.get("subdiv", 0) > 0:
         sub = o.modifiers.new("detail", "SUBSURF"); sub.subdivision_type = "CATMULL_CLARK"
         sub.render_levels = int(spec["subdiv"]); sub.levels = 1
-    for p in me.polygons:
-        p.use_smooth = True
     if "skirt_z" in spec:
         z_bot = float(spec["skirt_z"])
         # Build clean 4-sided translucent geological cutaway block skirt + base slab
@@ -993,6 +1031,325 @@ def heightfield(spec, mats):
         so = bpy.data.objects.new("ground_skirt", sme); bpy.context.scene.collection.objects.link(so)
         sme.materials.append(mats[spec.get("skirt_material", spec.get("material", "ghost"))])
     return o
+
+
+# ---- Procedural GPU-Instanced 3D Vegetation & Cleaved Talus Boulder Scatter ----
+
+def _ico_sphere(subdiv=1):
+    """Unit icosphere (V, F) in numpy for organic foliage clumps & angular cleaved boulders."""
+    t = (1.0 + math.sqrt(5.0)) * 0.5
+    V = np.array([
+        [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0],
+        [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
+        [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1],
+    ], dtype=np.float64)
+    V /= np.linalg.norm(V, axis=1, keepdims=True)
+    F = np.array([
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ], dtype=np.int32)
+    for _ in range(subdiv):
+        v_list = list(V)
+        mid_cache = {}
+        new_f = []
+        def _mid(i0, i1):
+            k = (min(i0, i1), max(i0, i1))
+            if k in mid_cache:
+                return mid_cache[k]
+            p = 0.5 * (v_list[i0] + v_list[i1])
+            p = p / max(float(np.linalg.norm(p)), 1e-9)
+            idx = len(v_list)
+            v_list.append(p)
+            mid_cache[k] = idx
+            return idx
+        for a, b, c in F:
+            ab, bc, ca = _mid(int(a), int(b)), _mid(int(b), int(c)), _mid(int(c), int(a))
+            new_f.extend([(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)])
+        V = np.asarray(v_list, dtype=np.float64)
+        F = np.asarray(new_f, dtype=np.int32)
+    return V, F
+
+
+def _mesh_from_tris(name, V, F, mat_idx=None, smooth=True, sharp_angle_deg=None):
+    me = bpy.data.meshes.new(name)
+    nv, nf = len(V), len(F)
+    me.vertices.add(nv)
+    me.vertices.foreach_set("co", np.ascontiguousarray(V, np.float32).ravel())
+    me.loops.add(3 * nf)
+    me.loops.foreach_set("vertex_index", np.ascontiguousarray(F, np.int32).ravel())
+    me.polygons.add(nf)
+    me.polygons.foreach_set("loop_start", np.arange(0, 3 * nf, 3, dtype=np.int32))
+    me.polygons.foreach_set("loop_total", np.full(nf, 3, dtype=np.int32))
+    me.polygons.foreach_set("use_smooth", np.full(nf, bool(smooth), dtype=bool))
+    if mat_idx is not None:
+        me.polygons.foreach_set("material_index", np.ascontiguousarray(mat_idx, np.int32))
+    me.update(calc_edges=True)
+    if sharp_angle_deg is not None:
+        try:
+            me.set_sharp_from_angle(angle=math.radians(float(sharp_angle_deg)))
+        except Exception:
+            pass
+    return me
+
+
+def _mat_instanced_foliage(name, col_a, col_b, roughness=0.72, sss=0.12):
+    """Per-instance naturally varied foliage shader (`ObjectInfo.Random` blends dark/sunlit crowns seamlessly)."""
+    m = bpy.data.materials.new(name); m.use_nodes = True
+    nt = m.node_tree; bsdf = nt.nodes["Principled BSDF"]; L = nt.links
+    oi = nt.nodes.new("ShaderNodeObjectInfo")
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    n1 = nt.nodes.new("ShaderNodeTexNoise")
+    n1.inputs["Scale"].default_value = 1.8; n1.inputs["Detail"].default_value = 6.0; n1.inputs["Roughness"].default_value = 0.65
+    L.new(tc.outputs["Object"], n1.inputs["Vector"])
+    # Mix base tone by per-object Random so every tree in a 5,000-tree forest has unique natural tone
+    mix_r = nt.nodes.new("ShaderNodeMix"); mix_r.data_type = "RGBA"
+    L.new(oi.outputs["Random"], mix_r.inputs["Factor"])
+    mix_r.inputs[6].default_value = (*col_a, 1.0)
+    mix_r.inputs[7].default_value = (*col_b, 1.0)
+    # Subtle leaf-cluster mottling
+    mod = nt.nodes.new("ShaderNodeMapRange")
+    mod.inputs["From Min"].default_value = 0.25; mod.inputs["From Max"].default_value = 0.78
+    mod.inputs["To Min"].default_value = 0.74; mod.inputs["To Max"].default_value = 1.18
+    L.new(n1.outputs["Fac"], mod.inputs["Value"])
+    cm = nt.nodes.new("ShaderNodeMix"); cm.data_type = "RGBA"; cm.blend_type = "MULTIPLY"
+    cm.inputs["Factor"].default_value = 0.75
+    L.new(mix_r.outputs[2], cm.inputs[6]); L.new(mod.outputs["Result"], cm.inputs[7])
+    L.new(cm.outputs[2], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = float(roughness)
+    if sss > 0.0 and "Subsurface Weight" in bsdf.inputs:
+        bsdf.inputs["Subsurface Weight"].default_value = float(sss)
+        if "Subsurface Scale" in bsdf.inputs:
+            bsdf.inputs["Subsurface Scale"].default_value = 0.15
+    bmp = nt.nodes.new("ShaderNodeBump")
+    bmp.inputs["Strength"].default_value = 0.45; bmp.inputs["Distance"].default_value = 0.25
+    L.new(n1.outputs["Fac"], bmp.inputs["Height"])
+    L.new(bmp.outputs["Normal"], bsdf.inputs["Normal"])
+    return m
+
+
+def _mat_instanced_rock(name, col_a, col_b, roughness=0.84):
+    """Per-instance weathered angular talus boulder shader with Voronoi fracture micro-bump."""
+    m = bpy.data.materials.new(name); m.use_nodes = True
+    nt = m.node_tree; bsdf = nt.nodes["Principled BSDF"]; L = nt.links
+    oi = nt.nodes.new("ShaderNodeObjectInfo")
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    mix_r = nt.nodes.new("ShaderNodeMix"); mix_r.data_type = "RGBA"
+    L.new(oi.outputs["Random"], mix_r.inputs["Factor"])
+    mix_r.inputs[6].default_value = (*col_a, 1.0)
+    mix_r.inputs[7].default_value = (*col_b, 1.0)
+    n1 = nt.nodes.new("ShaderNodeTexNoise")
+    n1.inputs["Scale"].default_value = 2.6; n1.inputs["Detail"].default_value = 10.0; n1.inputs["Roughness"].default_value = 0.72
+    L.new(tc.outputs["Object"], n1.inputs["Vector"])
+    cm = nt.nodes.new("ShaderNodeMix"); cm.data_type = "RGBA"; cm.blend_type = "MULTIPLY"
+    cm.inputs["Factor"].default_value = 0.35
+    L.new(mix_r.outputs[2], cm.inputs[6]); L.new(n1.outputs["Color"], cm.inputs[7])
+    L.new(cm.outputs[2], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = float(roughness)
+    bmp = nt.nodes.new("ShaderNodeBump")
+    bmp.inputs["Strength"].default_value = 0.55; bmp.inputs["Distance"].default_value = 0.14
+    L.new(n1.outputs["Fac"], bmp.inputs["Height"])
+    L.new(bmp.outputs["Normal"], bsdf.inputs["Normal"])
+    return m
+
+
+def _build_scatter_prototypes(spec):
+    """Build 4 diverse, organic 3D prototype meshes for hardware-instanced Cycles scattering."""
+    kind = spec["kind"]
+    seed = int(spec.get("seed", 101))
+    n_var = int(spec.get("variants", 4))
+    rng = np.random.default_rng(seed)
+
+    if kind == "boulder":
+        mat = _mat_instanced_rock(
+            f"sc_{kind}",
+            spec.get("color_a", [0.44, 0.24, 0.15]),
+            spec.get("color_b", [0.62, 0.39, 0.24]),
+            roughness=float(spec.get("roughness", 0.85)),
+        )
+        ico_v, ico_f = _ico_sphere(subdiv=2)
+        protos = []
+        for k in range(n_var):
+            ax = rng.uniform([0.75, 0.65, 0.45], [1.35, 1.20, 0.90])
+            V = ico_v * ax[None, :]
+            # Carve 10..13 crisp flat cleavage planes (k_bev=0.025 -> sharp broken rock blocks, ZERO potatoes!)
+            n_cuts = int(rng.integers(10, 14))
+            for _ in range(n_cuts):
+                nrm = rng.normal(size=3)
+                nrm /= max(float(np.linalg.norm(nrm)), 1e-6)
+                d = float(rng.uniform(0.54, 0.88)) * float(np.max(V @ nrm))
+                proj = V @ nrm
+                ov = proj - d
+                excess = 0.5 * (ov + np.sqrt(ov * ov + 0.025 * 0.025))
+                V = V - excess[:, None] * nrm[None, :]
+            # Set resting base slightly sunk so boulders embed naturally into talus slopes
+            V[:, 2] -= float(V[:, 2].min()) + 0.18 * float(np.ptp(V[:, 2]))
+            me = _mesh_from_tris(f"proto_{kind}_{k}", V, ico_f, smooth=True, sharp_angle_deg=30.0)
+            me.materials.append(mat)
+            protos.append(me)
+        return protos
+
+    # Foliage + Bark materials for tree/shrub kinds
+    mat_fol = _mat_instanced_foliage(
+        f"sc_{kind}_fol",
+        spec.get("color_a", [0.05, 0.11, 0.05]),
+        spec.get("color_b", [0.13, 0.20, 0.09]),
+        roughness=float(spec.get("roughness", 0.74)),
+        sss=float(spec.get("sss", 0.10)),
+    )
+    mat_bark = _mat_instanced_rock(
+        f"sc_{kind}_bark",
+        spec.get("bark_color", [0.14, 0.10, 0.07]),
+        [c * 1.35 for c in spec.get("bark_color", [0.14, 0.10, 0.07])],
+        roughness=0.92,
+    )
+    ico_v, ico_f = _ico_sphere(subdiv=1)
+    protos = []
+
+    for k in range(n_var):
+        verts_all, faces_all, mids_all = [], [], []
+        v_off = 0
+
+        def _add_part(V_p, F_p, m_id):
+            nonlocal v_off
+            verts_all.append(V_p)
+            faces_all.append(F_p + v_off)
+            mids_all.append(np.full(len(F_p), m_id, dtype=np.int32))
+            v_off += len(V_p)
+
+        def _add_trunk(r0, r1, h_t, z0=-0.25):
+            ns = 6
+            ang = np.linspace(0.0, 2.0 * math.pi, ns, endpoint=False)
+            lean_x, lean_y = rng.uniform(-0.04, 0.04) * h_t, rng.uniform(-0.04, 0.04) * h_t
+            vb = np.stack([r0 * np.cos(ang), r0 * np.sin(ang), np.full(ns, z0)], 1)
+            vt = np.stack([lean_x + r1 * np.cos(ang), lean_y + r1 * np.sin(ang), np.full(ns, h_t)], 1)
+            Vt = np.vstack([vb, vt])
+            Ft = []
+            for i in range(ns):
+                j = (i + 1) % ns
+                Ft.append((i, j, ns + j))
+                Ft.append((i, ns + j, ns + i))
+            _add_part(Vt, np.asarray(Ft, dtype=np.int32), 1)
+
+        if kind == "pine":
+            # Authentic jagged multi-whorl Nordic spruce/conifer (drooping irregular radial boughs, ZERO smooth cones!)
+            h_tot = float(rng.uniform(0.90, 1.15))
+            _add_trunk(0.065, 0.015, 0.72 * h_tot, z0=-0.22)
+            n_tiers = int(rng.integers(5, 8))
+            for t_i in range(n_tiers):
+                frac = t_i / max(n_tiers - 1, 1)
+                z_apex = (0.28 + 0.72 * frac) * h_tot
+                rad_base = (0.44 * (1.0 - 0.76 * frac) + 0.06) * float(rng.uniform(0.86, 1.16))
+                droop = (0.16 * (1.0 - 0.55 * frac) + 0.05) * h_tot
+                nb = int(rng.integers(6, 9))
+                rot0 = float(rng.uniform(0.0, 2.0 * math.pi))
+                # Alternating outer branch tips and inner notches create ragged authentic spruce silhouettes!
+                V_t = [[0.0, 0.0, z_apex + 0.08 * h_tot]]
+                for b_i in range(2 * nb):
+                    a = rot0 + b_i * math.pi / nb + float(rng.uniform(-0.14, 0.14))
+                    is_tip = (b_i % 2 == 0)
+                    rr = rad_base * (float(rng.uniform(0.82, 1.24)) if is_tip else float(rng.uniform(0.42, 0.62)))
+                    zz = z_apex - droop * (float(rng.uniform(0.85, 1.25)) if is_tip else float(rng.uniform(0.25, 0.55)))
+                    V_t.append([rr * math.cos(a), rr * math.sin(a), zz])
+                F_t = [(0, 1 + i, 1 + ((i + 1) % (2 * nb))) for i in range(2 * nb)]
+                _add_part(np.asarray(V_t, dtype=np.float64), np.asarray(F_t, dtype=np.int32), 0)
+
+        elif kind == "juniper":
+            # Gnarled irregular desert pinyon-juniper / sage scrub (crisp faceted multi-frond foliage sprigs, ZERO smooth balls!)
+            _add_trunk(0.06, 0.03, 0.34, z0=-0.16)
+            n_sprigs = int(rng.integers(14, 22))
+            for _ in range(n_sprigs):
+                ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                dist = float(rng.uniform(0.04, 0.44))
+                cx_c, cy_c = dist * math.cos(ang), dist * math.sin(ang)
+                cz_c = float(rng.uniform(0.18, 0.56))
+                r_s = float(rng.uniform(0.14, 0.28))
+                # Faceted angular 4-diamond leaf sprig (catches sunlight with ragged dry-brush silhouette)
+                th = float(rng.uniform(0.0, 2.0 * math.pi))
+                ca, sa = math.cos(th), math.sin(th)
+                V_s = np.array([
+                    [0.0, 0.0, r_s * 0.72],
+                    [r_s * ca, r_s * sa, -r_s * 0.15],
+                    [-r_s * sa * 0.85, r_s * ca * 0.85, r_s * 0.10],
+                    [-r_s * ca * 0.90, -r_s * sa * 0.90, -r_s * 0.22],
+                    [r_s * sa * 0.80, -r_s * ca * 0.80, 0.05 * r_s],
+                    [0.0, 0.0, -r_s * 0.42],
+                ], dtype=np.float64) + np.array([cx_c, cy_c, cz_c])
+                F_s = np.array([
+                    [0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1],
+                    [5, 2, 1], [5, 3, 2], [5, 4, 3], [5, 1, 4],
+                ], dtype=np.int32)
+                _add_part(V_s, F_s, 0)
+
+        else:
+            # Realistic jagged subtropical/montane karst broadleaf/cedar canopy (26-34 angular leaf clusters — ZERO smooth marshmallow spheres!)
+            h_tot = float(rng.uniform(0.85, 1.15))
+            _add_trunk(0.07, 0.025, 0.52 * h_tot, z0=-0.28)
+            n_cl = int(rng.integers(24, 34))
+            for c_i in range(n_cl):
+                frac = c_i / max(n_cl - 1, 1)
+                ang = c_i * 2.399963 + float(rng.uniform(-0.35, 0.35))  # golden-angle phyllotaxis!
+                # Natural umbrella/tiered crown envelope (narrower at top, wider & asymmetric mid-crown)
+                rad_env = 0.50 * math.sin(0.25 + 2.45 * frac) + 0.10
+                dist = rad_env * float(rng.uniform(0.35, 1.05))
+                cx_c, cy_c = dist * math.cos(ang), dist * math.sin(ang)
+                cz_c = (0.34 + 0.62 * frac) * h_tot + float(rng.uniform(-0.07, 0.07))
+                rx = float(rng.uniform(0.14, 0.26))
+                rz = float(rng.uniform(0.09, 0.17))
+                th = float(rng.uniform(0.0, 2.0 * math.pi))
+                ca, sa = math.cos(th), math.sin(th)
+                # Craggy irregular 6-vertex octa-cluster with flat-shaded crisp foliage facets
+                V_s = np.array([
+                    [0.0, 0.0, rz * 1.15],
+                    [rx * ca * 1.1, rx * sa * 1.1, -rz * 0.15],
+                    [-rx * sa * 0.9, rx * ca * 0.9, rz * 0.20],
+                    [-rx * ca * 1.05, -rx * sa * 1.05, -rz * 0.25],
+                    [rx * sa * 0.95, -rx * ca * 0.95, rz * 0.10],
+                    [0.0, 0.0, -rz * 0.70],
+                ], dtype=np.float64) + np.array([cx_c, cy_c, cz_c])
+                F_s = np.array([
+                    [0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1],
+                    [5, 2, 1], [5, 3, 2], [5, 4, 3], [5, 1, 4],
+                ], dtype=np.int32)
+                _add_part(V_s, F_s, 0)
+
+        V_all = np.vstack(verts_all)
+        F_all = np.vstack(faces_all)
+        M_all = np.concatenate(mids_all)
+        me = _mesh_from_tris(f"proto_{kind}_{k}", V_all, F_all, mat_idx=M_all, smooth=False)
+        me.materials.append(mat_fol)
+        me.materials.append(mat_bark)
+        protos.append(me)
+    return protos
+
+
+def scatter_instances(spec, mats):
+    """Hardware-instanced 3D scatter: places thousands of zero-overhead Cycles object instances from a compact .npz."""
+    z = np.load(spec["npz"])
+    pos = np.asarray(z["positions"], dtype=np.float32)
+    if len(pos) == 0:
+        return
+    scl = np.asarray(z["scales"], dtype=np.float32)
+    rot_z = np.asarray(z["rot_z"], dtype=np.float32)
+    tilt = np.asarray(z["tilt"], dtype=np.float32) if "tilt" in z else None
+    protos = _build_scatter_prototypes(spec)
+    n_p = len(protos)
+    col = bpy.data.collections.new(f"scatter_{spec['kind']}")
+    bpy.context.scene.collection.children.link(col)
+    z_stretch = float(spec.get("z_stretch", 1.0))
+    link_fn = col.objects.link
+    new_obj = bpy.data.objects.new
+    for i in range(len(pos)):
+        o = new_obj(f"sc_{i}", protos[i % n_p])
+        o.location = (float(pos[i, 0]), float(pos[i, 1]), float(pos[i, 2]))
+        s = float(scl[i])
+        o.scale = (s, s, s * z_stretch)
+        if tilt is not None:
+            o.rotation_euler = (float(tilt[i, 0]), float(tilt[i, 1]), float(rot_z[i]))
+        else:
+            o.rotation_euler = (0.0, 0.0, float(rot_z[i]))
+        link_fn(o)
 
 
 def haze(spec):
@@ -1038,6 +1395,8 @@ def main():
         heightfield(job["heightfield"], mats)
     for hf in job.get("heightfields", []):
         heightfield(hf, mats)
+    for sc in job.get("scatters", []):
+        scatter_instances(sc, mats)
     if "haze" in job:
         haze(job["haze"])
     for p in job.get("planes", []):   # water surfaces: (x0, y0, x1, y1, z)

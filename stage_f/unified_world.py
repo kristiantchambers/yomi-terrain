@@ -398,7 +398,7 @@ class UnifiedWorld:
     def from_geotiff(
         cls,
         tif_path: Path | str,
-        family: str = "sandstone_pillars",
+        family: str = "canyon",
         crop_center_frac: tuple[float, float] = (0.22, 0.48),
         span_km: float = 23.04,
         world_rivers: list[dict] | None = None,
@@ -919,7 +919,7 @@ def build_hero_showcase(
 
     print(f"=== Yomi-Terrain Unified 6-Stage Hero Showcase (preset={preset}, geotiff={geotiff}, seed={seed}) ===", flush=True)
     if geotiff is not None:
-        uw = UnifiedWorld.from_geotiff(geotiff, family="sandstone_pillars", seed=seed, mode_30m="unified_ane")
+        uw = UnifiedWorld.from_geotiff(geotiff, family="canyon", seed=seed, mode_30m="unified_ane")
     else:
         uw = UnifiedWorld.from_preset(preset=preset, size=128, seed=seed, mode_30m="unified_ane")
     hero_cx, hero_cy = uw.find_hero_river_canyon()
