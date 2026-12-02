@@ -152,7 +152,7 @@ def _run_blender_guarded(job: dict, json_path: Path, retries: int = 2) -> float:
     for attempt in range(retries):
         t0 = time.perf_counter()
         r = subprocess.run(
-            [str(BLENDER), "-b", "-P", str(RENDER_SCRIPT), "--", str(json_path)],
+            [str(BLENDER), "-b", "--python-exit-code", "1", "-P", str(RENDER_SCRIPT), "--", str(json_path)],
             capture_output=True, text=True,
         )
         dt = time.perf_counter() - t0
@@ -281,9 +281,9 @@ class VolumetricAttachment:
 
         t_q = time.perf_counter()
         H_fine = self._streamer.query_region(float(fine_dx_m), qx0, qz0, nx_f, nz_f).astype(np.float64)
-        # Nyquist sub-voxel anti-aliasing when terrain spacing <= voxel step (prevents Marching Cubes slivers)
-        if float(fine_dx_m) < 1.25 * float(step_m):
-            aa_sig = 0.80 * float(step_m) / max(float(fine_dx_m), 1e-3)
+        # Very light anti-aliasing only when fine grid is much finer than voxel step (preserve crisp rock ridges!)
+        if float(fine_dx_m) < 0.85 * float(step_m):
+            aa_sig = 0.28 * float(step_m) / max(float(fine_dx_m), 1e-3)
             H_fine = ndimage.gaussian_filter(H_fine, sigma=aa_sig, mode="nearest")
         dt_fine_s = time.perf_counter() - t_q
 
@@ -962,11 +962,11 @@ def build_hero_showcase(
             box_world,
             out_glb=glb_path,
             fine_dx_m=0.46875,
-            step_m=0.48,
+            step_m=0.36,
             export_ply=ply_path,
             split_surface_ply=None,
             rock_npz=rock_npz,
-            taubin_iters=6,
+            taubin_iters=1,
             surface_attrs=True,
             alcoves_override=[alc],
             return_sdf=True,
@@ -1166,12 +1166,14 @@ def build_hero_showcase(
         rock_local = out_dir / "unified_hero_rock_local.npz"
         np.savez_compressed(rock_local, **rz)
 
-        # 3.0 km x 3.0 km streamed surrounding 7.5 m ANE canyon vista (hole cut neatly for carved 0.469 m volumetric chunk!)
-        H_bg, bg_x0, bg_y0 = uw.query_centered(7.5, cx, cz, 400, 400)
-        bg_npz = out_dir / "unified_hero_bg75.npz"
+        # 1.44 km x 1.44 km streamed surrounding 1.875 m ANE canyon vista + physics-driven Moab PBR map!
+        from stage_f.vista_render import bake_geological_pbr
+        H_bg, bg_x0, bg_y0 = uw.query_centered(1.875, cx, cz, 768, 768)
+        bg_npz = out_dir / "unified_hero_bg1875.npz"
         np.savez_compressed(bg_npz, H=H_bg.astype(np.float32))
+        bg_alb, bg_rgh = bake_geological_pbr(H_bg, 1.875, bg_x0, bg_y0, "moab_canyon", out_dir, "unified_hero_bg", seed=seed)
         bg_ox, bg_oy = float(bg_x0 - cx), float(bg_y0 - cz)
-        bg_span = 400 * 7.5
+        bg_span = 768 * 1.875
 
         # Physical canyon river/oasis water surface tucked cleanly in the valley trough below the alcove & camera!
         front_samples = [
@@ -1211,6 +1213,7 @@ def build_hero_showcase(
             "bounces": 8,
             "dicing_rate": 1.35,
             "max_subdivisions": 8,
+            "look": "AgX - Medium High Contrast",
             "exposure": -1.3,
             "out": str(cycles_png),
             "rock": str(rock_local),
@@ -1239,14 +1242,28 @@ def build_hero_showcase(
             "heightfield": {
                 "npz": str(bg_npz),
                 "key": "H",
-                "dx": 7.5,
+                "dx": 1.875,
                 "origin": [bg_ox, bg_oy],
-                "region": [bg_ox + 15.0, bg_oy + 15.0, bg_ox + bg_span - 15.0, bg_oy + bg_span - 15.0],
-                "hole": [float(bx0 - cx + 2.5), float(bz0 - cz + 2.5), float(bx1 - cx - 2.5), float(bz1 - cz - 2.5)],
-                "material": "terrain",
+                "region": [bg_ox + 6.0, bg_oy + 6.0, bg_ox + bg_span - 6.0, bg_oy + bg_span - 6.0],
+                "hole": [float(bx0 - cx + 4.0), float(bz0 - cz + 4.0), float(bx1 - cx - 4.0), float(bz1 - cz - 4.0)],
+                "z_offset": -0.6,
+                "material": "terrain_pbr",
             },
             "planes": water_planes,
             "material_params": {
+                "terrain_pbr": {
+                    "albedo_path": str(bg_alb),
+                    "roughness_path": str(bg_rgh),
+                    "grain_scale": 0.55,
+                    "grain_albedo": 0.45,
+                    "bump_scale": 0.95,
+                    "bump_rock": 0.80,
+                    "bump_flat": 0.20,
+                    "bump_dist": 0.55,
+                    "fine_bump_scale": 3.0,
+                    "fine_bump_str": 0.50,
+                    "fine_bump_dist": 0.22,
+                },
                 "limestone": {
                     "cliff_scale": 2.2,
                     "crag_displacement": 0.42,

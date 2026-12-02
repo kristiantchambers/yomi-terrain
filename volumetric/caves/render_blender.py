@@ -823,8 +823,95 @@ def mat_veil(spec):
     return m
 
 
-MATERIALS = {"vertex": mat_vertex, "limestone": mat_limestone, "terrain": mat_terrain, "water": mat_water,
-             "ghost": mat_ghost, "glow": mat_glow, "veil": mat_veil}
+def mat_terrain_pbr(spec):
+    """Data-driven photorealistic terrain material driven by baked high-res Albedo + Roughness + Micro-Detail maps
+    (computed from real hydrology flow, curvature, slope, 3D crust strata, scree & alpine snow — ZERO blurry green paint!)."""
+    m = bpy.data.materials.new("terrain_pbr"); m.use_nodes = True
+    if "albedo_path" not in spec:
+        return m
+    nt = m.node_tree; bsdf = nt.nodes["Principled BSDF"]; L = nt.links
+    uv = nt.nodes.new("ShaderNodeUVMap")
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+
+    # High-res baked geological Albedo map (sRGB)
+    img_col = bpy.data.images.load(spec["albedo_path"])
+    img_col.colorspace_settings.name = "sRGB"
+    t_col = nt.nodes.new("ShaderNodeTexImage"); t_col.image = img_col; t_col.extension = "EXTEND"
+    L.new(uv.outputs["UV"], t_col.inputs["Vector"])
+
+    # Subtle high-frequency rock grain variation (breaks up pixel scale at close range without washing out baked geology)
+    n_micro = nt.nodes.new("ShaderNodeTexNoise")
+    n_micro.inputs["Scale"].default_value = float(spec.get("grain_scale", 0.35))
+    n_micro.inputs["Detail"].default_value = 12.0
+    n_micro.inputs["Roughness"].default_value = 0.72
+    L.new(tc.outputs["Object"], n_micro.inputs["Vector"])
+    g_mod = nt.nodes.new("ShaderNodeMapRange")
+    g_mod.inputs["From Min"].default_value = 0.0; g_mod.inputs["From Max"].default_value = 1.0
+    g_mod.inputs["To Min"].default_value = 0.86; g_mod.inputs["To Max"].default_value = 1.14
+    L.new(n_micro.outputs["Fac"], g_mod.inputs["Value"])
+    cmix = nt.nodes.new("ShaderNodeMix"); cmix.data_type = "RGBA"; cmix.blend_type = "MULTIPLY"
+    cmix.inputs["Factor"].default_value = float(spec.get("grain_albedo", 0.55))
+    L.new(t_col.outputs["Color"], cmix.inputs[6]); L.new(g_mod.outputs["Result"], cmix.inputs[7])
+    L.new(cmix.outputs[2], bsdf.inputs["Base Color"])
+
+    # Optional baked Roughness map (Non-Color: snow/wet rock/glacier specular vs dry cliff & talus matte)
+    if "roughness_path" in spec:
+        img_r = bpy.data.images.load(spec["roughness_path"])
+        img_r.colorspace_settings.name = "Non-Color"
+        t_r = nt.nodes.new("ShaderNodeTexImage"); t_r.image = img_r; t_r.extension = "EXTEND"
+        L.new(uv.outputs["UV"], t_r.inputs["Vector"])
+        L.new(t_r.outputs["Color"], bsdf.inputs["Roughness"])
+    else:
+        bsdf.inputs["Roughness"].default_value = float(spec.get("roughness", 0.86))
+
+    # Crisp TWO-OCTAVE rock cleavage, strata & fine scree micro-bump (snaps foreground ridges at 1:1!)
+    geo = nt.nodes.new("ShaderNodeNewGeometry")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ"); L.new(geo.outputs["Normal"], sep.inputs[0])
+    steep = nt.nodes.new("ShaderNodeMapRange"); steep.interpolation_type = "SMOOTHSTEP"
+    steep.inputs["From Min"].default_value = 0.96; steep.inputs["From Max"].default_value = 0.58
+    L.new(sep.outputs["Z"], steep.inputs["Value"])
+
+    # Layer 1: Anisotropic horizontally-compressed fractured cliff strata ledges (1..6 m scale)
+    sc_v = nt.nodes.new("ShaderNodeVectorMath"); sc_v.operation = "MULTIPLY"
+    L.new(tc.outputs["Object"], sc_v.inputs[0])
+    sc_v.inputs[1].default_value = tuple(spec.get("bump_aniso", [0.16, 0.16, 0.85]))
+    n_b1 = nt.nodes.new("ShaderNodeTexNoise")
+    n_b1.inputs["Scale"].default_value = float(spec.get("bump_scale", 0.95))
+    n_b1.inputs["Detail"].default_value = 15.0; n_b1.inputs["Roughness"].default_value = 0.76
+    L.new(sc_v.outputs[0], n_b1.inputs["Vector"])
+    v_b = nt.nodes.new("ShaderNodeTexVoronoi"); v_b.feature = "DISTANCE_TO_EDGE"
+    v_b.inputs["Scale"].default_value = float(spec.get("bump_scale", 0.95)) * 0.65
+    L.new(sc_v.outputs[0], v_b.inputs["Vector"])
+    bh1 = nt.nodes.new("ShaderNodeMath"); bh1.operation = "MULTIPLY_ADD"
+    bh1.inputs[1].default_value = 0.45
+    L.new(v_b.outputs["Distance"], bh1.inputs[0]); L.new(n_b1.outputs["Fac"], bh1.inputs[2])
+
+    b_str = nt.nodes.new("ShaderNodeMath"); b_str.operation = "MULTIPLY_ADD"
+    b_str.inputs[1].default_value = float(spec.get("bump_rock", 0.78))
+    b_str.inputs[2].default_value = float(spec.get("bump_flat", 0.22))
+    L.new(steep.outputs["Result"], b_str.inputs[0])
+
+    bmp1 = nt.nodes.new("ShaderNodeBump")
+    bmp1.inputs["Distance"].default_value = float(spec.get("bump_dist", 0.65))
+    L.new(b_str.outputs[0], bmp1.inputs["Strength"])
+    L.new(bh1.outputs[0], bmp1.inputs["Height"])
+
+    # Layer 2: High-frequency sub-meter scree / rock grain / alpine crag micro-detail (eliminates foreground softness!)
+    n_b2 = nt.nodes.new("ShaderNodeTexNoise")
+    n_b2.inputs["Scale"].default_value = float(spec.get("fine_bump_scale", 2.8))
+    n_b2.inputs["Detail"].default_value = 12.0; n_b2.inputs["Roughness"].default_value = 0.74
+    L.new(tc.outputs["Object"], n_b2.inputs["Vector"])
+    bmp2 = nt.nodes.new("ShaderNodeBump")
+    bmp2.inputs["Strength"].default_value = float(spec.get("fine_bump_str", 0.48))
+    bmp2.inputs["Distance"].default_value = float(spec.get("fine_bump_dist", 0.22))
+    L.new(n_b2.outputs["Fac"], bmp2.inputs["Height"])
+    L.new(bmp1.outputs["Normal"], bmp2.inputs["Normal"])
+    L.new(bmp2.outputs["Normal"], bsdf.inputs["Normal"])
+    return m
+
+
+MATERIALS = {"vertex": mat_vertex, "limestone": mat_limestone, "terrain": mat_terrain, "terrain_pbr": mat_terrain_pbr,
+             "water": mat_water, "ghost": mat_ghost, "glow": mat_glow, "veil": mat_veil}
 
 
 def import_ply(spec, mats):
@@ -869,6 +956,14 @@ def heightfield(spec, mats):
         F = F[~((cxy[:, 0] > hx0) & (cxy[:, 0] < hx1) & (cxy[:, 1] > hy0) & (cxy[:, 1] < hy1))]
     me = bpy.data.meshes.new("ground")
     me.from_pydata(V.tolist(), [], F.tolist())
+    # Attach exact [0, 1]^2 UV map aligned to sub-grid (cols -> U, rows -> V) for baked high-res PBR terrain maps!
+    uv_layer = me.uv_layers.new(name="UVMap")
+    u_arr = np.linspace(0.0, 1.0, nx, dtype=np.float32)
+    v_arr = np.linspace(0.0, 1.0, ny, dtype=np.float32)
+    UU, VV = np.meshgrid(u_arr, v_arr)
+    uv_v = np.stack([UU.ravel(), VV.ravel()], axis=1)
+    loop_uvs = uv_v[F.ravel()].ravel()
+    uv_layer.data.foreach_set("uv", loop_uvs)
     o = bpy.data.objects.new("ground", me); bpy.context.scene.collection.objects.link(o)
     me.materials.append(mats[spec.get("material", "terrain")])
     if spec.get("subdiv", 0) > 0:
@@ -941,6 +1036,8 @@ def main():
         import_ply(m, mats)
     if "heightfield" in job:
         heightfield(job["heightfield"], mats)
+    for hf in job.get("heightfields", []):
+        heightfield(hf, mats)
     if "haze" in job:
         haze(job["haze"])
     for p in job.get("planes", []):   # water surfaces: (x0, y0, x1, y1, z)

@@ -233,27 +233,26 @@ def alcove_void_field(
         n_macro = _rock_fbm3(u, v, w, int(alc.seed) + 11, (38.0, 19.0), (1.0, 0.55))
         n_med = _rock_fbm3(u, v, w, int(alc.seed) + 29, (11.0, 5.2, 2.6), (1.0, 0.48, 0.22))
 
-        # 2 steep conjugate tectonic joint sets (blocky angular sandstone fracture offsets!)
+        # 2 steep conjugate tectonic joint sets (sharp blocky angular sandstone fracture offsets!)
         j_off = np.zeros(n_macro.shape, dtype=np.float64)
         for j_i in range(2):
             ang = float(rng.uniform(-0.85, 0.85) + (j_i * 1.15))
-            sp = float(rng.uniform(9.5, 14.5))
-            coord = (u * math.cos(ang) + w * math.sin(ang) + 1.4 * n_macro) / sp
-            # Smoothly stepped blocky fracture slabs + sharp dihedral joint grooves
+            sp = float(rng.uniform(7.5, 12.5))
+            coord = (u * math.cos(ang) + w * math.sin(ang) + 0.85 * n_macro) / sp
             frac_s = coord - np.floor(coord)
-            dihedral = np.exp(-((np.minimum(frac_s, 1.0 - frac_s) * sp) / 0.85) ** 2)
+            dihedral = np.exp(-((np.minimum(frac_s, 1.0 - frac_s) * sp) / 0.55) ** 2)
             block_id = np.sin(np.floor(coord) * 12.9898 + float(alc.seed + 71 * j_i))
-            j_off += 0.55 * block_id - 0.65 * dihedral
+            j_off += 0.85 * block_id - 0.80 * dihedral
 
-        # 3 sparse irregular sedimentary bed-resistance benches (non-uniform heights, NOT stripes!)
-        bed_z = cy + np.sort(rng.uniform(0.18 * height, 0.96 * height, size=3))
+        # 5 crisp stepped sedimentary caprock & wall bedding ledges (real cantilevered slab spalling, NOT soft egg!)
+        bed_z = cy + np.sort(rng.uniform(0.14 * height, 0.98 * height, size=5))
         bed_step = np.zeros(n_macro.shape, dtype=np.float64)
         for bi, bz in enumerate(bed_z):
             sign = 1.0 if (bi % 2 == 0) else -1.0
-            bed_step += sign * 0.45 * np.tanh((Y - (bz + 0.7 * n_macro)) / 0.9)
+            bed_step += sign * 0.72 * np.tanh((Y - (bz + 0.45 * n_macro)) / 0.42)
 
         # Lateral natural asymmetry (real alcoves are never mirror symmetric)
-        w_eff = w + 3.0 * n_macro + 0.10 * hw * np.tanh(u / max(depth, 1.0))
+        w_eff = w + 2.6 * n_macro + 0.10 * hw * np.tanh(u / max(depth, 1.0))
         wn = w_eff / max(hw, 1.0)
 
         # Gently rising concave sandy/talus alcove floor bench transitioning cleanly to outer cliff apron
@@ -261,32 +260,33 @@ def alcove_void_field(
             0.16 * np.maximum(u, 0.0)
             - 0.14 * np.maximum(-u, 0.0)
             + 2.0 * np.minimum(wn * wn, 1.6)
-            + 0.75 * n_macro
-            + 0.35 * n_med
+            + 0.70 * n_macro
+            + 0.30 * n_med
         )
 
-        # Sweeping Zion shell-arch overhang dome (high cantilevered lip at u <= 0, conchoidal vault to backwall u = depth)
+        # Angular flat-slab cantilevered sedimentary overhang (flat spalled roof planes + stepped inward ledges!)
         u_pos = np.maximum(u, 0.0)
-        d_eff = np.maximum(depth + 2.6 * n_macro + 0.8 * j_off + bed_step, 4.0)
-        h_eff = np.maximum(height + 2.2 * n_macro + 0.65 * j_off, 5.0)
+        d_eff = np.maximum(depth + 2.4 * n_macro + 1.15 * j_off + 1.10 * bed_step, 4.0)
+        h_eff = np.maximum(height + 1.8 * n_macro + 0.90 * j_off, 5.0)
         u_n = u_pos / d_eff
         v_above = np.maximum(v - v_floor, 0.0)
         v_n = v_above / h_eff
         p_w = float(alc.arch_power)
-        q = np.power(np.abs(wn) ** p_w + np.power(u_n, 2.25) + np.power(v_n, 1.85), 0.50)
+        # Higher power on v_n (3.2) & u_n (2.8) yields flatter, crisper sedimentary rock-slab roof & backwall!
+        q = np.power(np.abs(wn) ** p_w + np.power(u_n, 2.8) + np.power(v_n, 3.2), 1.0 / 2.6)
 
         r_scale = min(depth, height, hw)
         d_dome = (q - 1.0) * r_scale
 
         # Add fractured sandstone surface roughness on ceiling & walls (attenuated smoothly near sandy floor)
-        wall_w = np.clip((v - v_floor) / 3.0, 0.0, 1.0)
-        d_dome = d_dome + wall_w * (1.15 * n_med + 0.55 * j_off + 0.45 * bed_step)
+        wall_w = np.clip((v - v_floor) / 2.5, 0.0, 1.0)
+        d_dome = d_dome + wall_w * (0.95 * n_med + 0.90 * j_off + 0.75 * bed_step)
 
         d_floor = v_floor - v
         d_front = -front_reach - u
 
-        alc_sdf = _smax(d_dome, d_floor, k=2.2)
-        alc_sdf = _smax(alc_sdf, d_front, k=2.0)
+        alc_sdf = _smax(d_dome, d_floor, k=1.1)
+        alc_sdf = _smax(alc_sdf, d_front, k=1.2)
 
         # Optional recessed dark inner seepage cavern mouth / joint chimney in the shadowed rear corner
         if alc.cavern_throat:
@@ -412,46 +412,43 @@ def generate_breakdown_boulders_ply(
     ico_lo = _unit_icosphere(max(2, int(subdiv)))      # 320 uniform faces per scree cobble!
 
     def _make_rock_mesh(L: float, B: float, T: float, n_sub: int, r_amp: float) -> tuple[np.ndarray, np.ndarray]:
-        """Sculpt a weathered natural boulder via smooth-beveled rock cleavage planes + 3D multi-octave crag noise
-        on a uniform icosphere (ZERO folded-paper ConvexHull polygon edges!)."""
+        """Sculpt a sharp angular fractured cliff rockfall block via crisp planar joint/bedding cleavage cuts
+        on a high-res uniform icosphere (ZERO melted potatoes, ZERO sparse 8-tri origami!)."""
         V0, Fb = ico_hi if n_sub >= int(subdiv) else ico_lo
         Vb = V0.copy()
-        # 1) Carve 7..10 random weathered rock cleavage planes with smooth rounded rock arrises (smin bevel!)
-        n_planes = int(rng.integers(7, 11))
+        # 1) Carve 11..15 crisp planar rock cleavage faces (flat bedding top/bottom + sharp tectonic joint facets!)
+        n_planes = int(rng.integers(11, 16))
         for p_i in range(n_planes):
             if p_i < 2:
-                # Top & bottom natural sedimentary bedding planes (slightly tilted)
-                n_p = np.array([rng.uniform(-0.18, 0.18), rng.uniform(-0.18, 0.18), 1.0 if p_i == 0 else -1.0])
+                n_p = np.array([rng.uniform(-0.14, 0.14), rng.uniform(-0.14, 0.14), 1.0 if p_i == 0 else -1.0])
                 n_p /= np.linalg.norm(n_p)
-                d_cut = float(rng.uniform(0.58, 0.78))
+                d_cut = float(rng.uniform(0.54, 0.72))
             else:
                 n_p = rng.normal(size=3)
-                n_p[2] *= 0.55
+                n_p[2] *= 0.48
                 n_p /= max(float(np.linalg.norm(n_p)), 1e-9)
-                d_cut = float(rng.uniform(0.54, 0.86))
+                d_cut = float(rng.uniform(0.50, 0.84))
             proj = Vb @ n_p
-            # Smoothly flatten beyond `d_cut` with natural weathered bevel radius `k_bev`
-            k_bev = 0.14
+            # Crisp weathered rock arris (`k_bev = 0.024` -> sharp broken stone edges, NEVER melted potatoes!)
+            k_bev = 0.024
             excess = 0.5 * ((proj - d_cut) + np.sqrt((proj - d_cut) ** 2 + k_bev * k_bev))
-            Vb = Vb - (0.88 * excess)[:, None] * n_p[None, :]
+            Vb = Vb - (0.97 * excess)[:, None] * n_p[None, :]
 
-        # 2) Scale to natural rockfall slab proportions [L, B, T]
-        Vb = Vb * np.array([0.55 * L, 0.55 * B, 0.55 * T])
+        # 2) Scale to angular rockfall slab proportions [L, B, T]
+        Vb = Vb * np.array([0.58 * L, 0.58 * B, 0.58 * T])
 
-        # 3) Multi-octave 3D weathered rock micro-relief + horizontal strata steps along outward radial direction
+        # 3) Subtle crisp fractured surface relief + sharp horizontal cleavage steps (NO Taubin melting!)
         R_dir = Vb / np.maximum(np.linalg.norm(Vb, axis=1, keepdims=True), 1e-6)
         w = np.zeros(len(Vb), dtype=np.float64)
         for k_ in range(5):
             d_ = rng.normal(size=3)
             d_ /= max(float(np.linalg.norm(d_)), 1e-9)
-            wl = max(L / (1.4 * (1.85 ** k_)), 0.14)
+            wl = max(L / (1.5 * (1.9 ** k_)), 0.12)
             ph = rng.uniform(0.0, 2.0 * math.pi)
             s = np.sin(Vb @ d_ * (2.0 * math.pi / wl) + ph)
-            w += (0.60 * s + 0.40 * (1.0 - 2.0 * np.abs(s))) * (0.58 ** k_)
-        bed_w = 0.18 * np.tanh(np.sin(Vb[:, 2] * (2.0 * math.pi / max(0.30 * T, 0.18)) + rng.uniform(0, 6.28)) * 2.2)
-        Vb = Vb + R_dir * (r_amp * L * (0.28 * w + 0.12 * bed_w))[:, None]
-        # 2 light Taubin passes keep natural organic rock bevels clean without fold creases
-        Vb = _taubin_smooth(Vb, Fb, iters=2, lam=0.35, mu=-0.37).astype(np.float64)
+            w += (0.50 * s + 0.50 * (1.0 - 2.0 * np.abs(s))) * (0.56 ** k_)
+        bed_w = 0.22 * np.tanh(np.sin(Vb[:, 2] * (2.0 * math.pi / max(0.28 * T, 0.16)) + rng.uniform(0, 6.28)) * 4.0)
+        Vb = Vb + R_dir * (r_amp * L * (0.20 * w + 0.14 * bed_w))[:, None]
         return Vb, Fb.copy()
 
     for idx in range(len(centers_xyz)):
