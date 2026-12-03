@@ -409,6 +409,9 @@ class InfiniteTerrainStreamer:
         # second walk pass told the fixed amount of its meta, and the 7.5 m net's drainage area taken from a
         # refined 30 m level when one is set. False: the calls as they were at the handover.
         self.as_trained_inputs = bool(as_trained_inputs)
+        # The beds channel under as_trained_inputs: None (dropped, as training dropped it), or a function
+        # (cell_m, parent_height_m, x0_m, y0_m) -> the trained statistic in [0, 1] for one tile. See set_beds_supply.
+        self.beds_supply = None
         # Refined levels (world state), by cell size: {"H", "ix0", "iy0", "log_area"}. See set_refined.
         self.refined: dict[float, dict] = {}
 
@@ -999,6 +1002,12 @@ class InfiniteTerrainStreamer:
 
     _REFINED_SCALES = (30.0, 7.5, 1.875, 0.46875)
 
+    def set_beds_supply(self, supply) -> None:
+        """Set or clear the function that fills the beds channel under as_trained_inputs; finer tiles are redrawn."""
+        self.beds_supply = supply
+        for cache in (self.cache_75, self.cache_walk2, self.cache_walk05):
+            cache.clear()
+
     def _refined_window(self, scale_m: float, field: str, ix0: int, iy0: int, w: int, h: int):
         """(values, row slice, column slice) of a refined level inside a requested box, or None."""
         r = self.refined.get(scale_m)
@@ -1077,7 +1086,12 @@ class InfiniteTerrainStreamer:
         z75 = _world_randn_jit(px0, py0, TILE, TILE, np.uint64(self.seed * 1000037 + 75))
 
         # Live Unified 3D Subsurface Crust `beds` channel (locks 7.5 m ANE cliffs to the exact 30 m rock beds!)
-        if self.use_crust_beds and not self.as_trained_inputs:
+        supplied = self.beds_supply(7.5, cop7 + c_mean, px0 * 7.5, py0 * 7.5) if (
+            self.as_trained_inputs and self.beds_supply is not None) else None
+        if supplied is not None:
+            beds75 = np.asarray(supplied, dtype=np.float32)
+            beds_told = np.ones((TILE, TILE), dtype=np.float32)   # training told the net 1 whenever the channel was kept
+        elif self.use_crust_beds and not self.as_trained_inputs:
             beds75 = HH.sample_crust_beds(cop7 + c_mean, px0 * 7.5, py0 * 7.5, 7.5, family=fam, seed=self.seed)
             b_flag = 1.0 if float(beds75.max()) > 0.12 else 0.0
             beds_told = np.full((TILE, TILE), b_flag, dtype=np.float32)
@@ -1165,7 +1179,12 @@ class InfiniteTerrainStreamer:
             family_keep=(fam_idx >= 0),
         )
         # Live Unified 3D Subsurface Crust `beds` channel (locks 1.875m & 0.469m ANE micro-ledges to exact rock beds!)
-        if self.use_crust_beds and not self.as_trained_inputs:
+        supplied = self.beds_supply(dx_m, up4_w + c_mean, px0 * dx_m, py0 * dx_m) if (
+            self.as_trained_inputs and self.beds_supply is not None) else None
+        if supplied is not None:
+            beds_w = np.asarray(supplied, dtype=np.float32)
+            beds_told = np.ones((TILE, TILE), dtype=np.float32)
+        elif self.use_crust_beds and not self.as_trained_inputs:
             beds_w = HH.sample_crust_beds(up4_w + c_mean, px0 * dx_m, py0 * dx_m, dx_m, family=fam, seed=self.seed)
             b_flag = 1.0 if float(beds_w.max()) > 0.12 else 0.0
             beds_told = np.full((TILE, TILE), b_flag, dtype=np.float32)
