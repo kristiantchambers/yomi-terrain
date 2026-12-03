@@ -1,0 +1,129 @@
+{
+ "arches": {
+  "skipped": "lidar covers only 0.2 km about the tile's centre"
+ },
+ "crater_lake": {
+  "cells": [
+   266,
+   266
+  ],
+  "landform_in_world": "volcanic highlands",
+  "rock_in_world": "volcanic",
+  "real": {
+   "relief_p5_p95_m": 418.4,
+   "pct_over_30deg": 8.44,
+   "pct_over_45deg": 2.16,
+   "rms_under_240m": 21.2
+  },
+  "game": {
+   "relief_p5_p95_m": 417.9,
+   "pct_over_30deg": 6.71,
+   "pct_over_45deg": 1.07,
+   "rms_under_240m": 18.09
+  },
+  "rms_height_difference_m": 11.6,
+  "far_level_change_rms_m": 0.57,
+  "corr_of_relief_under_240m": 0.907
+ },
+ "dead_horse_point": {
+  "cells": [
+   292,
+   292
+  ],
+  "landform_in_world": "badlands",
+  "rock_in_world": "shale",
+  "real": {
+   "relief_p5_p95_m": 619.1,
+   "pct_over_30deg": 24.41,
+   "pct_over_45deg": 7.28,
+   "rms_under_240m": 45.32
+  },
+  "game": {
+   "relief_p5_p95_m": 600.3,
+   "pct_over_30deg": 16.51,
+   "pct_over_45deg": 3.41,
+   "rms_under_240m": 36.08
+  },
+  "rms_height_difference_m": 24.4,
+  "far_level_change_rms_m": 0.89,
+  "corr_of_relief_under_240m": 0.865
+ },
+ "death_valley": {
+  "cells": [
+   278,
+   278
+  ],
+  "landform_in_world": "sandstone hills",
+  "rock_in_world": "sandstone",
+  "real": {
+   "relief_p5_p95_m": 86.3,
+   "pct_over_30deg": 0.0,
+   "pct_over_45deg": 0.0,
+   "rms_under_240m": 1.25
+  },
+  "game": {
+   "relief_p5_p95_m": 92.2,
+   "pct_over_30deg": 0.0,
+   "pct_over_45deg": 0.0,
+   "rms_under_240m": 2.83
+  },
+  "rms_height_difference_m": 11.0,
+  "far_level_change_rms_m": 0.27,
+  "corr_of_relief_under_240m": 0.287
+ },
+ "devils_postpile": {
+  "cells": [
+   278,
+   278
+  ],
+  "landform_in_world": "glacial ranges",
+  "rock_in_world": "crystalline",
+  "real": {
+   "relief_p5_p95_m": 695.2,
+   "pct_over_30deg": 9.49,
+   "pct_over_45deg": 0.26,
+   "rms_under_240m": 23.34
+  },
+  "game": {
+   "relief_p5_p95_m": 700.6,
+   "pct_over_30deg": 4.27,
+   "pct_over_45deg": 0.06,
+   "rms_under_240m": 19.43
+  },
+  "rms_height_difference_m": 12.2,
+  "far_level_change_rms_m": 0.33,
+  "corr_of_relief_under_240m": 0.891
+ },
+ "great_sand_dunes": {
+  "skipped": "lidar covers only 0.0 km about the tile's centre"
+ },
+ "pr_karst": {
+  "skipped": "sea in the world"
+ },
+ "wax_lake": {
+  "skipped": "sea in the world"
+ },
+ "yosemite": {
+  "cells": [
+   276,
+   276
+  ],
+  "landform_in_world": "canyon plateau",
+  "rock_in_world": "sandstone",
+  "real": {
+   "relief_p5_p95_m": 650.4,
+   "pct_over_30deg": 11.04,
+   "pct_over_45deg": 3.32,
+   "rms_under_240m": 31.79
+  },
+  "game": {
+   "relief_p5_p95_m": 647.7,
+   "pct_over_30deg": 8.27,
+   "pct_over_45deg": 2.17,
+   "rms_under_240m": 25.95
+  },
+  "rms_height_difference_m": 17.8,
+  "far_level_change_rms_m": 0.3,
+  "corr_of_relief_under_240m": 0.893
+ }
+}

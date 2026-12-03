@@ -1,0 +1,69 @@
+{
+ "site_world_m": [
+  8959226.25,
+  -3822716.25
+ ],
+ "world_calls_it": {
+  "tower karst": 1.0
+ },
+ "far_level_method_there": [
+  "drain-real"
+ ],
+ "far_level_change_rms_m": 0.71,
+ "pr_karst_30m_gaps_pct": 0.0,
+ "pr_karst_7.5m_window_found": true,
+ "30": {
+  "real": {
+   "relief_p5_p95_m": 164.7,
+   "pct_over_30deg": 12.35,
+   "pct_over_45deg": 1.2,
+   "pct_over_60deg": 0.0,
+   "rms_under_8_cells_m": 14.685,
+   "hollows": {
+    "count_per_km2": 3.33,
+    "area_pct": 17.81,
+    "deepest_m": 56.3
+   }
+  },
+  "game": {
+   "relief_p5_p95_m": 402.2,
+   "pct_over_30deg": 0.47,
+   "pct_over_45deg": 0.0,
+   "pct_over_60deg": 0.0,
+   "rms_under_8_cells_m": 12.247,
+   "hollows": {
+    "count_per_km2": 0.07,
+    "area_pct": 0.07,
+    "deepest_m": 8.5
+   }
+  },
+  "hollow_min_depth_m": 4.0
+ },
+ "7.5": {
+  "real": {
+   "relief_p5_p95_m": 95.0,
+   "pct_over_30deg": 26.75,
+   "pct_over_45deg": 4.97,
+   "pct_over_60deg": 0.33,
+   "rms_under_8_cells_m": 10.264,
+   "hollows": {
+    "count_per_km2": 7.32,
+    "area_pct": 21.6,
+    "deepest_m": 40.5
+   }
+  },
+  "game": {
+   "relief_p5_p95_m": 202.4,
+   "pct_over_30deg": 6.11,
+   "pct_over_45deg": 0.44,
+   "pct_over_60deg": 0.03,
+   "rms_under_8_cells_m": 6.137,
+   "hollows": {
+    "count_per_km2": 6.51,
+    "area_pct": 0.65,
+    "deepest_m": 9.7
+   }
+  },
+  "hollow_min_depth_m": 2.0
+ }
+}

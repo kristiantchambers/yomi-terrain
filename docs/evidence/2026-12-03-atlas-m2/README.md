@@ -1,0 +1,166 @@
+# Pilgrim's ground against lidar: what was measured, and the gap list
+
+Milestone M2 of `docs/atlas_contract.md`, steps 2.B to 2.E. Made on 3 Dec 2026 between 10:30 and 10:55 with
+`stage_f/atlas_pilgrim.py`. Nothing in Pilgrim was changed, built or run through Godot. Nothing here grades any ground:
+the numbers say where to look, the pictures are for the owner's eye and the outside critic.
+
+## What looks wrong, most serious first
+
+1. **Cliffs, rims and benches are missing at every level** (Dead Horse Point, Arches: layered canyon rock).
+   `near_dead_horse_point.jpg`, `near_arches.jpg`. The real ground is stacked cliff bands with benches between them,
+   talus aprons cut by gullies, and a river with a wide flat floor. The game's ground is rounded ridges and valleys in
+   the right places, with no bands, no benches, soft rims and a thin river line. Ground over 45 degrees at 7.5 m:
+   10.9 % real, 4.0 % game; over 60 degrees: 3.9 % real, 0.8 % game. At 1.875 m: 11.4 % against 4.2 %, and 5.4 % against
+   1.1 %. The form is already lost at 30 m (7.3 % against 3.4 % over 45 degrees) and no finer level brings it back: the
+   7.5 m level adds 3.2 m RMS, the 1.875 m level 0.34 m, and neither sharpens an edge.
+2. **Karst ground is not karst** (`karst_kind.jpg`). At the place Pilgrim's caves page checks its caves (told "tower
+   karst"), the game's ground is ordinary ridges with stream valleys running through. Real karst (Puerto Rico's lidar,
+   another place and a different karst kind, so a comparison of kind only) is closed hollows and cones with almost no
+   valleys: 21.6 % of its ground lies in closed hollows over 2 m deep at 7.5 m; the game's has 0.65 %. So the caves
+   there are grown under a surface that has no sinks for their water to enter by.
+3. **Flat ground gets invented channels, low scarps and one texture** (`near_death_valley.jpg`,
+   `near_great_sand_dunes.jpg`, `sheet30_death_valley_devils_postpile.jpg`, the lake in `near_crater_lake.jpg`).
+   On Death Valley's pan and fans the real ground is smooth with fine braided washes; the game draws winding channels,
+   terraces and closed dips at 30 m (2.8 % of the ground in closed hollows against none), then a uniform wormy
+   texture at 1.875 m and 0.47 m. Fine relief at 7.5 m: 0.5 m real, 1.0 m game. Crater Lake's flat water surface is
+   drawn as channelled land.
+4. **Glaciated granite and range fronts lose their faces** (`near_yosemite.jpg`, `near_devils_postpile.jpg`,
+   `near_great_sand_dunes.jpg`, whose window fell on the mountain front, not on the dunes). Big shapes sit in the right
+   places. Clean cliff faces become mottled dark patches; faceted spurs of the range front become blobs; a meandering
+   stream with sharp banks appears at Yosemite where the lidar has none; joints and slabs are absent. Over 30 degrees
+   at Devils Postpile, 7.5 m: 15.8 % real, 6.4 % game.
+5. **The caldera wall is noise where the real one is bands and chutes** (`near_crater_lake.jpg`). Place and steepness
+   are close at 7.5 m (4.5 % against 4.0 % over 45 degrees). At 1.875 m the game is steeper than the lidar (10.3 %
+   against 6.0 %): roughness added on steep ground, not rock structure.
+6. **The walking levels add the same texture on every landform** (the lower rows of every `near_*.jpg`; `foot_*.jpg`).
+   What they add is small (0.09 to 0.39 m RMS at 1.875 m, 0.03 to 0.15 m at 0.47 m) and makes no ledge, talus, wash or
+   joint. At 0.47 m the lidar (1 m) cannot judge detail, only show that the real ground has structure the game's lacks.
+7. **Water follows real valleys and nothing else** (`water_*.jpg`). Where the real ground has valleys the game's ground
+   sends water down them (Dead Horse Point 78 % of real lines followed and 81 % of game lines on a real one; Yosemite
+   77 and 80; Devils Postpile 70 and 77). On flat ground it does not (Death Valley 35 and 34). Small closed hollows that
+   real ground has (0.3 % at Dead Horse Point and Devils Postpile) are gone from the game's ground: its drainage pass
+   opens every pit, which is also what removes karst sinks.
+8. **The world tells its models the wrong rock and climate at real places.** Dead Horse Point: 55 % badlands on shale.
+   Yosemite: 42 % canyon plateau on sandstone. The dunes' window: basin and range on crystalline rock. Death Valley:
+   sandstone hills with 641 mm of rain a year. The 7.5 m model, the walking model, the strata and the cave grower all
+   read these.
+
+## Which layer each comes from
+
+| Gap | Layer |
+|---|---|
+| 1 cliffs | The 30 m model softens them; the 7.5 m and walking models follow their parent; no physics acts (the far level changes real ground by under 1 m RMS, its method there is drainage only; the 7.5 m erosion windows are off) |
+| 2 karst | The 30 m and 7.5 m models under the karst label; the far level's karst layout does not run there (method "drain-real"); the drainage pass opens pits; the surface does not read the caves |
+| 3 flat ground | The 30 m model (channels and terraces appear at 30 m); the walking model (texture) |
+| 4, 5 faces | The 30 m and 7.5 m models; nothing knows joints or rock structure |
+| 6 fine detail | The walking model, with no physics beside it |
+| 7 water | The 30 m model's ground and the far level's pit opening; the game's own river solve was not measured |
+| 8 labels | The world bake: rock and landform by district, climate from the plan |
+
+## The measures
+
+30 m, on a square about each lidar tile's centre cropped to the lidar (`level30.json`):
+
+| place | the world calls it | over 30 deg real / game (%) | over 45 deg real / game (%) | relief under 240 m, RMS real / game (m) | its correlation | far level's change RMS (m) |
+|---|---|---|---|---|---:|---:|
+| crater_lake | volcanic, volcanic highlands | 8.44 / 6.71 | 2.16 / 1.07 | 21.2 / 18.09 | 0.907 | 0.57 |
+| dead_horse_point | shale, badlands | 24.41 / 16.51 | 7.28 / 3.41 | 45.32 / 36.08 | 0.865 | 0.89 |
+| death_valley | sandstone, sandstone hills | 0 / 0 | 0 / 0 | 1.25 / 2.83 | 0.287 | 0.27 |
+| devils_postpile | crystalline, glacial ranges | 9.49 / 4.27 | 0.26 / 0.06 | 23.34 / 19.43 | 0.891 | 0.33 |
+| yosemite | sandstone, canyon plateau | 11.04 / 8.27 | 3.32 / 2.17 | 31.79 / 25.95 | 0.893 | 0.3 |
+
+Below 30 m, on the 3.84 km window of each place (`near.json`; "parent alone" is the level above, smoothly enlarged):
+
+| place | level | over 30 deg real / game (%) | over 45 deg real / game (%) | over 60 deg real / game (%) | relief under 8 cells, RMS real / game / parent alone (m) | its correlation | the level adds, RMS (m) |
+|---|---|---|---|---|---|---:|---:|
+| arches | 7.5 m | 1.24 / 0.04 | 0.35 / 0.0 | 0.03 / 0.0 | 2.878 / 1.286 / 1.128 | 0.136 | 0.458 |
+| arches | 1.875 m | 3.22 / 0.39 | 1.02 / 0.01 | 0.41 / 0.0 | 1.311 / 0.51 / 0.469 | 0.048 | 0.126 |
+| arches | 0.47 m | 0.04 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 | 0.085 / 0.09 / 0.08 | 0.009 | 0.025 |
+| crater_lake | 7.5 m | 16.79 / 13.86 | 4.45 / 4.03 | 1.63 / 0.6 | 8.267 / 5.767 / 5.19 | 0.284 | 2.027 |
+| crater_lake | 1.875 m | 25.93 / 25.01 | 6.0 / 10.31 | 3.02 / 2.08 | 3.395 / 2.121 / 2.0 | -0.016 | 0.391 |
+| crater_lake | 0.47 m | 76.09 / 77.57 | 17.1 / 37.06 | 8.2 / 7.42 | 1.82 / 0.865 / 0.82 | -0.007 | 0.146 |
+| dead_horse_point | 7.5 m | 33.21 / 24.34 | 10.92 / 4.0 | 3.87 / 0.84 | 14.42 / 8.676 / 7.84 | 0.269 | 3.227 |
+| dead_horse_point | 1.875 m | 32.02 / 25.11 | 11.35 / 4.17 | 5.36 / 1.1 | 5.186 / 2.012 / 1.918 | 0.004 | 0.339 |
+| dead_horse_point | 0.47 m | 20.51 / 9.76 | 4.99 / 0.46 | 1.82 / 0.01 | 0.77 / 0.205 / 0.191 | 0.022 | 0.045 |
+| death_valley | 7.5 m | 0.02 / 0.02 | 0.0 / 0.0 | 0.0 / 0.0 | 0.504 / 1.022 / 0.884 | 0.07 | 0.44 |
+| death_valley | 1.875 m | 0.03 / 0.01 | 0.0 / 0.0 | 0.0 / 0.0 | 0.172 / 0.198 / 0.17 | 0.006 | 0.085 |
+| death_valley | 0.47 m | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 | 0.039 / 0.094 / 0.081 | 0.015 | 0.032 |
+| devils_postpile | 7.5 m | 15.76 / 6.43 | 1.36 / 0.27 | 0.09 / 0.0 | 6.318 / 4.285 / 4.015 | 0.312 | 0.997 |
+| devils_postpile | 1.875 m | 10.36 / 5.27 | 0.86 / 0.45 | 0.22 / 0.02 | 1.173 / 0.802 / 0.751 | 0.027 | 0.181 |
+| devils_postpile | 0.47 m | 0.63 / 0.56 | 0.03 / 0.02 | 0.0 / 0.0 | 0.152 / 0.16 / 0.147 | -0.006 | 0.038 |
+| great_sand_dunes | 7.5 m | 16.43 / 5.75 | 1.14 / 0.26 | 0.31 / 0.01 | 5.812 / 3.264 / 3.004 | 0.275 | 0.954 |
+| great_sand_dunes | 1.875 m | 5.04 / 2.53 | 0.44 / 0.12 | 0.2 / 0.02 | 0.971 / 0.492 / 0.461 | 0.041 | 0.115 |
+| great_sand_dunes | 0.47 m | 0.17 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 | 0.137 / 0.099 / 0.087 | 0.002 | 0.029 |
+| yosemite | 7.5 m | 21.94 / 16.41 | 7.1 / 5.0 | 3.29 / 1.59 | 11.619 / 7.463 / 6.783 | 0.334 | 2.295 |
+| yosemite | 1.875 m | 17.3 / 15.58 | 2.97 / 1.49 | 0.82 / 0.19 | 1.226 / 0.895 / 0.84 | 0.012 | 0.199 |
+| yosemite | 0.47 m | 17.91 / 14.29 | 1.75 / 1.05 | 0.21 / 0.07 | 0.247 / 0.241 / 0.224 | -0.03 | 0.052 |
+
+The correlation near zero below 7.5 m is expected: fine detail is invented, not read from the place. It is listed so
+nobody reads the fine levels as a likeness of the place.
+
+Water lines, by one routine on both grounds (`water.json`):
+
+| place | real lines a game line follows (%) | game lines a real line follows (%) | closed hollows over 2 m deep, share of ground real / game (%) |
+|---|---:|---:|---|
+| crater_lake | 53.2 | 17.3 | 0.1 / 0.27 |
+| dead_horse_point | 78.2 | 81.4 | 0.31 / 0.01 |
+| death_valley | 35.1 | 33.7 | 0.0 / 2.81 |
+| devils_postpile | 69.7 | 76.6 | 0.29 / 0.0 |
+| yosemite | 76.9 | 79.5 | 0.01 / 0.0 |
+
+Karst kind (`karst.json`): closed hollows at 7.5 m (over 2 m deep), Puerto Rico's lidar 7.3 per km2 covering 21.6 % of
+the ground, deepest 40.5 m; the game's karst ground 6.5 per km2 covering 0.65 %, deepest 9.7 m. Over 30 degrees: 26.8 %
+against 6.1 %. At 30 m (over 4 m deep): 17.8 % of the ground against 0.07 %.
+
+## How it was made
+
+- **Places** (`places.json`). The nine folders of `build/test_3dep_1m/`. All nine lie on real Earth cells of the world;
+  Puerto Rico's karst and Wax Lake are under the world's sea, so seven are land. No lidar karst and no lidar coast on
+  this disk is land in the world.
+- **30 m.** Pilgrim's `source_bench ground` (the build of 3 Dec 09:59, copied to `build/atlas/m2/bin`; hashes in
+  `binaries.sha1`; launch settings in `env_frozen.json`) with the far level's drainage, beside the lidar averaged to
+  30 m on the game's own lattice.
+- **7.5 m, 1.875 m, 0.47 m.** This build's benches cannot draw these as the game does: `ground` leaves the 7.5 m cells
+  out and `tdrt_bench walk_detail` is retired. So the three levels were called in Pilgrim's runtime library itself
+  with the arguments the game gives them (read from `yomi_td_erosion_exec.h`): the game's 30 m ground as block means,
+  the cell's world position, the game's seeds, landform weights and climate from the world's files, the world's strata
+  loaded. Times per call: 0.25 s, 0.9 s, 0.65 s.
+- **Water.** Pits filled to their spill, each cell draining to its lowest neighbour, cells counted downstream; lines
+  are cells draining 0.25 km2 or more inside the square. On dead-flat ground (the lake) the routine draws straight
+  lines: an artefact, not a river.
+- **One light, one grey material** for every panel; one pixel a cell below 30 m.
+
+## Limits, and departures from the rule written before the pictures
+
+- The near levels are the models as the game calls them, on the game's ground. **Not included**, because they live
+  in the game's own code: the fade between neighbouring cells, the river carve and the hold off the water's bed, talus
+  and rock maps, overhangs, the 3D rock. The cells are laid about each window, not on the game's cell lattice. The
+  climate told is the nearest world cell's (the game blends four).
+- **The cave network was not drawn or counted.** The grower runs only inside the game; its checks are Godot scripts
+  (`tools/tests/land6_caves_full_check.gd`), which this milestone may not run. Pilgrim's offline cave tools grow fixed
+  research sites with their own rock, not world tiles. Step 2.D is therefore the surface half only.
+- The game's own river and lake solve was not measured; the water lines are a routine of mine on both grounds.
+- The rule said 3.84 km windows at every level. The 30 m pairs used a 9.6 km square about the tile's centre, cropped to
+  the largest square with lidar in every cell (Arches and the dunes have none there and have no 30 m pair). The window
+  rule gained "among windows with lidar in every cell". At 1.875 m the lattice is the window's middle 1.92 km and at
+  0.47 m its middle 480 m, to stay under 1.8 M cells; the sheets show the middle 512 cells of each.
+- The dunes' window (largest height range) fell on the mountain front. No dune ground was compared.
+- The karst pair is two different places and two karst kinds (tower karst told, cockpit karst shown). The game's site
+  is a cell that is 28 % real ground (the Nicobar Islands) joined to planned ground.
+- Not measured: ground off Earth (Mars, Venus, the Moon, Pluto pieces); invented ground, where the far level's full
+  erosion runs; anything at a coast.
+
+## Proposal for the next milestone
+
+One real place, one landform kind, physics and models together, judged against this evidence:
+
+1. **Cliffs at Dead Horse Point** first. A local pass at 7.5 m and 1.875 m that reads rock beds and makes cliff
+   bands, benches and talus on the models' ground, cheap enough for the block budget, with the fixed-point and repair
+   tests on lidar from the design page. Before it: the true rock and landform of real cells, since the world tells this
+   place it is shale badlands.
+2. **Karst with its caves** second: sinks on the surface that are the grower's inlets, one object above and below
+   ground, measured by closed hollows against real karst. It needs the cave network measured first, which needs leave
+   to run Pilgrim's headless cave check or a small offline bench there.
+3. **Where the code lives.** Written and tested here against lidar, behind the same call shape as Pilgrim's levels,
+   then moved into `runtime/tdrt` once judged. Another agent is rewriting `runtime/tdrt` today; writing there now
+   would collide with it.

@@ -1,0 +1,82 @@
+{
+ "crater_lake": {
+  "line_cells_real": 881,
+  "line_cells_game": 2809,
+  "real_lines_within_90m_of_a_game_line_pct": 53.2,
+  "game_lines_within_90m_of_a_real_line_pct": 17.3,
+  "hollows_real": {
+   "count_per_km2": 0.09,
+   "area_pct": 0.1,
+   "deepest_m": 17.7
+  },
+  "hollows_game": {
+   "count_per_km2": 0.11,
+   "area_pct": 0.27,
+   "deepest_m": 7.9
+  }
+ },
+ "dead_horse_point": {
+  "line_cells_real": 2616,
+  "line_cells_game": 2481,
+  "real_lines_within_90m_of_a_game_line_pct": 78.2,
+  "game_lines_within_90m_of_a_real_line_pct": 81.4,
+  "hollows_real": {
+   "count_per_km2": 0.25,
+   "area_pct": 0.31,
+   "deepest_m": 7.0
+  },
+  "hollows_game": {
+   "count_per_km2": 0.04,
+   "area_pct": 0.01,
+   "deepest_m": 12.3
+  }
+ },
+ "death_valley": {
+  "line_cells_real": 2792,
+  "line_cells_game": 3062,
+  "real_lines_within_90m_of_a_game_line_pct": 35.1,
+  "game_lines_within_90m_of_a_real_line_pct": 33.7,
+  "hollows_real": {
+   "count_per_km2": 0.0,
+   "area_pct": 0.0,
+   "deepest_m": 0.4
+  },
+  "hollows_game": {
+   "count_per_km2": 0.35,
+   "area_pct": 2.81,
+   "deepest_m": 7.5
+  }
+ },
+ "devils_postpile": {
+  "line_cells_real": 2479,
+  "line_cells_game": 2266,
+  "real_lines_within_90m_of_a_game_line_pct": 69.7,
+  "game_lines_within_90m_of_a_real_line_pct": 76.6,
+  "hollows_real": {
+   "count_per_km2": 0.43,
+   "area_pct": 0.29,
+   "deepest_m": 7.0
+  },
+  "hollows_game": {
+   "count_per_km2": 0.0,
+   "area_pct": 0.0,
+   "deepest_m": 0.0
+  }
+ },
+ "yosemite": {
+  "line_cells_real": 2119,
+  "line_cells_game": 2031,
+  "real_lines_within_90m_of_a_game_line_pct": 76.9,
+  "game_lines_within_90m_of_a_real_line_pct": 79.5,
+  "hollows_real": {
+   "count_per_km2": 0.06,
+   "area_pct": 0.01,
+   "deepest_m": 4.0
+  },
+  "hollows_game": {
+   "count_per_km2": 0.0,
+   "area_pct": 0.0,
+   "deepest_m": 0.0
+  }
+ }
+}
