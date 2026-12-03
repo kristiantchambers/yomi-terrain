@@ -1,0 +1,294 @@
+{
+ "dead_horse_point": {
+  "family": "canyon",
+  "lidar_blocks_in_box": 1296,
+  "ring_shift_m": 1.9,
+  "truth_over30": 25.8,
+  "truth_relief_under_240m_rms_m": 25.29,
+  "copernicus_30m": {
+   "height_err_rms_m": 11.9,
+   "relief_under_240m_ratio": 0.906,
+   "corr_relief_under_240m": 0.926,
+   "over30": 24.1
+  },
+  "lidar_mean_240_enlarged": {
+   "height_err_rms_m": 21.1,
+   "relief_under_240m_ratio": 0.58,
+   "corr_relief_under_240m": 0.728,
+   "over30": 15.5
+  },
+  "v2_plain_from_lidar_mean": {
+   "height_err_rms_m": 19.4,
+   "relief_under_240m_ratio": 1.033,
+   "corr_relief_under_240m": 0.756,
+   "over30": 24.2
+  },
+  "v2_plain_from_B": {
+   "height_err_rms_m": 21.0,
+   "relief_under_240m_ratio": 0.984,
+   "corr_relief_under_240m": 0.732,
+   "over30": 23.8
+  },
+  "v2_plain_from_A": {
+   "height_err_rms_m": 25.6,
+   "relief_under_240m_ratio": 0.715,
+   "corr_relief_under_240m": 0.621,
+   "over30": 15.9
+  },
+  "v2_karst_from_lidar_mean": {
+   "height_err_rms_m": 19.5,
+   "relief_under_240m_ratio": 1.042,
+   "corr_relief_under_240m": 0.756,
+   "over30": 24.8
+  },
+  "v2_karst_from_B": {
+   "height_err_rms_m": 21.3,
+   "relief_under_240m_ratio": 1.0,
+   "corr_relief_under_240m": 0.726,
+   "over30": 24.2
+  },
+  "v2_karst_from_A": {
+   "height_err_rms_m": 25.5,
+   "relief_under_240m_ratio": 0.726,
+   "corr_relief_under_240m": 0.621,
+   "over30": 16.4
+  },
+  "v5_from_lidar_mean": {
+   "height_err_rms_m": 19.6,
+   "relief_under_240m_ratio": 1.038,
+   "corr_relief_under_240m": 0.752,
+   "over30": 25.4
+  },
+  "v5_from_B": {
+   "height_err_rms_m": 21.4,
+   "relief_under_240m_ratio": 0.998,
+   "corr_relief_under_240m": 0.722,
+   "over30": 25.0
+  },
+  "v5_from_A": {
+   "height_err_rms_m": 24.9,
+   "relief_under_240m_ratio": 0.7,
+   "corr_relief_under_240m": 0.648,
+   "over30": 17.1
+  }
+ },
+ "yosemite": {
+  "family": "glacial",
+  "lidar_blocks_in_box": 1156,
+  "ring_shift_m": 0.9,
+  "truth_over30": 10.4,
+  "truth_relief_under_240m_rms_m": 15.25,
+  "copernicus_30m": {
+   "height_err_rms_m": 9.8,
+   "relief_under_240m_ratio": 0.925,
+   "corr_relief_under_240m": 0.914,
+   "over30": 10.2
+  },
+  "lidar_mean_240_enlarged": {
+   "height_err_rms_m": 12.3,
+   "relief_under_240m_ratio": 0.674,
+   "corr_relief_under_240m": 0.808,
+   "over30": 7.5
+  },
+  "v2_plain_from_lidar_mean": {
+   "height_err_rms_m": 14.9,
+   "relief_under_240m_ratio": 1.138,
+   "corr_relief_under_240m": 0.713,
+   "over30": 11.3
+  },
+  "v2_plain_from_B": {
+   "height_err_rms_m": 15.8,
+   "relief_under_240m_ratio": 1.032,
+   "corr_relief_under_240m": 0.681,
+   "over30": 11.0
+  },
+  "v2_plain_from_A": {
+   "height_err_rms_m": 17.5,
+   "relief_under_240m_ratio": 0.749,
+   "corr_relief_under_240m": 0.642,
+   "over30": 8.2
+  },
+  "v2_karst_from_lidar_mean": {
+   "height_err_rms_m": 14.1,
+   "relief_under_240m_ratio": 1.108,
+   "corr_relief_under_240m": 0.73,
+   "over30": 11.0
+  },
+  "v2_karst_from_B": {
+   "height_err_rms_m": 15.4,
+   "relief_under_240m_ratio": 1.013,
+   "corr_relief_under_240m": 0.693,
+   "over30": 10.7
+  },
+  "v2_karst_from_A": {
+   "height_err_rms_m": 17.4,
+   "relief_under_240m_ratio": 0.741,
+   "corr_relief_under_240m": 0.645,
+   "over30": 8.0
+  },
+  "v5_from_lidar_mean": {
+   "height_err_rms_m": 13.0,
+   "relief_under_240m_ratio": 1.062,
+   "corr_relief_under_240m": 0.766,
+   "over30": 11.1
+  },
+  "v5_from_B": {
+   "height_err_rms_m": 15.1,
+   "relief_under_240m_ratio": 1.001,
+   "corr_relief_under_240m": 0.713,
+   "over30": 10.6
+  },
+  "v5_from_A": {
+   "height_err_rms_m": 17.2,
+   "relief_under_240m_ratio": 0.73,
+   "corr_relief_under_240m": 0.661,
+   "over30": 8.2
+  }
+ },
+ "crater_lake": {
+  "family": "volcanic_highlands",
+  "lidar_blocks_in_box": 1024,
+  "ring_shift_m": -1.2,
+  "truth_over30": 7.4,
+  "truth_relief_under_240m_rms_m": 10.24,
+  "copernicus_30m": {
+   "height_err_rms_m": 6.6,
+   "relief_under_240m_ratio": 0.96,
+   "corr_relief_under_240m": 0.916,
+   "over30": 7.0
+  },
+  "lidar_mean_240_enlarged": {
+   "height_err_rms_m": 8.2,
+   "relief_under_240m_ratio": 0.661,
+   "corr_relief_under_240m": 0.797,
+   "over30": 5.3
+  },
+  "v2_plain_from_lidar_mean": {
+   "height_err_rms_m": 7.6,
+   "relief_under_240m_ratio": 1.046,
+   "corr_relief_under_240m": 0.801,
+   "over30": 6.9
+  },
+  "v2_plain_from_B": {
+   "height_err_rms_m": 9.2,
+   "relief_under_240m_ratio": 1.024,
+   "corr_relief_under_240m": 0.778,
+   "over30": 6.9
+  },
+  "v2_plain_from_A": {
+   "height_err_rms_m": 10.6,
+   "relief_under_240m_ratio": 0.765,
+   "corr_relief_under_240m": 0.707,
+   "over30": 5.3
+  },
+  "v2_karst_from_lidar_mean": {
+   "height_err_rms_m": 7.4,
+   "relief_under_240m_ratio": 1.031,
+   "corr_relief_under_240m": 0.811,
+   "over30": 7.1
+  },
+  "v2_karst_from_B": {
+   "height_err_rms_m": 9.2,
+   "relief_under_240m_ratio": 1.014,
+   "corr_relief_under_240m": 0.785,
+   "over30": 7.1
+  },
+  "v2_karst_from_A": {
+   "height_err_rms_m": 10.6,
+   "relief_under_240m_ratio": 0.755,
+   "corr_relief_under_240m": 0.711,
+   "over30": 5.6
+  },
+  "v5_from_lidar_mean": {
+   "height_err_rms_m": 7.0,
+   "relief_under_240m_ratio": 0.977,
+   "corr_relief_under_240m": 0.825,
+   "over30": 6.8
+  },
+  "v5_from_B": {
+   "height_err_rms_m": 8.7,
+   "relief_under_240m_ratio": 0.956,
+   "corr_relief_under_240m": 0.806,
+   "over30": 6.6
+  },
+  "v5_from_A": {
+   "height_err_rms_m": 10.4,
+   "relief_under_240m_ratio": 0.727,
+   "corr_relief_under_240m": 0.723,
+   "over30": 5.4
+  }
+ },
+ "devils_postpile": {
+  "family": "glacial",
+  "lidar_blocks_in_box": 1156,
+  "ring_shift_m": -1.1,
+  "truth_over30": 8.9,
+  "truth_relief_under_240m_rms_m": 11.38,
+  "copernicus_30m": {
+   "height_err_rms_m": 4.0,
+   "relief_under_240m_ratio": 0.96,
+   "corr_relief_under_240m": 0.976,
+   "over30": 8.1
+  },
+  "lidar_mean_240_enlarged": {
+   "height_err_rms_m": 9.1,
+   "relief_under_240m_ratio": 0.639,
+   "corr_relief_under_240m": 0.773,
+   "over30": 3.0
+  },
+  "v2_plain_from_lidar_mean": {
+   "height_err_rms_m": 10.5,
+   "relief_under_240m_ratio": 0.983,
+   "corr_relief_under_240m": 0.673,
+   "over30": 8.4
+  },
+  "v2_plain_from_B": {
+   "height_err_rms_m": 10.8,
+   "relief_under_240m_ratio": 0.958,
+   "corr_relief_under_240m": 0.673,
+   "over30": 7.8
+  },
+  "v2_plain_from_A": {
+   "height_err_rms_m": 12.0,
+   "relief_under_240m_ratio": 0.736,
+   "corr_relief_under_240m": 0.649,
+   "over30": 4.2
+  },
+  "v2_karst_from_lidar_mean": {
+   "height_err_rms_m": 10.5,
+   "relief_under_240m_ratio": 0.987,
+   "corr_relief_under_240m": 0.675,
+   "over30": 8.6
+  },
+  "v2_karst_from_B": {
+   "height_err_rms_m": 10.8,
+   "relief_under_240m_ratio": 0.963,
+   "corr_relief_under_240m": 0.673,
+   "over30": 7.9
+  },
+  "v2_karst_from_A": {
+   "height_err_rms_m": 11.9,
+   "relief_under_240m_ratio": 0.734,
+   "corr_relief_under_240m": 0.652,
+   "over30": 4.2
+  },
+  "v5_from_lidar_mean": {
+   "height_err_rms_m": 10.2,
+   "relief_under_240m_ratio": 0.982,
+   "corr_relief_under_240m": 0.694,
+   "over30": 8.6
+  },
+  "v5_from_B": {
+   "height_err_rms_m": 10.5,
+   "relief_under_240m_ratio": 0.956,
+   "corr_relief_under_240m": 0.695,
+   "over30": 8.1
+  },
+  "v5_from_A": {
+   "height_err_rms_m": 11.7,
+   "relief_under_240m_ratio": 0.727,
+   "corr_relief_under_240m": 0.672,
+   "over30": 4.2
+  }
+ }
+}

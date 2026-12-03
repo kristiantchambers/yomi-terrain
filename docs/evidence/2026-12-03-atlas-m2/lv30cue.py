@@ -17,6 +17,10 @@ MODELS = {k: IS.ANELevelModel(p) for k, p in EXPORTS.items()}
 META = {k: json.loads((p / "level.json").read_text()) for k, p in EXPORTS.items()}
 
 def lv30(tag, s240, fam, blur_s=0.0, clim=None, seed=42):
+    return lv30_full(tag, s240, fam, blur_s, clim, seed)[64:192, 64:192]
+
+
+def lv30_full(tag, s240, fam, blur_s=0.0, clim=None, seed=42):
     m, net = META[tag], MODELS[tag]
     s = s240.astype(np.float64); s_mean = float(s.mean())
     sk_pad = L30.up240_np(s - s_mean)
@@ -42,7 +46,7 @@ def lv30(tag, s240, fam, blur_s=0.0, clim=None, seed=42):
     z30 = IS._world_randn_jit(192, 192, 256, 256, np.uint64(seed * 1000033 + 30))
     x = np.stack([z30 * net.sigma, sk0_w, hp_w, lsc_w, dr_w, ones_w, blur_w, wat_w], axis=0)[None]
     y = net.predict(x, cv[None])
-    return (h_macro + np.asarray(y).reshape(256, 256) * (sc_w * float(m["y_scale"])))[64:192, 64:192]
+    return h_macro + np.asarray(y).reshape(256, 256) * (sc_w * float(m["y_scale"]))
 
 out = ROOT / "build/atlas/m2/lv30cue"; out.mkdir(parents=True, exist_ok=True)
 race = ROOT / "build/atlas/m2/lv30race"
@@ -89,8 +93,11 @@ for name in sys.argv[1:]:
         dr.text((x + 4, y - 16), f"{name}  {lab}, 30 m, 3.84 km, 1 cell = 4 px", fill=(235, 235, 235))
     im.save(out / f"lv30cue_{name}.jpg", quality=90)
     print(name, "direct vs streamer (v2, B):", r["direct_vs_streamer_v2_B_max_abs_m"], "m max", flush=True)
-keys = ["lidar", "copernicus_30m"] + list(arms)
-for key, title in (("relief_under_240m_rms_m", "relief under 240 m, RMS m"), ("pct_over_30deg", "ground over 30 deg, %"), ("height_err_rms_m", "height error against lidar, RMS m"), ("corr_relief_under_240m", "correlation with lidar of relief under 240 m")):
+if not res:
+    keys = []
+else:
+    keys = ["lidar", "copernicus_30m"] + list(arms)
+for key, title in () if not res else (("relief_under_240m_rms_m", "relief under 240 m, RMS m"), ("pct_over_30deg", "ground over 30 deg, %"), ("height_err_rms_m", "height error against lidar, RMS m"), ("corr_relief_under_240m", "correlation with lidar of relief under 240 m")):
     print(f"\n{title}\n| place | " + " | ".join(keys) + " |")
     for n, r in res.items():
         print(f"| {n} | " + " | ".join(str(r[k].get(key)) for k in keys) + " |")

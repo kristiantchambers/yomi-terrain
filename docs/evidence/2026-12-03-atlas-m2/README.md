@@ -288,3 +288,22 @@ Relief finer than 240 m (RMS m) and height error against lidar (RMS m, means rem
 - Telling v2 that input A is blurred by 0.45 cells brings the amount of relief back (0.30 does almost nothing, 0.60 doubles it), but the relief is not better placed: its correlation with lidar falls and the height error does not improve. Input B gives both the amount and the better placement. Climate told or not changes little.
 - Two scouts read the training history (their reports are not kept here). In both repositories the exams of the 30 m model fed it 240 m made as exact 8 by 8 means of the truth and scored statistics only (amount, bands, KID, slope shares), never height error; "beating Copernicus" in Pilgrim's exam of 21 Nov is the model drawing more steep ground than Copernicus's own 30 m at 9 of 10 held-out sites. Pilgrim's runtime tells the model blur 0 on Earth. No exam in either repository fed the model the mosaic or the world's store.
 - Limits: looked at three of the 21 new sheets; the scouts' claims about Pilgrim's code were not re-read by me except the training-box lines and the streamer's default export and post-pass.
+
+## The 30 m model at native size, fed the exam's way (3 Dec, 12:37)
+
+The owner said none of the 30 m pictures above look close to lidar. They do not, and the pictures were at fault: the `lv30race_*` and `lv30cue_*` sheets enlarge a 3.84 km crop to 4 pixels a cell, and the earlier ones add the soft store, the streamer's post-pass and the wrong label. Two reruns at 1 pixel a cell on the model's whole 7.68 km tile:
+
+**`exam_redo.py`** runs the exam's own 31 held-out windows (`build/stage_f_fixtures/exam30_windows.npz`, 240 m = exact 8 by 8 mean of the truth) through my direct caller; sheets `exam_<idx>.jpg` (five kept), numbers `exam_redo.json`. Median over the 31 windows: relief under 240 m against the truth 1.025 for v2 and 1.014 for v5 (the exam's own figure for v2 was 0.996), correlation of that relief with the truth 0.67 and 0.68. So the caller feeds the model as the exam did. On the three sheets looked at (Grand Canyon, a table-mountain and a sandstone-hills lidar window) the drawn ground is close to the truth at this size: the rim lines, side canyons and gullies sit where the truth has them. Height error is not better than the smoothly enlarged 240 m input (median 10.0 m for v2 against 9.0 m): the model adds relief of the right kind in about the right places, it does not measure the place.
+
+**`exam_dhp.py`** does the same at four of my lidar places, on a 7.68 km tile inside the 30 m lidar square of `level30`: the 240 m box as the exam makes it (exact means of the lidar, ring from Copernicus means), from Copernicus means only, and from the world's mosaic; sheets `examway_<place>_1.jpg` and `_2.jpg`, numbers `exam_dhp.json`.
+
+| place | correlation with lidar of relief under 240 m: Copernicus 30 m / v2 from lidar means / v2 from Copernicus means / v2 from the world's 240 m | relief under 240 m against lidar: same four | ground over 30 deg (%): lidar / same four |
+|---|---|---|---|
+| dead_horse_point | 0.926 / 0.756 / 0.732 / 0.621 | 0.906 / 1.033 / 0.984 / 0.715 | 25.8 / 24.1 / 24.2 / 23.8 / 15.9 |
+| yosemite | 0.914 / 0.713 / 0.681 / 0.642 | 0.925 / 1.138 / 1.032 / 0.749 | 10.4 / 10.2 / 11.3 / 11.0 / 8.2 |
+| crater_lake | 0.916 / 0.801 / 0.778 / 0.707 | 0.960 / 1.046 / 1.024 / 0.765 | 7.4 / 7.0 / 6.9 / 6.9 / 5.3 |
+| devils_postpile | 0.976 / 0.673 / 0.673 / 0.649 | 0.983 / 0.983 / 0.958 / 0.736 | 8.9 / 8.1 / 8.4 / 7.8 / 4.2 |
+
+- Looked at: both Dead Horse Point sheets and Yosemite's first. At Dead Horse Point the model from lidar means and from Copernicus means both read as the real place at this size, with the mesa rims and alcoves in place; from the world's 240 m the same mesas are there with soft rims and smoothed alcoves. v5 from lidar means draws harder dark rim lines than lidar has.
+- Copernicus means do nearly as well as lidar means, so the rebake can use the 30 m tiles.
+- v2 plain, v2-karst and v5 stay within a few percent of each other here too.
