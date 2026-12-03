@@ -1,0 +1,357 @@
+"""This repository's copy of Pilgrim's world: its 240 m store read, and Earth's 240 m ground rebaked as exact means.
+
+    python stage_f/world_store240.py bake [--workers 6] [--near PLACE ...] [--limit N]
+    python stage_f/world_store240.py swap
+    python stage_f/world_store240.py check [PLACE ...]
+
+Why. The 30 m models were trained on 240 m ground that is the exact 8 x 8 mean of 30 m ground. Pilgrim's store holds
+Earth as one bilinear reading a cell of a mosaic already averaged onto 8 arc-second pixels and rounded to whole metres,
+which is softer; fed that, the 30 m models lose a fifth to nearly half of their fine relief (docs/evidence/
+2026-12-03-atlas-m2). `bake` makes each Earth cell of 240 m the mean of the 8 x 8 points of 30 m under it, read
+bilinearly from the bare-earth Copernicus tiles (with their drain corrections) at the places the world gives them.
+
+The store (build/world/world-r77-real/skeleton240, format read from Pilgrim's bake_skeleton240.py): <layer>/b_<bz>_<bx>.bin
+holds 16 x 16 tiles of 32 x 32 cells; a tile is one 7.68 km world cell, keyed by its world cell index (row along z, column
+along x); a header, a byte a tile saying it is there, then a tile's float32 base and scale and 32 x 32 uint16
+(value = base + scale * u). A point's place on Earth is the world's own table (real30.npy): the cell centre's latitude
+and longitude and their change along the cell's rows and columns. Sea (a point that reads exactly 0) stays 0; land is
+lifted by its piece's lift. Both as Pilgrim's Earth bake does.
+
+`bake` writes a new layer beside the old one (real_exact/), only the tiles the old layer holds for Earth; a tile whose
+new mean is more than 200 m from the old tile's is another body's and is kept as it was. `swap` clones every block the
+bake did not touch, moves the old layer away and the new one into its place. `check` draws the 30 m level from the old
+and the new layer at lidar places beside the lidar.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import struct
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+WORLD = ROOT / "build" / "world" / "world-r77-real"
+STORE = WORLD / "skeleton240"
+EARTH30 = Path("/Users/krisalberic/Code/Pilgrim/build/sources-1920/earth30")     # read in place, never written
+C, B, SUB = 32, 16, 8                          # cells a tile, tiles a block, points of 30 m a cell's side
+MAGIC, VERSION = b"YSK240\0\0", 1
+HEAD = struct.Struct("<8sIIIIII")
+REC = 8 + 2 * C * C
+OTHER_BODY_M = 200.0
+
+
+def read_block(path: Path) -> dict:
+    raw = path.read_bytes()
+    magic, ver, cc, bb, *_ = HEAD.unpack_from(raw, 0)
+    assert magic == MAGIC and ver == VERSION and cc == C and bb == B, path
+    pres = np.frombuffer(raw, np.uint8, B * B, HEAD.size)
+    out = {}
+    for q in np.flatnonzero(pres):
+        o = HEAD.size + B * B + int(q) * REC
+        base, scale = struct.unpack_from("<ff", raw, o)
+        out[(int(q) // B, int(q) % B)] = base + scale * np.frombuffer(raw, "<u2", C * C, o + 8).astype(np.float32).reshape(C, C)
+    return out
+
+
+def write_block(path: Path, tiles: dict) -> None:
+    pres = np.zeros(B * B, np.uint8)
+    recs = bytearray(B * B * REC)
+    for (a, d), t in tiles.items():
+        lo, hi = float(np.min(t)), float(np.max(t))
+        scale = max((hi - lo) / 65535.0, 1e-4)
+        u = np.clip(np.round((t - lo) / scale), 0, 65535).astype("<u2")
+        q = a * B + d
+        pres[q] = 1
+        recs[q * REC:(q + 1) * REC] = struct.pack("<ff", lo, scale) + u.tobytes()
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "wb") as fh:
+        fh.write(HEAD.pack(MAGIC, VERSION, C, B, 0, 0, 0)); fh.write(pres.tobytes()); fh.write(recs)
+    os.replace(tmp, path)
+
+
+def read_cells(layer: Path, gz0: int, gx0: int, nz: int, nx: int) -> np.ndarray:
+    """Heights of the 240 m cells [gz0, gz0 + nz) x [gx0, gx0 + nx) (world cell indices at 240 m); NaN where no tile."""
+    out = np.full((nz, nx), np.nan, np.float32)
+    blocks: dict = {}
+    for tz in range(gz0 // C, (gz0 + nz - 1) // C + 1):
+        for tx in range(gx0 // C, (gx0 + nx - 1) // C + 1):
+            key = (tz // B, tx // B)
+            if key not in blocks:
+                p = layer / f"b_{key[0]}_{key[1]}.bin"
+                blocks[key] = read_block(p) if p.exists() else {}
+            t = blocks[key].get((tz % B, tx % B))
+            if t is None:
+                continue
+            z0, x0 = max(gz0, tz * C), max(gx0, tx * C)
+            z1, x1 = min(gz0 + nz, (tz + 1) * C), min(gx0 + nx, (tx + 1) * C)
+            out[z0 - gz0:z1 - gz0, x0 - gx0:x1 - gx0] = t[z0 - tz * C:z1 - tz * C, x0 - tx * C:x1 - tx * C]
+    return out
+
+
+# --- the 30 m tiles -------------------------------------------------------------------------------------------------
+
+_TILES: dict = {}
+_ORDER: list = []
+KEEP = 10                                      # 30 m tiles a worker keeps in memory (about 50 MB each)
+
+
+def tile30(a: int, b: int):
+    """(heights in metres float32, columns a degree, rows a degree) of the bare-earth tile whose south-west corner is
+    (a, b) degrees, with its drain correction; None where there is none (sea, or a tile not made bare)."""
+    key = (a, b)
+    if key in _TILES:
+        return _TILES[key]
+    import rasterio
+    name = f"Copernicus_DSM_COG_10_{'N' if a >= 0 else 'S'}{abs(a):02d}_00_{'E' if b >= 0 else 'W'}{abs(b):03d}_00_DEM.tif"
+    f = EARTH30 / name
+    val = None
+    if f.exists():
+        with rasterio.open(f) as s:
+            if s.tags().get("BARE_EARTH"):
+                arr = s.read(1).astype(np.float32) * float(s.scales[0] or 1.0) + float(s.offsets[0] or 0.0)
+                bad = ~np.isfinite(arr) | (arr < -1000.0) | (arr > 10000.0)
+                if s.nodata is not None and np.isfinite(s.nodata):
+                    bad |= arr == float(s.nodata) * float(s.scales[0] or 1.0) + float(s.offsets[0] or 0.0)
+                g = EARTH30 / "drain" / name
+                if g.exists():
+                    with rasterio.open(g) as ds:
+                        arr = arr + ds.read(1).astype(np.float32) * float(ds.scales[0] or 1.0) + float(ds.offsets[0] or 0.0)
+                arr[bad] = 0.0
+                # pixel (0, 0)'s centre is at (a + 1, b): rows run south, columns east
+                assert abs(s.transform.f - (a + 1) - 0.5 * abs(s.transform.e)) < 1e-9 and abs(s.transform.c - b + 0.5 * s.transform.a) < 1e-9, name
+                val = (arr, 1.0 / s.transform.a, 1.0 / abs(s.transform.e))
+    _TILES[key] = val
+    _ORDER.append(key)
+    while len(_ORDER) > KEEP:
+        _TILES.pop(_ORDER.pop(0), None)
+    return val
+
+
+def ground30(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+    """Bare-earth Copernicus heights (metres) at (lat, lon), bilinear inside each tile; 0 where there is no tile."""
+    out = np.zeros(lat.shape, np.float32)
+    fa, fb = np.floor(lat).astype(np.int32), np.floor(lon).astype(np.int32)
+    code = fa.astype(np.int64) * 1000 + fb
+    for cd in np.unique(code):
+        m = code == cd
+        a, b = int(fa[m][0]), int(fb[m][0])
+        tl = tile30(a, b)
+        if tl is None:
+            continue
+        arr, cpd, rpd = tl
+        r = np.clip(((a + 1) - lat[m]) * rpd, 0.0, arr.shape[0] - 1.0)
+        c = np.clip((lon[m] - b) * cpd, 0.0, arr.shape[1] - 1.0)
+        r0 = np.minimum(r.astype(np.int32), arr.shape[0] - 2); c0 = np.minimum(c.astype(np.int32), arr.shape[1] - 2)
+        fr, fc = (r - r0).astype(np.float32), (c - c0).astype(np.float32)
+        out[m] = ((1 - fr) * ((1 - fc) * arr[r0, c0] + fc * arr[r0, c0 + 1]) + fr * ((1 - fc) * arr[r0 + 1, c0] + fc * arr[r0 + 1, c0 + 1]))
+    return out
+
+
+def exact_tiles(ent: np.ndarray) -> np.ndarray:
+    """(N, 32, 32) heights of N world cells from their table rows (lat, lon, dlat/drow, dlon/drow, dlat/dcol,
+    dlon/dcol, lift): each 240 m cell the mean of its 8 x 8 points of 30 m; sea 0, land lifted."""
+    n = C * SUB
+    s = (np.arange(n, dtype=np.float64) + 0.5) / n - 0.5
+    fu, fv = s[None, :, None], s[None, None, :]
+    e = ent[:, :, None, None]
+    lat = e[:, 0] + fu * e[:, 2] + fv * e[:, 4]
+    lon = (e[:, 1] + fu * e[:, 3] + fv * e[:, 5] + 180.0) % 360.0 - 180.0
+    h = ground30(lat, lon)
+    h = np.where(h != 0.0, h + e[:, 6].astype(np.float32), 0.0)
+    return h.reshape(len(ent), C, SUB, C, SUB).mean(axis=(2, 4), dtype=np.float64).astype(np.float32)
+
+
+def _bake_block(job):
+    bz, bx, keys, ent = job
+    old = read_block(STORE / "real" / f"b_{bz}_{bx}.bin")
+    tiles = dict(old)
+    done = kept = 0
+    for i0 in range(0, len(keys), 32):                     # 32 tiles at a time: 2.1 million points
+        new = exact_tiles(ent[i0:i0 + 32])
+        for k, t in zip(keys[i0:i0 + 32], new):
+            k = (int(k[0]), int(k[1]))
+            if k not in old:
+                continue                                    # the old layer holds no tile here (off the tiles' cover)
+            if abs(float(t.mean()) - float(old[k].mean())) > OTHER_BODY_M:
+                kept += 1
+                continue
+            tiles[k] = t
+            done += 1
+    write_block(STORE / "real_exact" / f"b_{bz}_{bx}.bin", tiles)
+    return bz, bx, done, kept
+
+
+def earth_jobs(near: list | None = None) -> list:
+    origin = json.loads((WORLD / "coarse.json").read_text())["origin_cells"]
+    r0, c0 = int(origin[0]), int(origin[1])
+    r30 = np.load(WORLD / "real30.npy", mmap_mode="r")
+    w = np.nan_to_num(np.asarray(r30[:, :, 7]))
+    ok = (w > 0.0) & np.isfinite(np.asarray(r30[:, :, 0])) & np.isfinite(np.asarray(r30[:, :, 1]))
+    rs, cs = np.nonzero(ok)
+    tz, tx = rs + r0, cs + c0
+    bz, bx = tz // B, tx // B
+    if near:
+        P = json.loads((ROOT / "build" / "atlas" / "m2" / "places.json").read_text())
+        want = set()
+        for name in near:
+            z, x = int(np.floor(P[name]["world_z_m"] / 7680.0)), int(np.floor(P[name]["world_x_m"] / 7680.0))
+            want |= {((z + dz) // B, (x + dx) // B) for dz in (-2, 0, 2) for dx in (-2, 0, 2)}
+        m = np.array([(int(a), int(b)) in want for a, b in zip(bz, bx)])
+        rs, cs, tz, tx, bz, bx = rs[m], cs[m], tz[m], tx[m], bz[m], bx[m]
+    order = np.lexsort((bx, bz))
+    rs, cs, tz, tx, bz, bx = rs[order], cs[order], tz[order], tx[order], bz[order], bx[order]
+    cut = np.flatnonzero(np.r_[True, (bz[1:] != bz[:-1]) | (bx[1:] != bx[:-1]), True])
+    jobs = []
+    for s0, e0 in zip(cut[:-1], cut[1:]):
+        if not (STORE / "real" / f"b_{int(bz[s0])}_{int(bx[s0])}.bin").exists():
+            continue
+        keys = np.stack([tz[s0:e0] % B, tx[s0:e0] % B], 1)
+        jobs.append((int(bz[s0]), int(bx[s0]), keys, np.ascontiguousarray(r30[rs[s0:e0], cs[s0:e0], :7], dtype=np.float64)))
+    return jobs
+
+
+def _one_thread():
+    for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "GDAL_NUM_THREADS"):
+        os.environ[k] = "1"
+
+
+def bake(workers: int, near: list | None, limit: int) -> None:
+    t0 = time.time()
+    (STORE / "real_exact").mkdir(exist_ok=True)
+    jobs = earth_jobs(near)
+    have = {p.name for p in (STORE / "real_exact").glob("b_*.bin")}
+    todo = [j for j in jobs if f"b_{j[0]}_{j[1]}.bin" not in have] if not near else jobs
+    if limit:
+        todo = todo[:limit]
+    print(json.dumps({"earth_blocks": len(jobs), "to_bake": len(todo), "tiles": int(sum(len(j[2]) for j in todo))}), flush=True)
+    done = kept = n = 0
+    log = STORE / "real_exact" / "bake_log.jsonl"
+    with ProcessPoolExecutor(workers, initializer=_one_thread) as ex, open(log, "a") as fh:
+        for bz, bx, d, k in ex.map(_bake_block, todo, chunksize=2):
+            done += d; kept += k; n += 1
+            fh.write(json.dumps({"b": [bz, bx], "tiles": d, "kept_other_body": k}) + "\n")
+            if n % 200 == 0 or n == len(todo):
+                fh.flush()
+                print(json.dumps({"blocks": n, "of": len(todo), "tiles": done, "kept_other_body": kept, "minutes": round((time.time() - t0) / 60, 1)}), flush=True)
+
+
+def swap() -> None:
+    """The new layer into the old one's place. Blocks the bake did not write (no Earth tile) are cloned from the old."""
+    import subprocess
+    old, new = STORE / "real", STORE / "real_exact"
+    jobs = earth_jobs()
+    missing = [j for j in jobs if not (new / f"b_{j[0]}_{j[1]}.bin").exists()]
+    assert not missing, f"{len(missing)} Earth blocks not baked yet"
+    lines = [json.loads(x) for x in (new / "bake_log.jsonl").read_text().splitlines()]
+    last = {tuple(x["b"]): x for x in lines}
+    n = 0
+    for p in old.iterdir():
+        if not (new / p.name).exists():
+            subprocess.run(["cp", "-c", str(p), str(new / p.name)], check=True); n += 1
+    idx = json.loads((STORE / "index.json").read_text())
+    idx["layers"]["real"]["earth_exact"] = {
+        "made_by": "yomi-terrain stage_f/world_store240.py bake", "points_a_cell": SUB * SUB,
+        "source": "bare-earth Copernicus 30 m tiles with drain corrections, bilinear, 8 x 8 means on the world's lattice",
+        "tiles": int(sum(x["tiles"] for x in last.values())), "kept_other_body": int(sum(x["kept_other_body"] for x in last.values())),
+        "blocks": len(last), "files_cloned_from_old_layer": n}
+    os.rename(old, STORE / "real_pilgrim")
+    os.rename(new, old)
+    (STORE / "index.json").write_text(json.dumps(idx, indent=1) + "\n")
+    print(json.dumps(idx["layers"]["real"]["earth_exact"]))
+
+
+def check(names: list, out_dir: Path) -> None:
+    """The 30 m level drawn from the old and the new layer, beside lidar, on a 7.68 km tile of the store's own lattice
+    inside the 30 m lidar square of `atlas_pilgrim.py level30`. The model is called as the streamer calls it."""
+    from PIL import Image, ImageDraw
+    from scipy import ndimage
+    sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "stage_f"))
+    import atlas_pilgrim as AP
+    import stage_f.lv30_inputs as L30
+    from stage_f import infinite_streamer as IS
+    out_dir.mkdir(parents=True, exist_ok=True)
+    export = ROOT / "build" / "exports" / "lv30_v2_karst_ane"
+    net, m = IS.ANELevelModel(export), json.loads((export / "level.json").read_text())
+
+    def lv30(s240: np.ndarray, fam: str, gz: int, gx: int) -> np.ndarray:
+        s = s240.astype(np.float64); s_mean = float(s.mean())
+        sk = L30.up240_np(s - s_mean)
+        hp = sk - ndimage.gaussian_filter(sk, float(m["hp_cells"]), mode="mirror")
+        sp = np.sqrt(np.maximum(ndimage.gaussian_filter(hp * hp, float(m["band_cells"]), mode="mirror"), float(m["s_floor"]) ** 2))
+        sl = slice(128, 384)
+        sc = float(m["a0"]) * sp[sl, sl] ** float(m["beta"])
+        la = np.log10(np.maximum(L30.area240_m2(s), 1.0))
+        w = ndimage.gaussian_filter((s <= 0.5).astype(np.float64), 1.0, mode="mirror")
+        fams = m["families"]; fi = fams.index(fam) if fam in fams else -1
+        cv = L30.build_cond_vec_np(fam_idx=fi, family_keep=fi >= 0, is_lidar=1.0, lidar_keep=True)
+        z = IS._world_randn_jit(gx * 8, gz * 8, 256, 256, np.uint64(42 * 1000033 + 30))
+        x = np.stack([z * net.sigma, np.clip((sk[sl, sl] - sk[sl, sl].mean()) / float(m["skel_div"]), -30, 30), np.clip(hp[sl, sl] / float(m["hp_div"]), -30, 30),
+                      np.clip(np.log(np.maximum(sc, 1e-6)) / 3.0, -4, 4), np.clip(IS._interp64_to_256_center(la) / 10.0, 0, 2), np.ones((256, 256)),
+                      np.zeros((256, 256)), np.clip(IS._interp64_to_256_center(w), 0, 1)], 0).astype(np.float32)[None]
+        return sk[sl, sl] + s_mean + np.asarray(net.predict(x, cv[None])).reshape(256, 256) * sc * float(m["y_scale"])
+
+    P = json.loads((ROOT / "build" / "atlas" / "m2" / "places.json").read_text())
+    hpf = lambda a: (a - ndimage.gaussian_filter(a, 4.0))[8:-8, 8:-8]
+    res = {}
+    for name in names:
+        p = P[name]
+        lid = np.load(ROOT / "build" / "atlas" / "m2" / "level30" / name / "real30.npy").astype(np.float64)
+        o = (320 - lid.shape[0]) // 2
+        x0 = np.floor((p["world_x_m"] - 4800.0) / 30.0) * 30.0 + o * 30.0          # west edge of the lidar square
+        z0 = np.floor((p["world_z_m"] - 4800.0) / 30.0) * 30.0 + o * 30.0
+        gx, gz = int(np.ceil(x0 / 240.0)), int(np.ceil(z0 / 240.0))                 # the first whole 240 m cell inside it
+        gx += (lid.shape[0] * 30 - 7680 - int(gx * 240 - x0)) // 480                # centred as far as the lattice allows
+        gz += (lid.shape[0] * 30 - 7680 - int(gz * 240 - z0)) // 480
+        i0, j0 = int(round((gz * 240.0 - z0) / 30.0)), int(round((gx * 240.0 - x0) / 30.0))
+        truth = lid[i0:i0 + 256, j0:j0 + 256]
+        assert truth.shape == (256, 256), (name, truth.shape)
+        fam = AP.TRUE_FAMILY[name]
+        r, drawn = {"tile_240m_cell": [gz, gx], "family": fam}, {}
+        for tag, layer in (("old", STORE / "real_pilgrim" if (STORE / "real_pilgrim").exists() else STORE / "real"),
+                           ("new", STORE / "real_exact" if (STORE / "real_exact").exists() else STORE / "real")):
+            s240 = read_cells(layer, gz - 16, gx - 16, 64, 64)
+            assert np.isfinite(s240).all(), (name, tag, "the store has no tile somewhere in the box")
+            drawn[tag] = lv30(s240, fam, gz, gx)
+            a = drawn[tag]
+            r[tag] = {"relief_under_240m_against_lidar": round(float(hpf(a).std() / hpf(truth).std()), 3),
+                      "corr_relief_under_240m": round(float(np.corrcoef(hpf(a).ravel(), hpf(truth).ravel())[0, 1]), 3),
+                      "pct_over_30deg": round(float((np.degrees(np.arctan(np.hypot(*np.gradient(a, 30.0)))) > 30).mean() * 100), 1),
+                      "mean_minus_lidar_m": round(float(a.mean() - truth.mean()), 1), "layer": layer.name}
+        r["lidar_pct_over_30deg"] = round(float((np.degrees(np.arctan(np.hypot(*np.gradient(truth, 30.0)))) > 30).mean() * 100), 1)
+        res[name] = r
+        S = 256
+        im = Image.new("RGB", (3 * S + 40, S + 50), (24, 24, 24)); dw = ImageDraw.Draw(im)
+        for k, (lab, a) in enumerate((("REAL lidar", truth), ("30 m model from the store as Pilgrim baked it", drawn["old"]), ("30 m model from the store rebaked as exact means", drawn["new"]))):
+            im.paste(Image.fromarray(AP.hillshade(a, 30.0)), (10 + k * (S + 10), 40)); dw.text((12 + k * (S + 10), 24), lab, fill=(235, 235, 235))
+        dw.text((12, 6), f"{name} ({fam}), v2-karst 30 m model, 30 m, 7.68 km, 1 px = 1 cell", fill=(235, 235, 235))
+        im.save(out_dir / f"store_{name}.jpg", quality=92)
+        print(name, json.dumps(r), flush=True)
+    (out_dir / "store_check.json").write_text(json.dumps(res, indent=1))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("what", choices=["bake", "swap", "check"])
+    ap.add_argument("names", nargs="*")
+    ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--near", nargs="*")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--out-dir", default=str(ROOT / "build" / "atlas" / "store240"))
+    a = ap.parse_args()
+    if a.what == "bake":
+        bake(a.workers, a.near, a.limit)
+    elif a.what == "swap":
+        swap()
+    else:
+        check(a.names or ["dead_horse_point", "yosemite", "crater_lake", "devils_postpile"], Path(a.out_dir))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
