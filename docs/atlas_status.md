@@ -4,7 +4,7 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**1.3** Cliff solver on canonical tests (milestone M1). M0 and steps 1.1 and 1.2 are closed.
+**1.3** Cliff solver on canonical tests (milestone M1). **Open and stopped** on 2 Dec at 22:22: the owner interrupted the runs and asked what long solver runs are for if the terrain must be generated in real time. A stop report is posted in the conversation. No step after 1.2 is closed. Do not resume before the owner answers the open question below.
 
 ## Closed steps
 
@@ -30,7 +30,7 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Attempts used
 
-None yet.
+- Step 1.3, attempt 1 of 3 (2 Dec, 21:27 to 22:22). The paper's rule set written anew in `physics/cliff_retreat.py`, with the slope-threshold rule and the present undermining rule as two failure rules. T0 passes. T1 fails for both: no finished run has one cliff on more than 4 % of transects; in the 2,000 m wide slope-threshold runs the caprock is gone by 300 kyr; the turned undermining run shows a comb. T3 and T4 cannot be judged, T5 was not run. Four of eleven runs were stopped unfinished. Cause of the collapse not diagnosed. Evidence: `docs/evidence/2026-12-02-atlas-m1-1.3/`.
 
 ## Frozen values
 
@@ -71,7 +71,8 @@ None yet.
 
 ## Open questions for the owner
 
-None.
+1. The contract puts process solvers at 240 m and 30 m and a physics pass after each net on the 2A path. A solver with rivers needs its whole drainage basin, so none of that can run as the streamer asks for ground. Should the contract be rewritten around real-time generation (physics only in the whole-world 960 m and 240 m states at world build; cliffs below that from the cascade, which would need a rock input it can be given on the fly and therefore retraining, a stop under rule R7), or should M1 be finished as written, as an offline showcase of one province?
+2. If M1 continues as written: the T1 criterion "lower slope near 34 degrees" is the field value; the paper's own model profiles are steeper (its Figure 14). Keep it, or judge T1 against the paper's figures?
 
 ## Notes for the next session
 
@@ -81,6 +82,8 @@ None.
 - Cached source papers: `build/review_2026-12-02/sources/` (ignored, 247 MB). Fuller scout reports: `build/review_2026-12-02/03_recovered_scouts.md` (ignored, written by the Antigravity agent from this session's transcript).
 - Scratch and outputs: `build/atlas/`. Run log: `build/atlas/run_log.md`.
 - Disk is under the owner's 1 TB line (400 GiB free). No downloads.
+- Read the clock (`date`) before writing a time in this file or in the run log. Several earlier times were written from memory and were wrong.
+- The paper's PDF with its figures is at `build/review_2026-12-02/sources/pdfs3/ward.pdf` (Figures 12 to 14 on pages 14 to 16).
 
 ## Findings that later steps must face
 
@@ -92,4 +95,6 @@ None.
 
 ## Next action
 
-Step 1.3: the canonical tests T0 to T5 of the contract, before the world. Read the test list in the contract and the cliff rule of Ward, Berlin & Anderson 2011 from the cached paper (`build/review_2026-12-02/sources/pdfs3/ward.txt`). Run the slope-threshold rule and the present undermining rule of `physics/native/yomi_cliff_bench.h` through T1 to T4. The one that passes stays and must take its bed heights from the lithology function; the other is deleted.
+Wait for the owner's answer to open question 1. Nothing is running.
+
+If the answer is to continue step 1.3 as written, attempt 2 starts with a diagnosis, not a new rule: run `ward_10` to 300 kyr with surfaces saved every 20 kyr and read `failures_per_kyr` and `failures_peak_in_one_step_per_kyr` (added to `run_retreat` after attempt 1) to see whether the caprock is lost to a chain of failures inside one step or to canyon heads. One 10 m run of 400 kyr takes about 28 minutes on one thread.
