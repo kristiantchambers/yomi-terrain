@@ -1,0 +1,382 @@
+{
+ "pin": [
+  104600.0,
+  127000.0
+ ],
+ "datum": {
+  "unit": "Kayenta Formation",
+  "xyz_m": [
+   108960.0,
+   127200.0,
+   2310.0
+  ],
+  "dip_x": 0.028,
+  "dip_y": 0.012,
+  "fold_amp_m": 55.0,
+  "fold_wl_m": 14000.0
+ },
+ "column": [
+  {
+   "index": 14,
+   "name": "Rocks younger than the Entrada Sandstone",
+   "range_ft": null,
+   "thickness_m": Infinity,
+   "base_m": -1896.7574617230023,
+   "top_m": null,
+   "class": "slope",
+   "k_fluvial": 5e-06,
+   "regolith_rate_m_yr": 0.01,
+   "rockfall_slope": Infinity,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "not in the part of the column used here; class assumed"
+  },
+  {
+   "index": 13,
+   "name": "Entrada Sandstone",
+   "range_ft": [
+    400.0,
+    500.0
+   ],
+   "thickness_m": 137.16,
+   "base_m": -2033.9174617230024,
+   "top_m": -1896.7574617230023,
+   "class": "cliff",
+   "k_fluvial": 1e-07,
+   "regolith_rate_m_yr": 1e-06,
+   "rockfall_slope": 3.0,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, fig. 9: \"forms steep-sided buttes\""
+  },
+  {
+   "index": 12,
+   "name": "Navajo Sandstone",
+   "range_ft": [
+    325.0,
+    550.0
+   ],
+   "thickness_m": 133.35,
+   "base_m": -2167.2674617230023,
+   "top_m": -2033.9174617230024,
+   "class": "cliff",
+   "k_fluvial": 1e-07,
+   "regolith_rate_m_yr": 1e-06,
+   "rockfall_slope": 3.0,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, fig. 9: \"residual rounded patches on highest mesas\"; class assumed"
+  },
+  {
+   "index": 11,
+   "name": "Kayenta Formation",
+   "range_ft": [
+    160.0,
+    300.0
+   ],
+   "thickness_m": 70.104,
+   "base_m": -2237.3714617230025,
+   "top_m": -2167.2674617230023,
+   "class": "cliff",
+   "k_fluvial": 1e-07,
+   "regolith_rate_m_yr": 1e-06,
+   "rockfall_slope": 3.0,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, fig. 9: \"caps most high mesas and forms tops of highest cliffs\""
+  },
+  {
+   "index": 10,
+   "name": "Wingate Sandstone",
+   "range_ft": [
+    210.0,
+    340.0
+   ],
+   "thickness_m": 83.82000000000001,
+   "base_m": -2321.1914617230022,
+   "top_m": -2237.3714617230025,
+   "class": "cliff",
+   "k_fluvial": 1e-07,
+   "regolith_rate_m_yr": 1e-06,
+   "rockfall_slope": 3.0,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, fig. 9: \"forms highest cliffs\""
+  },
+  {
+   "index": 9,
+   "name": "Chinle Formation, upper member",
+   "range_ft": [
+    205.0,
+    740.0
+   ],
+   "thickness_m": 144.018,
+   "base_m": -2465.2094617230023,
+   "top_m": -2321.1914617230022,
+   "class": "slope",
+   "k_fluvial": 5e-06,
+   "regolith_rate_m_yr": 0.01,
+   "rockfall_slope": Infinity,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, fig. 9: \"forms steep slopes at base of highest cliffs\""
+  },
+  {
+   "index": 8,
+   "name": "Chinle Formation, Moss Back Member",
+   "range_ft": [
+    0.0,
+    80.0
+   ],
+   "thickness_m": 12.192,
+   "base_m": -2477.4014617230023,
+   "top_m": -2465.2094617230023,
+   "class": "cliff",
+   "k_fluvial": 1e-07,
+   "regolith_rate_m_yr": 1e-06,
+   "rockfall_slope": 3.0,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, fig. 9: sandstone and conglomerate; class assumed from the rock type"
+  },
+  {
+   "index": 7,
+   "name": "Moenkopi Formation, upper member",
+   "range_ft": [
+    250.0,
+    940.0
+   ],
+   "thickness_m": 181.35600000000002,
+   "base_m": -2658.757461723002,
+   "top_m": -2477.4014617230023,
+   "class": "slope",
+   "k_fluvial": 5e-06,
+   "regolith_rate_m_yr": 0.01,
+   "rockfall_slope": Infinity,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, fig. 9: \"forms slopes broken by thin ledges\""
+  },
+  {
+   "index": 6,
+   "name": "Moenkopi Formation, Hoskinnini Tongue",
+   "range_ft": [
+    0.0,
+    120.0
+   ],
+   "thickness_m": 18.288,
+   "base_m": -2677.045461723002,
+   "top_m": -2658.757461723002,
+   "class": "cliff",
+   "k_fluvial": 1e-07,
+   "regolith_rate_m_yr": 1e-06,
+   "rockfall_slope": 3.0,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, fig. 9: \"forms ledges\""
+  },
+  {
+   "index": 5,
+   "name": "Cutler Formation, White Rim Sandstone Member",
+   "range_ft": [
+    45.0,
+    45.0
+   ],
+   "thickness_m": 13.716000000000001,
+   "base_m": -2690.761461723002,
+   "top_m": -2677.045461723002,
+   "class": "cliff",
+   "k_fluvial": 1e-07,
+   "regolith_rate_m_yr": 1e-06,
+   "rockfall_slope": 3.0,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "remainder of the 900 ft Cutler midpoint (arithmetic); Lohman: it caps the White Rim bench"
+  },
+  {
+   "index": 4,
+   "name": "Cutler Formation, Organ Rock Tongue",
+   "range_ft": [
+    305.0,
+    305.0
+   ],
+   "thickness_m": 92.964,
+   "base_m": -2783.725461723002,
+   "top_m": -2690.761461723002,
+   "class": "slope",
+   "k_fluvial": 5e-06,
+   "regolith_rate_m_yr": 0.01,
+   "rockfall_slope": Infinity,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, text on Monument Basin: a 305 ft spire of it; a lower bound"
+  },
+  {
+   "index": 3,
+   "name": "Cutler Formation, Cedar Mesa Sandstone Member",
+   "range_ft": [
+    500.0,
+    600.0
+   ],
+   "thickness_m": 167.64000000000001,
+   "base_m": -2951.365461723002,
+   "top_m": -2783.725461723002,
+   "class": "cliff",
+   "k_fluvial": 1e-07,
+   "regolith_rate_m_yr": 1e-06,
+   "rockfall_slope": 3.0,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, text on the benchlands: 500 to 600 feet or more, hard and well cemented"
+  },
+  {
+   "index": 2,
+   "name": "Rico Formation",
+   "range_ft": [
+    250.0,
+    585.0
+   ],
+   "thickness_m": 127.254,
+   "base_m": -3078.619461723002,
+   "top_m": -2951.365461723002,
+   "class": "slope",
+   "k_fluvial": 5e-06,
+   "regolith_rate_m_yr": 0.01,
+   "rockfall_slope": Infinity,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, fig. 9: \"forms moderately steep slopes\""
+  },
+  {
+   "index": 1,
+   "name": "Hermosa Formation, upper member",
+   "range_ft": [
+    900.0,
+    1800.0
+   ],
+   "thickness_m": 411.48,
+   "base_m": -3490.099461723002,
+   "top_m": -3078.619461723002,
+   "class": "cliff",
+   "k_fluvial": 1e-07,
+   "regolith_rate_m_yr": 1e-06,
+   "rockfall_slope": 3.0,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, fig. 9: \"forms steep canyon walls\""
+  },
+  {
+   "index": 0,
+   "name": "Paradox Member of the Hermosa Formation and older rocks",
+   "range_ft": null,
+   "thickness_m": Infinity,
+   "base_m": null,
+   "top_m": -3490.099461723002,
+   "class": "slope",
+   "k_fluvial": 5e-06,
+   "regolith_rate_m_yr": 0.01,
+   "rockfall_slope": Infinity,
+   "joint_spacing_m": null,
+   "parting_m": null,
+   "basis": "Lohman 1974, fig. 9 prints no thickness; class assumed"
+  }
+ ],
+ "sections": {
+  "x": {
+   "fixed_m": 127080.0,
+   "start_m": [
+    89040.0,
+    127080.0
+   ],
+   "surface_min_m": 1454.9757080078125,
+   "surface_max_m": 2320.224365234375,
+   "units_at_surface": [
+    "Rico Formation",
+    "Cutler Formation, Cedar Mesa Sandstone Member",
+    "Cutler Formation, Organ Rock Tongue",
+    "Cutler Formation, White Rim Sandstone Member",
+    "Moenkopi Formation, Hoskinnini Tongue",
+    "Moenkopi Formation, upper member",
+    "Chinle Formation, Moss Back Member",
+    "Chinle Formation, upper member",
+    "Wingate Sandstone",
+    "Kayenta Formation",
+    "Navajo Sandstone"
+   ],
+   "oldest_at_surface": "Rico Formation",
+   "youngest_at_surface": "Navajo Sandstone"
+  },
+  "y": {
+   "fixed_m": 104520.0,
+   "start_m": [
+    104520.0,
+    111600.0
+   ],
+   "surface_min_m": 1723.9051513671875,
+   "surface_max_m": 2349.06640625,
+   "units_at_surface": [
+    "Cutler Formation, Cedar Mesa Sandstone Member",
+    "Cutler Formation, Organ Rock Tongue",
+    "Moenkopi Formation, Hoskinnini Tongue",
+    "Moenkopi Formation, upper member",
+    "Chinle Formation, Moss Back Member",
+    "Chinle Formation, upper member",
+    "Wingate Sandstone",
+    "Kayenta Formation",
+    "Navajo Sandstone"
+   ],
+   "oldest_at_surface": "Cutler Formation, Cedar Mesa Sandstone Member",
+   "youngest_at_surface": "Navajo Sandstone"
+  }
+ },
+ "surface_shares_10km_30m": [
+  [
+   "Navajo Sandstone",
+   22.938255226074798
+  ],
+  [
+   "Kayenta Formation",
+   13.241779913227438
+  ],
+  [
+   "Wingate Sandstone",
+   7.822080390117968
+  ],
+  [
+   "Chinle Formation, upper member",
+   14.183907633834128
+  ],
+  [
+   "Chinle Formation, Moss Back Member",
+   0.8874466635591093
+  ],
+  [
+   "Moenkopi Formation, upper member",
+   14.05213525045717
+  ],
+  [
+   "Moenkopi Formation, Hoskinnini Tongue",
+   1.5158306142206606
+  ],
+  [
+   "Cutler Formation, White Rim Sandstone Member",
+   0.9896374914840976
+  ],
+  [
+   "Cutler Formation, Organ Rock Tongue",
+   4.8567535587507615
+  ],
+  [
+   "Cutler Formation, Cedar Mesa Sandstone Member",
+   7.5961848757574675
+  ],
+  [
+   "Rico Formation",
+   4.880956649575102
+  ],
+  [
+   "Hermosa Formation, upper member",
+   7.035031732941303
+  ]
+ ]
+}
