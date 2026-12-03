@@ -4,7 +4,7 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**0.7** Baseline for 2A: the real Dead Horse Point tile against the unmodified world at the Utah pin, two views from the framing function, and the level ladder at 240, 30 and 7.5 m cells.
+**1.1** One unit column in the world lithology (milestone M1). M0 is closed.
 
 ## Closed steps
 
@@ -20,6 +20,7 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 | 0.4 | 2 Dec 20:18 | `stage_f/atlas_alarms.py`, commit `60d5507`. Appendix B of the contract holds the frozen table. |
 | 0.5 | 2 Dec 20:25 | `stage_f/atlas_frame.py`, commit `aa3a2b3`. One pins table; two views on the real tile, both looking east. |
 | 0.6 | 2 Dec 20:40 | Deletions in commits `4c50a15` (karst), `0cddb9d` (caldera), `a63cf7f` (sea cave), `0920a40` (arch), `c39a080` (caverns file), `c6a740b` (atlas script); supporting changes `7f17bf8`, `fc4b76e`, `604cd1c`, `4078eff`. Lint debt: 1,268 untagged of 1,487 before, 999 of 1,223 after. |
+| 0.7 | 2 Dec 20:50 | Baseline sheet and level ladder in `docs/evidence/2026-12-02-atlas-baseline/` (commit `9991e03`), made by `python stage_f/atlas_sheet.py baseline2a` at `5f32f5e`. Mesas and cliff lines are already missing at 240 m cells. |
 
 The status file was not updated at the exits of steps 0.3, 0.4 and 0.5 as the goal requires. Their rows were added at the exit of 0.6.
 
@@ -31,7 +32,8 @@ None yet.
 
 - Alarm table for 2A: contract appendix B (four 3.84 km windows of the Dead Horse Point 1 m tile, at 1 m and 10 m cells).
 - Framing rule constants: `stage_f/atlas_frame.py` (10 km square at 30 m cells, 1.5 km relief radius, 1.5 km stand-off, 28 mm lens, 960 x 680, nearest ground 350 m, sun 80 degrees left of the view at 26 degrees).
-- Ring rule: `stage_f/atlas_sheet.py` (cells of 0.94, 1.875, 3.75, 7.5, 15, 30 m; each ring ends where one cell spans one pixel; shadows from outside the frame from one 30 m grid).
+- Ring rule: `stage_f/atlas_sheet.py` (world cells of 0.94, 1.875, 3.75, 7.5, 15, 30 m and real cells of 1, 2, 4, 8, 16, 32 m; each ring ends where one cell spans one pixel; off-frame margin 3 %; shadows from outside the frame from one 60 m grid, 7.68 km either side of the camera). Set at step 0.7 before any picture existed, to fit the 1.8 M quad guard.
+- 2A baseline views: `docs/evidence/2026-12-02-atlas-baseline/baseline_2a_log.json`.
 - Pins: `stage_f/atlas_frame.py`, as found at the handover.
 
 ## Readings of the contract made so far (the owner can overrule any of them)
@@ -50,6 +52,12 @@ None yet.
 - The atlas script compiles but no plate has been rendered from the current version.
 - The heightfield mesh is smooth-shaded and the render is denoised. Both apply equally to real and synthetic. Neither has been tested against flat shading or no denoising yet.
 
+## Machine events
+
+- 2 Dec 20:42, step 0.7: the Blender script's guard refused the first job (1.94 M quads against 1.8 M). Nothing was rendered.
+- 2 Dec 20:44, step 0.7: Blender aborted twice while starting the next render (signals 6 and 5), then ran. Crash report `~/Library/Logs/DiagnosticReports/Blender-2026-12-02-204417.ips`: memory corruption in Cycles' loading of its Metal shader archive, almost no memory in use. Two reports of the same kind are dated 1 Dec, before this takeover. Free memory 95 %, free disk 401 GiB afterwards. A macOS pop-up opened at that time and was left alone; it is most likely the crash dialog. Since then the quad total is counted before Blender starts, so the guard is never reached inside Blender.
+- If Blender aborts on start again with a job under the limit, stop and report (contract section 9, machine at risk).
+
 ## Open questions for the owner
 
 None.
@@ -58,11 +66,11 @@ None.
 
 - Interpreter: `/Users/krisalberic/Code/Pilgrim/build/td-venv/bin/python`. Limit every process to 6 threads (`OMP_NUM_THREADS=6 OPENBLAS_NUM_THREADS=6 MKL_NUM_THREADS=6 VECLIB_MAXIMUM_THREADS=6 NUMBA_NUM_THREADS=6`).
 - World: `UnifiedWorld.from_preset("yomi_prime", size=160, seed=42, mode_30m="unified_ane", g2_mode="ane")`. Loads in 2 s. Reading all six rings for one view takes about 25 s; one render about 15 s.
-- The framing rule on the unmodified world at the 2A pin gives two views looking west; the 10 km square there has 1,290 m of relief (the real tile: about 700 m).
+- The framing rule on the unmodified world at the 2A pin gives two views looking west; the 10 km square there has 1,290 m of relief (the real tile: 710 m). At 240 m cells over 30.7 km the world has 1,791 m of relief and the real ground 727 m.
 - Cached source papers: `build/review_2026-12-02/sources/` (ignored, 247 MB). Fuller scout reports: `build/review_2026-12-02/03_recovered_scouts.md` (ignored, written by the Antigravity agent from this session's transcript).
 - Scratch and outputs: `build/atlas/`. Run log: `build/atlas/run_log.md`.
 - Disk is under the owner's 1 TB line (400 GiB free). No downloads.
 
 ## Next action
 
-Step 0.7: add the real-tile side and the sheet composer to `stage_f/atlas_sheet.py`, delete `run_baseline_2a` and `run_baseline_pins` from `stage_f/pure_renderer.py`, render the baseline sheet and the level ladder.
+Step 1.1: read how the world's lithology is configured (`stage_g/world_builder.py:2252`, `physics/engine.py:193`), choose a published stratigraphic section for the Utah province and cite it, put one unit column in the world lithology, delete `utah_pin_column` and `colorado_plateau_column`, and show the column table with sources and two cross-sections.
