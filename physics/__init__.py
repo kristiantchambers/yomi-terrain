@@ -9,6 +9,10 @@ from .engine import (
     GlacialConfig,
     IntrusionSpec,
     LithologyConfig,
+    PLATEAU_COLUMN,
+    ROCK_CLASSES,
+    RockClass,
+    RockUnit,
     SGTConfig,
     SPLConfig,
     StratUnitSpec,
@@ -17,7 +21,7 @@ from .engine import (
     WoSConfig,
     apply_exhumed_volcanic_neck,
     apply_ring_fault_caldera,
-    colorado_plateau_column,
+    column_contacts,
     eval_columnar_basalt_3d,
     eval_lithology_surface,
     eval_lithology_volume,
@@ -31,6 +35,7 @@ from .engine import (
     run_stream_power_uplift,
     run_stress_weathering,
     solve_wos_volume,
+    unit_index,
 )
 
 __all__ = [
@@ -43,6 +48,10 @@ __all__ = [
     "GlacialConfig",
     "IntrusionSpec",
     "LithologyConfig",
+    "PLATEAU_COLUMN",
+    "ROCK_CLASSES",
+    "RockClass",
+    "RockUnit",
     "SGTConfig",
     "SPLConfig",
     "StratUnitSpec",
@@ -51,7 +60,7 @@ __all__ = [
     "WoSConfig",
     "apply_exhumed_volcanic_neck",
     "apply_ring_fault_caldera",
-    "colorado_plateau_column",
+    "column_contacts",
     "eval_columnar_basalt_3d",
     "eval_lithology_surface",
     "eval_lithology_volume",
@@ -65,4 +74,5 @@ __all__ = [
     "run_stream_power_uplift",
     "run_stress_weathering",
     "solve_wos_volume",
+    "unit_index",
 ]
