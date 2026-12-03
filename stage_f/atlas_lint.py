@@ -40,10 +40,10 @@ ROOT = Path(__file__).resolve().parents[1]
 GROUPS: dict[str, list[str]] = {
     "atlas": [
         "stage_f/yomi_prime_atlas.py",
-        "stage_f/yomi_prime_caverns.py",
         "stage_f/yomi_prime_map.py",
         "stage_f/pure_renderer.py",
         "stage_f/atlas_frame.py",
+        "stage_f/atlas_sheet.py",
     ],
     "panel physics": ["physics/*.py"],
     "native physics": ["physics/native/*.h", "physics/native/*.cpp"],
@@ -75,6 +75,8 @@ PANEL_PATHS: dict[str, list[str]] = {
         "stage_f/yomi_prime_atlas.py",
         "stage_f/pure_renderer.py",
         "stage_f/atlas_frame.py",
+        "stage_f/atlas_sheet.py",
+        "volumetric/caves/render_blender.py",
         "stage_f/unified_world.py",
         "stage_f/infinite_streamer.py",
         "physics/__init__.py",
