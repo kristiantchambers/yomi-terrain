@@ -132,6 +132,21 @@ def _tent_weights_2d(tile: int = TILE, stride: int = STRIDE) -> np.ndarray:
     return w1[:, None] * w1[None, :]
 
 
+def _bilinear_up4_centres(a: np.ndarray) -> np.ndarray:
+    """Four-fold bilinear upsampling on cell centres with the edge value held, as torch's
+    F.interpolate(mode="bilinear", align_corners=False) does it."""
+    n0, n1 = a.shape
+    def axis(n):
+        # numeric: sample positions of the fine cell centres in coarse cell units
+        u = np.clip((np.arange(4 * n) + 0.5) / 4.0 - 0.5, 0.0, n - 1.0)
+        lo = np.minimum(np.floor(u).astype(np.int64), n - 2)
+        return lo, (u - lo)
+    r, fr = axis(n0)
+    c, fc = axis(n1)
+    rows = a[r] * (1.0 - fr)[:, None] + a[r + 1] * fr[:, None]
+    return rows[:, c] * (1.0 - fc)[None, :] + rows[:, c + 1] * fc[None, :]
+
+
 class _LRUCache:
     def __init__(self, maxsize: int = 128):
         self.maxsize = int(maxsize)
@@ -356,6 +371,7 @@ class InfiniteTerrainStreamer:
         sdedit_steps: int = 6,
         river_depth_mult: float = 1.0,
         use_crust_beds: bool = True,
+        as_trained_inputs: bool = False,
     ):
         import torch
         if world is None and earth_source is None:
@@ -388,6 +404,13 @@ class InfiniteTerrainStreamer:
         self.sdedit_steps = int(sdedit_steps)
         self.river_depth_mult = float(river_depth_mult)
         self.use_crust_beds = bool(use_crust_beds)
+        # True: the nets below 30 m get their inputs as training built them (docs/atlas_contract.md, step 1.2):
+        # the beds channel dropped, drainage upsampled on cell centres, the walk clamps of lv_walk_train.py, the
+        # second walk pass told the fixed amount of its meta, and the 7.5 m net's drainage area taken from a
+        # refined 30 m level when one is set. False: the calls as they were at the handover.
+        self.as_trained_inputs = bool(as_trained_inputs)
+        # Refined levels (world state), by cell size: {"H", "ix0", "iy0", "log_area"}. See set_refined.
+        self.refined: dict[float, dict] = {}
 
         if world_rivers is not None:
             self.rivers_world_m = list(world_rivers)
@@ -950,7 +973,53 @@ class InfiniteTerrainStreamer:
         return h30
 
     def sample_30_patch(self, ix0: int, iy0: int, w: int, h: int) -> np.ndarray:
-        return self._stitch_tiles(self._get_30_tile, ix0, iy0, w, h)
+        return self._with_refined(30.0, self._get_30_tile, ix0, iy0, w, h)
+
+    # ---- Refined levels: ground a process model has changed, kept by world position ----
+
+    def set_refined(self, scale_m: float, H: np.ndarray, ox_m: float, oy_m: float,
+                    log10_area_m2: np.ndarray | None = None) -> None:
+        """Store a refined level. Every later read of that level returns it where it covers the request.
+
+        (ox_m, oy_m) is the south-west corner and must lie on the level's lattice. `log10_area_m2` (30 m level only)
+        is the upstream area of each cell with the area entering from outside the grid included.
+        """
+        key = min(self._REFINED_SCALES, key=lambda v: abs(v - float(scale_m)))
+        ix0, iy0 = ox_m / key, oy_m / key
+        if abs(ix0 - round(ix0)) > 1e-6 or abs(iy0 - round(iy0)) > 1e-6:
+            raise ValueError(f"refined {key} m level is off its lattice at ({ox_m}, {oy_m})")
+        self.refined[key] = {
+            "H": np.ascontiguousarray(H, dtype=np.float32), "ix0": int(round(ix0)), "iy0": int(round(iy0)),
+            "log_area": None if log10_area_m2 is None else np.ascontiguousarray(log10_area_m2, dtype=np.float32),
+        }
+        finer = {30.0: (self.cache_75, self.cache_walk2, self.cache_walk05), 7.5: (self.cache_walk2, self.cache_walk05),
+                 1.875: (self.cache_walk05,), 0.46875: ()}[key]
+        for cache in finer:
+            cache.clear()
+
+    _REFINED_SCALES = (30.0, 7.5, 1.875, 0.46875)
+
+    def _refined_window(self, scale_m: float, field: str, ix0: int, iy0: int, w: int, h: int):
+        """(values, row slice, column slice) of a refined level inside a requested box, or None."""
+        r = self.refined.get(scale_m)
+        if r is None or r[field] is None:
+            return None
+        a = r[field]
+        x_a, x_b = max(ix0, r["ix0"]), min(ix0 + w, r["ix0"] + a.shape[1])
+        y_a, y_b = max(iy0, r["iy0"]), min(iy0 + h, r["iy0"] + a.shape[0])
+        if x_b <= x_a or y_b <= y_a:
+            return None
+        return (a[y_a - r["iy0"]:y_b - r["iy0"], x_a - r["ix0"]:x_b - r["ix0"]],
+                slice(y_a - iy0, y_b - iy0), slice(x_a - ix0, x_b - ix0))
+
+    def _with_refined(self, scale_m: float, get_tile_fn, ix0: int, iy0: int, w: int, h: int) -> np.ndarray:
+        hit = self._refined_window(scale_m, "H", ix0, iy0, w, h)
+        if hit is not None and hit[0].shape == (h, w):
+            return hit[0].copy()
+        out = self._stitch_tiles(get_tile_fn, ix0, iy0, w, h)
+        if hit is not None:
+            out[hit[1], hit[2]] = hit[0]
+        return out
 
     # ---- Stage 4: 7.5 m 100% Apple Neural Engine Core ML Tile (~47 ms/tile!) ----
 
@@ -993,14 +1062,22 @@ class InfiniteTerrainStreamer:
         # Fast Numba Priority-Flood D8 drainage on 96x96 @ 30m (area_m2 = acc * 900 m^2)
         _, acc30 = HH.pf_d8_acc_jit(np.ascontiguousarray(c30, dtype=np.float64))
         log_a = np.log10(np.maximum(acc30 * 900.0, 900.0))
-        dr = np.clip(ndimage.zoom(log_a[16:80, 16:80], 4.0, order=1) / 10.0, 0.0, 2.0)
+        if self.as_trained_inputs:
+            # Training took the area from the whole data tile, not from the 96-cell patch (level_data.py), and
+            # upsampled it on cell centres (level_inputs.gpu_planes).
+            area_hit = self._refined_window(30.0, "log_area", ox30, oy30, 96, 96)
+            if area_hit is not None:
+                log_a[area_hit[1], area_hit[2]] = area_hit[0]
+            dr = np.clip(_bilinear_up4_centres(log_a[16:80, 16:80]) / 10.0, 0.0, 2.0)
+        else:
+            dr = np.clip(ndimage.zoom(log_a[16:80, 16:80], 4.0, order=1) / 10.0, 0.0, 2.0)
 
         ones = np.ones((TILE, TILE), dtype=np.float32)
         px0, py0 = tx * STRIDE, ty * STRIDE
         z75 = _world_randn_jit(px0, py0, TILE, TILE, np.uint64(self.seed * 1000037 + 75))
 
         # Live Unified 3D Subsurface Crust `beds` channel (locks 7.5 m ANE cliffs to the exact 30 m rock beds!)
-        if self.use_crust_beds:
+        if self.use_crust_beds and not self.as_trained_inputs:
             beds75 = HH.sample_crust_beds(cop7 + c_mean, px0 * 7.5, py0 * 7.5, 7.5, family=fam, seed=self.seed)
             b_flag = 1.0 if float(beds75.max()) > 0.12 else 0.0
             beds_told = np.full((TILE, TILE), b_flag, dtype=np.float32)
@@ -1029,7 +1106,7 @@ class InfiniteTerrainStreamer:
         return h75
 
     def sample_75_patch(self, ix0: int, iy0: int, w: int, h: int) -> np.ndarray:
-        return self._stitch_tiles(self._get_75_tile, ix0, iy0, w, h)
+        return self._with_refined(7.5, self._get_75_tile, ix0, iy0, w, h)
 
     # ---- Stage 5: Walkable 1.875 m & 0.46875 m 100% Apple Neural Engine Core ML (~51 ms/tile!) ----
 
@@ -1059,14 +1136,18 @@ class InfiniteTerrainStreamer:
         sl = slice(64, 320)
         up4_w = up4_pad[sl, sl]
         # Exact lv_walk_inputs DC-centered coarse channel!
-        ch1 = np.clip((up4_w - up4_w.mean()) / (skel_mult * dx_m), -30.0, 30.0)
-        ch2 = np.clip(hp_pad[sl, sl] / (hp_mult * dx_m), -30.0, 30.0)
+        lim1, lim2 = (15.0, 20.0) if self.as_trained_inputs else (30.0, 30.0)  # lv_walk_train.py clamps at 15 and 20
+        ch1 = np.clip((up4_w - up4_w.mean()) / (skel_mult * dx_m), -lim1, lim1)
+        ch2 = np.clip(hp_pad[sl, sl] / (hp_mult * dx_m), -lim2, lim2)
         sc_rel = sc_rel_pad[sl, sl]
         ch3 = np.clip(np.log(np.maximum(sc_rel, 1e-6)) / 3.0, -4.0, 4.0)
 
         _, acc = HH.pf_d8_acc_jit(np.ascontiguousarray(c64, dtype=np.float64))
         log_acc = np.log10(np.maximum(acc, 1.0))
-        ch4 = np.clip(ndimage.zoom(log_acc[16:80, 16:80], 4.0, order=1) / drain_div, 0.0, 2.0)
+        if self.as_trained_inputs:
+            ch4 = np.clip(_bilinear_up4_centres(log_acc[16:80, 16:80]) / drain_div, 0.0, 1.5)
+        else:
+            ch4 = np.clip(ndimage.zoom(log_acc[16:80, 16:80], 4.0, order=1) / drain_div, 0.0, 2.0)
 
         ones = np.ones((TILE, TILE), dtype=np.float32)
         px0, py0 = tx * STRIDE, ty * STRIDE
@@ -1084,7 +1165,7 @@ class InfiniteTerrainStreamer:
             family_keep=(fam_idx >= 0),
         )
         # Live Unified 3D Subsurface Crust `beds` channel (locks 1.875m & 0.469m ANE micro-ledges to exact rock beds!)
-        if self.use_crust_beds:
+        if self.use_crust_beds and not self.as_trained_inputs:
             beds_w = HH.sample_crust_beds(up4_w + c_mean, px0 * dx_m, py0 * dx_m, dx_m, family=fam, seed=self.seed)
             b_flag = 1.0 if float(beds_w.max()) > 0.12 else 0.0
             beds_told = np.full((TILE, TILE), b_flag, dtype=np.float32)
@@ -1117,7 +1198,7 @@ class InfiniteTerrainStreamer:
         return h2
 
     def sample_walk2_patch(self, ix0: int, iy0: int, w: int, h: int) -> np.ndarray:
-        return self._stitch_tiles(self._get_walk2_tile, ix0, iy0, w, h)
+        return self._with_refined(1.875, self._get_walk2_tile, ix0, iy0, w, h)
 
     def _get_walk05_tile(self, tx: int, ty: int) -> np.ndarray:
         key = (int(tx), int(ty))
@@ -1133,13 +1214,15 @@ class InfiniteTerrainStreamer:
         gy2, gx2 = np.gradient(c2[16:80, 16:80].astype(np.float64), 1.875)
         p90_sl = float(np.percentile(np.degrees(np.arctan(np.hypot(gx2, gy2))), 90))
         amt_eff = p2_amt_max * float(np.clip((p90_sl - 10.0) / 22.0, 0.0, 1.0))
+        if self.as_trained_inputs:
+            amt_eff = p2_amt_max  # the recipe's fixed cascade_pass2_amount, with no slope gate
         h05 = self._run_walk_tile(c2, tx, ty, dx_m=0.46875, amount=(amt_eff if amt_eff > 0.02 else None), seed_salt=468)
         self.stats["ane_walk05_ms"].append(self._lv_walk_ane.last_ms)
         self.cache_walk05.put(key, h05)
         return h05
 
     def sample_walk05_patch(self, ix0: int, iy0: int, w: int, h: int) -> np.ndarray:
-        return self._stitch_tiles(self._get_walk05_tile, ix0, iy0, w, h)
+        return self._with_refined(0.46875, self._get_walk05_tile, ix0, iy0, w, h)
 
     # ---- Generic O(1) Seamless Tent-Blended Tile Stitcher ----
 
@@ -1175,6 +1258,10 @@ class InfiniteTerrainStreamer:
                 wsum[dy0:dy1, dx0:dx1] += ww
         return (acc / np.maximum(wsum, 1e-8)).astype(np.float32)
 
+    # The two methods below tile from the corner of the array they are given and pad its edge by repetition, so
+    # border tiles see no real halo and the result moves with the array's origin. They do not meet the recipe's
+    # input contract (docs/atlas_contract.md, step 1.2). They stay only because physics/glacial_fjord.py (panel 4A,
+    # not yet reached) calls them. The canyon panel uses set_refined and the ordinary tile path instead.
     # ---- Physics-Coupled Full-Signal Cascade Upsampling (`02_replacements.md` §1) ----
 
     def upsample_parent_75(
