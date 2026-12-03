@@ -5,6 +5,7 @@
     python stage_f/atlas_pilgrim.py near    [--out-dir build/atlas/m2/near]
     python stage_f/atlas_pilgrim.py water   [--out-dir build/atlas/m2/water]
     python stage_f/atlas_pilgrim.py karst   [--out-dir build/atlas/m2/karst]
+    python stage_f/atlas_pilgrim.py parent30 [--out-dir build/atlas/m2/parent30]
 
 `places`: for every folder of build/test_3dep_1m/, where the centre of its lidar tile lies in Pilgrim's world. The world's
 table of real places (world-r77-real/real30.npy, written by Pilgrim's world_real_cells.py) gives each 7.68 km cell the
@@ -36,6 +37,11 @@ ground does, and how much of each ground is closed hollow.
 `karst`: no lidar karst on this disk is land in the world (Puerto Rico's is under the world's sea). So the game's ground
 at the karst place Pilgrim's caves page names (its checked cave mouth, x 8,959,226 z -3,822,716) is drawn beside
 Puerto Rico's lidar at the same cell and extent: a comparison of the kind of ground, NOT of one place.
+
+`parent30`: the same 7.5 m and 1.875 m calls as `near`, on the same windows, but with the real 30 m ground of the place
+(Copernicus GLO-30 from Pilgrim's build/sources-1920/earth30, plus the piece's lift) as the 30 m parent in place of the
+game's learnt 30 m level. It asks how much of the gap `near` found comes from the 30 m level. The game does not show
+this ground today.
 """
 
 from __future__ import annotations
@@ -708,16 +714,100 @@ def karst(out_dir: Path) -> dict:
     return res
 
 
+EARTH30 = Path("/Users/krisalberic/Code/Pilgrim/build/sources-1920/earth30")
+
+
+def copernicus(la: np.ndarray, lo: np.ndarray) -> np.ndarray:
+    """Copernicus GLO-30 heights (metres) read at (lat, lon), bilinear, from Pilgrim's tiles."""
+    import rasterio
+    from scipy import ndimage
+    out = np.full(la.shape, np.nan)
+    for a in range(int(np.floor(la.min())), int(np.floor(la.max())) + 1):
+        for b in range(int(np.floor(lo.min())), int(np.floor(lo.max())) + 1):
+            f = EARTH30 / f"Copernicus_DSM_COG_10_{'N' if a >= 0 else 'S'}{abs(a):02d}_00_{'W' if b < 0 else 'E'}{abs(b):03d}_00_DEM.tif"
+            with rasterio.open(f) as d:
+                arr = d.read(1).astype(np.float64) * float(d.scales[0] or 1.0) + float(d.offsets[0] or 0.0)
+                col, row = ~d.transform * (lo.ravel(), la.ravel())
+            v = ndimage.map_coordinates(arr, [row - 0.5, col - 0.5], order=1, mode="nearest").reshape(la.shape)
+            m = (np.floor(la) == a) & (np.floor(lo) == b)
+            out[m] = v[m]
+    return out
+
+
+def parent30(out_dir: Path) -> dict:
+    from PIL import Image, ImageDraw
+    t, origin = world_table()
+    P = json.loads((ROOT / "build" / "atlas" / "m2" / "places.json").read_text())
+    near_dir = ROOT / "build" / "atlas" / "m2" / "near"
+    NR = json.loads((near_dir / "near.json").read_text())
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pil = Path("/Users/krisalberic/Code/Pilgrim/build/tdrt")
+    rt = Runtime()
+    res = {}
+    S = 512
+    for name, rec in NR.items():
+        if not isinstance(rec, dict) or "window_corner_world_m" not in rec or "skipped" in rec.get("7.5", {}):
+            continue
+        wx0, wz0 = rec["window_corner_world_m"]
+        N7, MC = 640, 16
+        ex0, ez0 = wx0 - 480.0, wz0 - 480.0
+        gx0, gz0 = ex0 - MC * 30.0, ez0 - MC * 30.0
+        M30 = N7 // 4 + 2 * MC
+        X, Z = np.meshgrid(gx0 + (np.arange(M30) + 0.5) * 30.0, gz0 + (np.arange(M30) + 0.5) * 30.0)
+        la, lo = latlon(t, origin, X, Z)
+        g30 = copernicus(la, lo) + P[name]["lift_m"]
+        lab7, clim, _told = place_inputs(ex0 + 0.5 * N7 * 7.5, ez0 + 0.5 * N7 * 7.5, pil / "lv75-v2-karst-models" / "level.json")
+        seen7, det7, _s = rt.wall(g30, MC * 4, N7, int(round(ez0 / 7.5)), int(round(ex0 / 7.5)), GAME_SEED ^ SEED_WALL,
+                                  lab7 if lab7.any() else None, clim)
+        g7 = seen7 + det7
+        N2, M2 = 1152, 320
+        c0 = (N7 - M2) // 2
+        mx0, mz0 = ex0 + c0 * 7.5 + 16 * 7.5, ez0 + c0 * 7.5 + 16 * 7.5
+        labw, _c, _t = place_inputs(mx0 + 0.5 * N2 * 1.875, mz0 + 0.5 * N2 * 1.875, pil / "lv-walk-v2-models" / "level.json")
+        seen2, det2, _s = rt.walk(g7[c0:c0 + M2, c0:c0 + M2], 64, N2, 1.875, int(round(mz0 / 1.875)), int(round(mx0 / 1.875)),
+                                  GAME_SEED ^ SEED_FINE, labw if labw.any() else None, clim)
+        q = (N2 - 1024) // 2
+        new = {"7.5": g7[64:576, 64:576], "1.875": (seen2 + det2)[q:q + 1024, q:q + 1024]}
+        par = {"7.5": seen7[64:576, 64:576], "1.875": seen2[q:q + 1024, q:q + 1024]}
+        r = {}
+        for key, cell in (("7.5", 7.5), ("1.875", 1.875)):
+            real, game = np.load(near_dir / name / f"real_{key}.npy").astype(np.float64), np.load(near_dir / name / f"game_{key}.npy").astype(np.float64)
+            dz = lambda a: float(np.sqrt(np.mean(((a - a.mean()) - (real - real.mean())) ** 2)))
+            r[key] = {"real": near_measures(real, cell), "game_as_drawn": near_measures(game, cell),
+                      "on_real_30m": near_measures(new[key], cell), "real_30m_parent_alone": near_measures(par[key], cell),
+                      "height_diff_rms_m": {"game_as_drawn": round(dz(game), 1), "on_real_30m": round(dz(new[key]), 1)}}
+            np.save(out_dir / f"{name}_{key}.npy", new[key].astype(np.float32))
+            m = 0 if key == "7.5" else 256
+            tiles = [("REAL lidar", real), ("GAME as drawn today", game), ("GAME's models on real 30 m ground", new[key])]
+            sheet = Image.new("RGB", (3 * S + 40, S + 50), (24, 24, 24))
+            dr = ImageDraw.Draw(sheet)
+            for i, (lab, a) in enumerate(tiles):
+                sheet.paste(Image.fromarray(hillshade(a[m:m + 512, m:m + 512], cell)), (10 + i * (S + 10), 40))
+                dr.text((14 + i * (S + 10), 22), f"{name}  {lab}, {key} m, {512 * cell / 1000:.2f} km, 1 px = 1 cell", fill=(235, 235, 235))
+            sheet.save(out_dir / f"parent30_{name}_{key}.jpg", quality=90)
+        res[name] = r
+    (out_dir / "parent30.json").write_text(json.dumps(res, indent=1))
+    print("| place | level | over 30 deg: lidar / game today / on real 30 m (%) | over 45 deg (%) | over 60 deg (%) | relief under 8 cells RMS (m) | height difference from lidar RMS: today / on real 30 m (m) |")
+    print("|---|---|---|---|---|---|---|")
+    for name, r in res.items():
+        for key in ("7.5", "1.875"):
+            a, b, c = r[key]["real"], r[key]["game_as_drawn"], r[key]["on_real_30m"]
+            f = lambda k: f"{a[k]} / {b[k]} / {c[k]}"
+            h = r[key]["height_diff_rms_m"]
+            print(f"| {name} | {key} m | {f('pct_over_30deg')} | {f('pct_over_45deg')} | {f('pct_over_60deg')} | {f('rms_under_8_cells_m')} | {h['game_as_drawn']} / {h['on_real_30m']} |")
+    return res
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["places", "level30", "near", "water", "karst"])
+    ap.add_argument("what", choices=["places", "level30", "near", "water", "karst", "parent30"])
     ap.add_argument("--out")
     ap.add_argument("--out-dir")
     args = ap.parse_args()
     if args.what == "places":
         places(Path(args.out) if args.out else ROOT / "build" / "atlas" / "m2" / "places.json")
-    elif args.what in ("near", "water", "karst"):
-        {"near": near, "water": water, "karst": karst}[args.what](
+    elif args.what in ("near", "water", "karst", "parent30"):
+        {"near": near, "water": water, "karst": karst, "parent30": parent30}[args.what](
             Path(args.out_dir) if args.out_dir else ROOT / "build" / "atlas" / "m2" / args.what)
     else:
         level30(Path(args.out_dir) if args.out_dir else ROOT / "build" / "atlas" / "m2" / "level30")
