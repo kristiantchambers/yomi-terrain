@@ -817,8 +817,8 @@ COP240 = Path("/Users/krisalberic/Code/Pilgrim/build/td-train/cop240_global.tif"
 
 
 def chain240(out_dir: Path) -> dict:
-    """The stack as designed, with this repository's v5 exports: the world's real 240 m ground is the only real input,
-    the 30 m model draws 30 m from it, the 7.5 m and walking models draw the rest. Beside it: the same finer models fed
+    """The stack as designed: the world's real 240 m ground is the only real input, the 30 m model draws 30 m from it
+    (the streamer's default 30 m export, which is the v2-karst student, not v5), the 7.5 m and walking models draw the rest. Beside it: the same finer models fed
     Copernicus 30 m (from `bakeoff`), the game as drawn today (from `near`), and lidar. The 240 m ground is read here
     from the file the world's 240 m store was baked from, bilinear at cell centres (the bake averages 16 points a
     cell), with the piece's lift."""
@@ -865,7 +865,7 @@ def chain240(out_dir: Path) -> dict:
             la3, lo3 = latlon(t, origin, X3, Z3)
             b4 = lambda a: a.reshape(128, 4, 128, 4).mean(axis=(1, 3))
             at30 = {"lidar": b4(real7), "copernicus_30m": copernicus(la3, lo3) + P[name]["lift_m"],
-                    "v5_30m_model_from_240m": tile30[64:192, 64:192], "game_today": b4(np.load(near_dir / name / "game_7.5.npy").astype(np.float64))}
+                    "v2_karst_30m_model_from_240m": tile30[64:192, 64:192], "game_today": b4(np.load(near_dir / name / "game_7.5.npy").astype(np.float64))}
             dif = lambda a, b: round(float(((a - a.mean()) - (b - b.mean())).std()), 1)
             r = {"family_told": fam, "30": {k: {**near_measures(v, 30.0), "height_diff_rms_m": dif(v, at30["lidar"]),
                                                 "mean_minus_lidar_m": round(float(v.mean() - at30["lidar"].mean()), 1)} for k, v in at30.items()}}
@@ -883,7 +883,7 @@ def chain240(out_dir: Path) -> dict:
                 m = 0 if key == "7.5" else 256
                 sheet = Image.new("RGB", (2 * S + 30, 2 * (S + 30) + 20), (24, 24, 24))
                 dr = ImageDraw.Draw(sheet)
-                tiles = (("REAL lidar", real), ("v5: real 240 m -> 30 m model -> finer models", mine),
+                tiles = (("REAL lidar", real), ("real 240 m -> v2-karst 30 m model -> v5 finer models", mine),
                          ("v5 finer models on Copernicus 30 m", arms[1][1]), ("GAME as drawn today (v2 from 240 m)", arms[2][1]))
                 for i, (lab, a) in enumerate(tiles):
                     x, y = 10 + (i % 2) * (S + 10), 30 + (i // 2) * (S + 30)
@@ -893,12 +893,12 @@ def chain240(out_dir: Path) -> dict:
             res[name] = r
             (out_dir / "chain240.json").write_text(json.dumps(res, indent=1))
             print(name, "done", flush=True)
-    print("| place | at 30 m, over 30 deg: lidar / Copernicus / v5 30 m from 240 m / game (%) | height diff from lidar RMS: Copernicus / v5 from 240 / game (m) |")
+    print("| place | at 30 m, over 30 deg: lidar / Copernicus / v2-karst 30 m from 240 m / game (%) | height diff from lidar RMS: Copernicus / v2-karst from 240 / game (m) |")
     print("|---|---|---|")
     for name, r in res.items():
         a = r["30"]
-        print(f"| {name} | {a['lidar']['pct_over_30deg']} / {a['copernicus_30m']['pct_over_30deg']} / {a['v5_30m_model_from_240m']['pct_over_30deg']} / {a['game_today']['pct_over_30deg']} | "
-              f"{a['copernicus_30m']['height_diff_rms_m']} / {a['v5_30m_model_from_240m']['height_diff_rms_m']} / {a['game_today']['height_diff_rms_m']} |")
+        print(f"| {name} | {a['lidar']['pct_over_30deg']} / {a['copernicus_30m']['pct_over_30deg']} / {a['v2_karst_30m_model_from_240m']['pct_over_30deg']} / {a['game_today']['pct_over_30deg']} | "
+              f"{a['copernicus_30m']['height_diff_rms_m']} / {a['v2_karst_30m_model_from_240m']['height_diff_rms_m']} / {a['game_today']['height_diff_rms_m']} |")
     print("| place | level | over 30 deg: lidar / v5 from 240 m / v5 on Copernicus 30 / game (%) | over 45 deg (%) | over 60 deg (%) | relief under 8 cells RMS (m) | height diff from lidar RMS (m) | fine relief corr with lidar |")
     print("|---|---|---|---|---|---|---|---|")
     for name, r in res.items():
