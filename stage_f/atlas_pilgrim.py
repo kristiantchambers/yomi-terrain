@@ -6,6 +6,7 @@
     python stage_f/atlas_pilgrim.py water   [--out-dir build/atlas/m2/water]
     python stage_f/atlas_pilgrim.py karst   [--out-dir build/atlas/m2/karst]
     python stage_f/atlas_pilgrim.py parent30 [--out-dir build/atlas/m2/parent30]
+    python stage_f/atlas_pilgrim.py bakeoff  [--out-dir build/atlas/m2/bakeoff]
 
 `places`: for every folder of build/test_3dep_1m/, where the centre of its lidar tile lies in Pilgrim's world. The world's
 table of real places (world-r77-real/real30.npy, written by Pilgrim's world_real_cells.py) gives each 7.68 km cell the
@@ -42,6 +43,11 @@ Puerto Rico's lidar at the same cell and extent: a comparison of the kind of gro
 (Copernicus GLO-30 from Pilgrim's build/sources-1920/earth30, plus the piece's lift) as the 30 m parent in place of the
 game's learnt 30 m level. It asks how much of the gap `near` found comes from the 30 m level. The game does not show
 this ground today.
+
+`bakeoff`: two sets of exported models on the same real 30 m ground at the same windows, each through its own runtime:
+Pilgrim's (lv75-v2-karst, lv-walk-v2, through Pilgrim's library) and this repository's newer exports
+(lv75_v5_pure_s1_dyn, lv_walk_v5_s1_dyn, through this repository's streamer, as stage_f/atlas_exam.py draws a window).
+Both are told one landform family per place, fixed in TRUE_FAMILY below before the run.
 """
 
 from __future__ import annotations
@@ -53,7 +59,9 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-WORLD = Path("/Users/krisalberic/Code/Pilgrim/build/terrain-diffusion/world-r77-real")
+# This repository's own copy of Pilgrim's canonical world, taken on 3 Dec 2026 (Pilgrim at bbd7ff8ec) with
+# `cp -cRL ~/Code/Pilgrim/build/terrain-diffusion/world-r77-real build/world/`. The upgraded world is built from it here.
+WORLD = ROOT / "build" / "world" / "world-r77-real"
 LIDAR_1M = ROOT / "build" / "test_3dep_1m"
 CELL_M = 7680.0
 WINDOW_M = 3840.0
@@ -798,16 +806,101 @@ def parent30(out_dir: Path) -> dict:
     return res
 
 
+# The family told to both model sets at each place: my reading of the real place's kind, written before the run.
+TRUE_FAMILY = {"arches": "canyon", "dead_horse_point": "canyon", "crater_lake": "volcanic_highlands",
+               "death_valley": "basin_and_range", "great_sand_dunes": "basin_and_range",
+               "devils_postpile": "glacial", "yosemite": "glacial"}
+
+
+def bakeoff(out_dir: Path) -> dict:
+    import sys
+    from PIL import Image, ImageDraw
+    from scipy import ndimage
+    sys.path.insert(0, str(ROOT))
+    from stage_f import atlas_exam as AE
+    t, origin = world_table()
+    P = json.loads((ROOT / "build" / "atlas" / "m2" / "places.json").read_text())
+    near_dir = ROOT / "build" / "atlas" / "m2" / "near"
+    NR = json.loads((near_dir / "near.json").read_text())
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pil = Path("/Users/krisalberic/Code/Pilgrim/build/tdrt")
+    rt = Runtime()
+    fam7 = json.loads((pil / "lv75-v2-karst-models" / "level.json").read_text())["families"]
+    famw = json.loads((pil / "lv-walk-v2-models" / "level.json").read_text())["families"]
+    res, S = {}, 512
+    for name, rec in NR.items():
+        if not isinstance(rec, dict) or "window_corner_world_m" not in rec or "skipped" in rec.get("7.5", {}):
+            continue
+        wx0, wz0 = rec["window_corner_world_m"]
+        N7, MC = 640, 16
+        ex0, ez0 = wx0 - 480.0, wz0 - 480.0
+        gx0, gz0 = ex0 - MC * 30.0, ez0 - MC * 30.0
+        M30 = N7 // 4 + 2 * MC
+        X, Z = np.meshgrid(gx0 + (np.arange(M30) + 0.5) * 30.0, gz0 + (np.arange(M30) + 0.5) * 30.0)
+        la, lo = latlon(t, origin, X, Z)
+        g30 = copernicus(la, lo) + P[name]["lift_m"]
+        fam = TRUE_FAMILY[name]
+        # Pilgrim's v2 models through Pilgrim's library, told the one family
+        lab7 = np.zeros(len(fam7), np.float32); lab7[fam7.index(fam)] = 1.0
+        labw = np.zeros(len(famw), np.float32); labw[famw.index(fam)] = 1.0
+        _l, clim, _t = place_inputs(ex0 + 0.5 * N7 * 7.5, ez0 + 0.5 * N7 * 7.5, pil / "lv75-v2-karst-models" / "level.json")
+        seen7, det7, _s = rt.wall(g30, MC * 4, N7, int(round(ez0 / 7.5)), int(round(ex0 / 7.5)), GAME_SEED ^ SEED_WALL, lab7, clim)
+        g7 = seen7 + det7
+        N2, M2 = 1152, 320
+        c0 = (N7 - M2) // 2
+        mx0, mz0 = ex0 + c0 * 7.5 + 16 * 7.5, ez0 + c0 * 7.5 + 16 * 7.5
+        seen2, det2, _s = rt.walk(g7[c0:c0 + M2, c0:c0 + M2], 64, N2, 1.875, int(round(mz0 / 1.875)), int(round(mx0 / 1.875)),
+                                  GAME_SEED ^ SEED_FINE, labw, clim)
+        q = (N2 - 1024) // 2
+        v2 = {"7.5": g7[64:576, 64:576], "1.875": (seen2 + det2)[q:q + 1024, q:q + 1024]}
+        # this repository's v5 exports through its own streamer, same 30 m ground, same family
+        real7 = np.load(near_dir / name / "real_7.5.npy").astype(np.float64)
+        win = {"g30": g30, "real": real7, "family": fam}
+        h7, s7 = AE.draw(win, "dropped")
+        h2, _ = AE.draw(win, "dropped", walk_cells=1024)
+        v5 = {"7.5": h7, "1.875": h2}
+        r = {"family_told": fam}
+        for key, cell in (("7.5", 7.5), ("1.875", 1.875)):
+            real = np.load(near_dir / name / f"real_{key}.npy").astype(np.float64)
+            hp = lambda a: (a - ndimage.gaussian_filter(a, 8.0))[16:-16, 16:-16].ravel()
+            row = {"real": near_measures(real, cell)}
+            for tag, a in (("v2_pilgrim", v2[key]), ("v5_ours", v5[key])):
+                row[tag] = {**near_measures(a, cell),
+                            "height_diff_rms_m": round(float(((a - a.mean()) - (real - real.mean())).std()), 1),
+                            "corr_fine_relief": round(float(np.corrcoef(hp(real), hp(a))[0, 1]), 3)}
+                np.save(out_dir / f"{name}_{tag}_{key}.npy", a.astype(np.float32))
+            r[key] = row
+            m = 0 if key == "7.5" else 256
+            sheet = Image.new("RGB", (3 * S + 40, S + 50), (24, 24, 24))
+            dr = ImageDraw.Draw(sheet)
+            for i, (lab, a) in enumerate((("REAL lidar", real), ("Pilgrim's v2 models on real 30 m", v2[key]), ("our v5 exports on real 30 m", v5[key]))):
+                sheet.paste(Image.fromarray(hillshade(a[m:m + 512, m:m + 512], cell)), (10 + i * (S + 10), 40))
+                dr.text((14 + i * (S + 10), 22), f"{name}  {lab}, {key} m, {512 * cell / 1000:.2f} km, 1 px = 1 cell", fill=(235, 235, 235))
+            sheet.save(out_dir / f"bakeoff_{name}_{key}.jpg", quality=90)
+        res[name] = r
+        (out_dir / "bakeoff.json").write_text(json.dumps(res, indent=1))
+        print(name, "done", flush=True)
+    print("| place (family told) | level | over 30 deg: lidar / v2 / v5 (%) | over 45 deg (%) | over 60 deg (%) | relief under 8 cells RMS (m) | height diff from lidar RMS v2 / v5 (m) | fine relief correlation with lidar v2 / v5 |")
+    print("|---|---|---|---|---|---|---|---|")
+    for name, r in res.items():
+        for key in ("7.5", "1.875"):
+            a, b, c = r[key]["real"], r[key]["v2_pilgrim"], r[key]["v5_ours"]
+            f = lambda k: f"{a[k]} / {b[k]} / {c[k]}"
+            print(f"| {name} ({r['family_told']}) | {key} m | {f('pct_over_30deg')} | {f('pct_over_45deg')} | {f('pct_over_60deg')} | {f('rms_under_8_cells_m')} | "
+                  f"{b['height_diff_rms_m']} / {c['height_diff_rms_m']} | {b['corr_fine_relief']} / {c['corr_fine_relief']} |")
+    return res
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["places", "level30", "near", "water", "karst", "parent30"])
+    ap.add_argument("what", choices=["places", "level30", "near", "water", "karst", "parent30", "bakeoff"])
     ap.add_argument("--out")
     ap.add_argument("--out-dir")
     args = ap.parse_args()
     if args.what == "places":
         places(Path(args.out) if args.out else ROOT / "build" / "atlas" / "m2" / "places.json")
-    elif args.what in ("near", "water", "karst", "parent30"):
-        {"near": near, "water": water, "karst": karst, "parent30": parent30}[args.what](
+    elif args.what in ("near", "water", "karst", "parent30", "bakeoff"):
+        {"near": near, "water": water, "karst": karst, "parent30": parent30, "bakeoff": bakeoff}[args.what](
             Path(args.out_dir) if args.out_dir else ROOT / "build" / "atlas" / "m2" / args.what)
     else:
         level30(Path(args.out_dir) if args.out_dir else ROOT / "build" / "atlas" / "m2" / "level30")
