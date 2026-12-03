@@ -147,21 +147,6 @@ void yomi_wos_solve_volume(
     const double* params_7, uint64_t seed
 );
 
-// ---- Unified Stratigraphic Column + Cliff-and-Bench Evolution (Howard-Selby / Roering / Glade / Yuan 2019) ----
-// `units_flat`: [n_units * 9] -> (z_bot_m, z_top_m, log10_k, is_cliff, w0_m_yr, joint_spacing_m, parting_m, solubility, boulder_frac)
-// `params_23`: (steps, dt_yr, m_area, g_dep, k_sed_mult, h_star_m, w_boulder_rate, d_creep, sc_debris, sc_boulder,
-//               undercut_thresh_m, debris_buttress_m, cliff_retreat_k, joint_erode_boost, sea_level,
-//               dip_x, dip_y, fold_amp_m, fold_wl_m, fold_az_rad, joint_az_rad, creep_substeps, fix_border)
-void yomi_cliff_bench_run(
-    double* h_bed, double* h_deb, double* h_blk,
-    const double* uplift_opt, const double* inflow_area_opt, const double* precip_opt,
-    double* area_out, double* unit_id_out,
-    int H, int W,
-    double ox_m, double oy_m, double dx_m,
-    const double* units_flat, int n_units,
-    const double* params_23,
-    uint64_t seed
-);
 
 #ifdef __cplusplus
 }
