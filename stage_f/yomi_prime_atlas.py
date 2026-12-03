@@ -26,7 +26,6 @@ from physics.basalt_columns import build_columnar_basalt_cliff_mesh
 from physics.fan_delta import build_coupled_fan_delta
 from physics.glacial_fjord import refine_fjord_full_stack
 from physics.ksh_dunes import KSHDuneConfig, run_ksh_dunes
-from physics.nested_state import refine_canyon_nested
 from stage_f import pure_renderer as PR
 from stage_f.atlas_frame import PINS, RESOLUTION
 from stage_f.atlas_sheet import render_world_views
@@ -105,41 +104,14 @@ def _render_plate_1(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     )
 
 
-def _render_plate_2(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: dict, utah_nests: dict) -> None:
-    print("=== [yomi_prime plate 2/6] canyon pin: handover nested refinement; alcove not built ===", flush=True)
+def _render_plate_2(out_dir: Path, copy_to_brain: bool) -> None:
+    """Both halves are placeholders. The canyon rim is rebuilt from world state by milestone M1 of the contract."""
+    print("=== [yomi_prime plate 2/6] canyon pin: rim and alcove not built ===", flush=True)
     p2_dir = out_dir / "pin2_utah"
     p2_dir.mkdir(parents=True, exist_ok=True)
-    st30, st75, st18, st05 = utah_nests[30.0], utah_nests[7.5], utah_nests[1.875], utah_nests[0.46875]
-    H240_u, ox240_u, oy240_u = uw.query_centered(240.0, PIN_UTAH[0], PIN_UTAH[1], 256, 256)
-    H240_u = H240_u.astype(np.float64)
-    rings_2a = _build_full_rings(
-        (st05.h_total, st05.ox_m, st05.oy_m),
-        (st18.h_total, st18.ox_m, st18.oy_m),
-        (st75.h_total, st75.ox_m, st75.oy_m),
-        (st30.h_total, st30.ox_m, st30.oy_m),
-        H240_u, ox240_u, oy240_u,
-    )
-    z_rim_u, z_fl_u = float(np.percentile(st75.h_total, 82)), float(np.percentile(st75.h_total, 10))
-    xs75 = st75.ox_m + (np.arange(st75.h_total.shape[1]) + 0.5) * 7.5
-    ys75 = st75.oy_m + (np.arange(st75.h_total.shape[0]) + 0.5) * 7.5
-    XX75, YY75 = np.meshgrid(xs75, ys75)
-    west_cyn = (XX75 < PIN_UTAH[0] - 800.0) & (XX75 > PIN_UTAH[0] - 2400.0) & (np.abs(YY75 - PIN_UTAH[1]) < 1600.0)
-    if west_cyn.any():
-        ri_lo, ci_lo = np.unravel_index(int(np.argmin(np.where(west_cyn, st75.h_total, 1e9))), st75.h_total.shape)
-        cam_x, cam_y = float(xs75[ci_lo]), float(ys75[ri_lo])
-    else:
-        cam_x, cam_y = PIN_UTAH[0] - 1800.0, PIN_UTAH[1] + 600.0
-    p2_left = p2_dir / "p2_a_utah_canyon.png"
-    job2a = PR.build_clipmap_job(
-        rings_2a, p2_left, p2_dir / "work_2a",
-        cam_loc=[cam_x, cam_y, z_rim_u + 125.0],
-        look_at=[PIN_UTAH[0] + 600.0, PIN_UTAH[1] - 350.0, z_fl_u + 0.48 * (z_rim_u - z_fl_u)],
-        lens_mm=28.0, samples=56, sun_az_deg=215.0, sun_el_deg=25.0, sun_energy=4.2, gi_strength=0.56, exposure=-0.75,
-    )
-    PR.render_job_sequential(job2a, p2_dir / "work_2a" / "job.json")
     compose_2panel_plate(
         f"Yomi Prime pin 2, canyon rim ({PIN_UTAH[0]/1000:.1f} km, {PIN_UTAH[1]/1000:.1f} km)",
-        "A. Canyon rim: nested refinement as found at the handover", p2_left,
+        "A. Canyon rim: not built", _not_built_panel(p2_dir / "p2_a_not_built.png"),
         "B. Alcove: not built", _not_built_panel(p2_dir / "p2_b_not_built.png"),
         out_dir / "yomi_prime_2_utah_canyon.png", copy_to_brain=copy_to_brain,
     )
@@ -413,9 +385,7 @@ def build_yomi_prime_atlas(
             att_u = uw.attach_volumetric_features(PIN_UTAH[0], PIN_UTAH[1], span_m=1920.0, dx_m=7.5, max_alcoves=4, seed=505)
             report["pin2_utah"] = att_u.summary()
             if 2 in plates:
-                utah_nests = refine_canyon_nested(uw, PIN_UTAH[0], PIN_UTAH[1], seed=seed, cam_near_xy=(PIN_UTAH[0] - 1250.0, PIN_UTAH[1] + 220.0))
-                _render_plate_2(uw, out_dir, seed, copy_to_brain, report, utah_nests)
-                gc.collect()
+                _render_plate_2(out_dir, copy_to_brain)
         if 3 in plates or 0 in plates:
             _render_plate_3(uw, out_dir, seed, copy_to_brain, report, do_render=(3 in plates))
             gc.collect()
