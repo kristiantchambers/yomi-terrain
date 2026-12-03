@@ -1,0 +1,745 @@
+{
+ "az-x37y400-mixed": {
+  "land": "plateau south of the Grand Canyon",
+  "cells": 200,
+  "real": {
+   "relief_m": 42.299999999999955,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0
+  },
+  "dropped": {
+   "relief_m": 42.8377685546875,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0,
+   "seconds": 1.99,
+   "alarms": [],
+   "told_vs_drawn_corr": null
+  },
+  "truth": {
+   "relief_m": 42.8792724609375,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": null
+  }
+ },
+ "az-x37y400-typical": {
+  "land": "plateau south of the Grand Canyon",
+  "cells": 200,
+  "real": {
+   "relief_m": 34.47999999999979,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0
+  },
+  "dropped": {
+   "relief_m": 34.16796875,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": null
+  },
+  "truth": {
+   "relief_m": 34.16552734375,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": null
+  }
+ },
+ "az-x37y402-mixed": {
+  "land": "Grand Canyon rim country",
+  "cells": 200,
+  "real": {
+   "relief_m": 893.0600000000002,
+   "area_pct_over_45": 15.800708038317367,
+   "area_pct_over_50": 12.486984589754268,
+   "area_pct_over_60": 7.988858808829654,
+   "cliff_line_km_per_km2": 5.94,
+   "cliff_piece_height_m_area_median": 131.72000000000003,
+   "cliff_piece_height_m_area_p90": 247.15999999999985,
+   "max_steep_share": 0.8578947368421053,
+   "separate_steep_height_bands": 4
+  },
+  "dropped": {
+   "relief_m": 853.5286865234375,
+   "area_pct_over_45": 18.570387338608914,
+   "area_pct_over_50": 15.13692211578509,
+   "area_pct_over_60": 9.81622240733028,
+   "cliff_line_km_per_km2": 6.126666666666667,
+   "cliff_piece_height_m_area_median": 184.6510009765625,
+   "cliff_piece_height_m_area_p90": 285.840087890625,
+   "max_steep_share": 0.8343558282208589,
+   "separate_steep_height_bands": 4,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.6663348646155552
+  },
+  "truth": {
+   "relief_m": 860.9656982421875,
+   "area_pct_over_45": 18.153894210745523,
+   "area_pct_over_50": 14.902644731361933,
+   "area_pct_over_60": 9.725114535610162,
+   "cliff_line_km_per_km2": 5.94,
+   "cliff_piece_height_m_area_median": 187.878662109375,
+   "cliff_piece_height_m_area_p90": 295.09716796875,
+   "max_steep_share": 0.87248322147651,
+   "separate_steep_height_bands": 4,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.6493308645657451
+  }
+ },
+ "az-x37y402-rim": {
+  "land": "Grand Canyon rim country",
+  "cells": 200,
+  "real": {
+   "relief_m": 703.5800000000002,
+   "area_pct_over_45": 7.68429820907955,
+   "area_pct_over_50": 5.711162015826739,
+   "area_pct_over_60": 2.860787172011662,
+   "cliff_line_km_per_km2": 2.711666666666667,
+   "cliff_piece_height_m_area_median": 89.44000000000005,
+   "cliff_piece_height_m_area_p90": 151.07999999999993,
+   "max_steep_share": 0.6460176991150443,
+   "separate_steep_height_bands": 4
+  },
+  "dropped": {
+   "relief_m": 676.3963623046875,
+   "area_pct_over_45": 7.697313619325281,
+   "area_pct_over_50": 5.390982923781758,
+   "area_pct_over_60": 2.8347563515201997,
+   "cliff_line_km_per_km2": 2.48,
+   "cliff_piece_height_m_area_median": 78.24853515625,
+   "cliff_piece_height_m_area_p90": 142.79296875,
+   "max_steep_share": 0.6015037593984962,
+   "separate_steep_height_bands": 4,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.7508319648846009
+  },
+  "truth": {
+   "relief_m": 679.8258056640625,
+   "area_pct_over_45": 7.65045814244065,
+   "area_pct_over_50": 5.3233027905039565,
+   "area_pct_over_60": 2.712411495210329,
+   "cliff_line_km_per_km2": 2.41,
+   "cliff_piece_height_m_area_median": 77.2060546875,
+   "cliff_piece_height_m_area_p90": 155.8092041015625,
+   "max_steep_share": 0.7125,
+   "separate_steep_height_bands": 3,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.782119661620765
+  }
+ },
+ "az-x37y402-typical": {
+  "land": "Grand Canyon rim country",
+  "cells": 200,
+  "real": {
+   "relief_m": 376.10000000000014,
+   "area_pct_over_45": 1.0099958350687213,
+   "area_pct_over_50": 0.6768013327780092,
+   "area_pct_over_60": 0.33319450229071224,
+   "cliff_line_km_per_km2": 0.2916666666666667,
+   "cliff_piece_height_m_area_median": 79.53999999999974,
+   "cliff_piece_height_m_area_p90": 79.53999999999974,
+   "max_steep_share": 0.3220338983050847,
+   "separate_steep_height_bands": 1
+  },
+  "dropped": {
+   "relief_m": 370.5140380859375,
+   "area_pct_over_45": 1.2963348604748022,
+   "area_pct_over_50": 0.6794044148271554,
+   "area_pct_over_60": 0.3253852561432736,
+   "cliff_line_km_per_km2": 0.285,
+   "cliff_piece_height_m_area_median": 96.2359619140625,
+   "cliff_piece_height_m_area_p90": 96.2359619140625,
+   "max_steep_share": 0.2706766917293233,
+   "separate_steep_height_bands": 2,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.936206980866274
+  },
+  "truth": {
+   "relief_m": 370.4744873046875,
+   "area_pct_over_45": 0.9761557684298209,
+   "area_pct_over_50": 0.5518533944189921,
+   "area_pct_over_60": 0.29935443565181175,
+   "cliff_line_km_per_km2": 0.28,
+   "cliff_piece_height_m_area_median": 98.97314453125,
+   "cliff_piece_height_m_area_p90": 98.97314453125,
+   "max_steep_share": 0.38181818181818183,
+   "separate_steep_height_bands": 1,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.9368728132513597
+  }
+ },
+ "az-x37y403-mixed": {
+  "land": "Kaibab plateau",
+  "cells": 200,
+  "real": {
+   "relief_m": 433.75999999999976,
+   "area_pct_over_45": 6.239587671803416,
+   "area_pct_over_50": 3.8317367763431904,
+   "area_pct_over_60": 1.8872344856309868,
+   "cliff_line_km_per_km2": 1.8699999999999999,
+   "cliff_piece_height_m_area_median": 65.72000000000025,
+   "cliff_piece_height_m_area_p90": 68.05999999999995,
+   "max_steep_share": 0.5364077669902912,
+   "separate_steep_height_bands": 1
+  },
+  "dropped": {
+   "relief_m": 437.8984375,
+   "area_pct_over_45": 8.18408996251562,
+   "area_pct_over_50": 4.914618908788005,
+   "area_pct_over_60": 2.340170762182424,
+   "cliff_line_km_per_km2": 2.0066666666666664,
+   "cliff_piece_height_m_area_median": 76.87451171875,
+   "cliff_piece_height_m_area_p90": 92.6981201171875,
+   "max_steep_share": 0.6699266503667481,
+   "separate_steep_height_bands": 1,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.9871242052083765
+  },
+  "truth": {
+   "relief_m": 437.282958984375,
+   "area_pct_over_45": 7.866513952519784,
+   "area_pct_over_50": 4.870366513952519,
+   "area_pct_over_60": 2.4703248646397338,
+   "cliff_line_km_per_km2": 2.065,
+   "cliff_piece_height_m_area_median": 84.693115234375,
+   "cliff_piece_height_m_area_p90": 100.72802734375,
+   "max_steep_share": 0.727810650887574,
+   "separate_steep_height_bands": 1,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.9873474165133572
+  }
+ },
+ "az-x38y398-mixed": {
+  "land": "Coconino plateau",
+  "cells": 200,
+  "real": {
+   "relief_m": 73.69999999999982,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0
+  },
+  "dropped": {
+   "relief_m": 72.9600830078125,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": null
+  },
+  "truth": {
+   "relief_m": 73.013671875,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": null
+  }
+ },
+ "az-x38y398-typical": {
+  "land": "Coconino plateau",
+  "cells": 200,
+  "real": {
+   "relief_m": 63.51999999999998,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0
+  },
+  "dropped": {
+   "relief_m": 62.537841796875,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": null
+  },
+  "truth": {
+   "relief_m": 62.34033203125,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": null
+  }
+ },
+ "az-x42y401-mixed": {
+  "land": "Marble platform and its canyons",
+  "cells": 200,
+  "real": {
+   "relief_m": 979.26,
+   "area_pct_over_45": 33.821845064556435,
+   "area_pct_over_50": 27.73063306955435,
+   "area_pct_over_60": 17.812890462307372,
+   "cliff_line_km_per_km2": 11.433333333333334,
+   "cliff_piece_height_m_area_median": 348.60000000000014,
+   "cliff_piece_height_m_area_p90": 379.18000000000006,
+   "max_steep_share": 0.8096280087527352,
+   "separate_steep_height_bands": 6
+  },
+  "dropped": {
+   "relief_m": 962.0462036132812,
+   "area_pct_over_45": 36.51343190337359,
+   "area_pct_over_50": 28.816118284048315,
+   "area_pct_over_60": 17.005935027072052,
+   "cliff_line_km_per_km2": 10.175,
+   "cliff_piece_height_m_area_median": 261.5831298828125,
+   "cliff_piece_height_m_area_p90": 334.2906494140625,
+   "max_steep_share": 0.785063752276867,
+   "separate_steep_height_bands": 7,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.529287460598462
+  },
+  "truth": {
+   "relief_m": 957.625244140625,
+   "area_pct_over_45": 37.36724281549355,
+   "area_pct_over_50": 29.34714702207414,
+   "area_pct_over_60": 17.388588088296544,
+   "cliff_line_km_per_km2": 10.316666666666666,
+   "cliff_piece_height_m_area_median": 309.8818359375,
+   "cliff_piece_height_m_area_p90": 421.638427734375,
+   "max_steep_share": 0.7716390423572744,
+   "separate_steep_height_bands": 6,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.5767370013662453
+  }
+ },
+ "az-x42y401-typical": {
+  "land": "Marble platform and its canyons",
+  "cells": 200,
+  "real": {
+   "relief_m": 707.6400000000001,
+   "area_pct_over_45": 11.9533527696793,
+   "area_pct_over_50": 8.95460224906289,
+   "area_pct_over_60": 4.909412744689712,
+   "cliff_line_km_per_km2": 3.4733333333333336,
+   "cliff_piece_height_m_area_median": 227.65999999999985,
+   "cliff_piece_height_m_area_p90": 227.65999999999985,
+   "max_steep_share": 0.8970588235294118,
+   "separate_steep_height_bands": 3
+  },
+  "dropped": {
+   "relief_m": 709.5809326171875,
+   "area_pct_over_45": 16.240628904623076,
+   "area_pct_over_50": 10.774156601416077,
+   "area_pct_over_60": 5.19835485214494,
+   "cliff_line_km_per_km2": 3.4033333333333333,
+   "cliff_piece_height_m_area_median": 264.282958984375,
+   "cliff_piece_height_m_area_p90": 264.282958984375,
+   "max_steep_share": 0.5963855421686747,
+   "separate_steep_height_bands": 2,
+   "seconds": 0.45,
+   "alarms": [
+    "max_steep_share"
+   ],
+   "told_vs_drawn_corr": 0.931455097773276
+  },
+  "truth": {
+   "relief_m": 707.9361572265625,
+   "area_pct_over_45": 15.626301541024572,
+   "area_pct_over_50": 10.466992919616827,
+   "area_pct_over_60": 4.974489795918367,
+   "cliff_line_km_per_km2": 3.171666666666667,
+   "cliff_piece_height_m_area_median": 240.7484130859375,
+   "cliff_piece_height_m_area_p90": 262.1910400390625,
+   "max_steep_share": 0.6061538461538462,
+   "separate_steep_height_bands": 2,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.9453531734839529
+  }
+ },
+ "az-x45y409-mixed": {
+  "land": "Glen Canyon slickrock",
+  "cells": 200,
+  "real": {
+   "relief_m": 307.67999999999995,
+   "area_pct_over_45": 7.645251978342357,
+   "area_pct_over_50": 6.794044148271554,
+   "area_pct_over_60": 4.896397334443982,
+   "cliff_line_km_per_km2": 2.7416666666666667,
+   "cliff_piece_height_m_area_median": 194.74000000000012,
+   "cliff_piece_height_m_area_p90": 210.27999999999997,
+   "max_steep_share": 1.0,
+   "separate_steep_height_bands": 2
+  },
+  "dropped": {
+   "relief_m": 260.44451904296875,
+   "area_pct_over_45": 5.19835485214494,
+   "area_pct_over_50": 4.39920866305706,
+   "area_pct_over_60": 2.709808413161183,
+   "cliff_line_km_per_km2": 2.163333333333333,
+   "cliff_piece_height_m_area_median": 108.690185546875,
+   "cliff_piece_height_m_area_p90": 145.4183349609375,
+   "max_steep_share": 0.6328502415458938,
+   "separate_steep_height_bands": 2,
+   "seconds": 0.45,
+   "alarms": [
+    "area_pct_over_60",
+    "max_steep_share"
+   ],
+   "told_vs_drawn_corr": 0.5593559773666079
+  },
+  "truth": {
+   "relief_m": 262.11663818359375,
+   "area_pct_over_45": 5.784048313202832,
+   "area_pct_over_50": 4.7948771345272805,
+   "area_pct_over_60": 2.8972303206997085,
+   "cliff_line_km_per_km2": 2.405,
+   "cliff_piece_height_m_area_median": 107.447998046875,
+   "cliff_piece_height_m_area_p90": 144.115234375,
+   "max_steep_share": 0.6031746031746031,
+   "separate_steep_height_bands": 2,
+   "seconds": 0.45,
+   "alarms": [
+    "area_pct_over_60",
+    "max_steep_share"
+   ],
+   "told_vs_drawn_corr": 0.490626602306912
+  }
+ },
+ "az-x45y409-typical": {
+  "land": "Glen Canyon slickrock",
+  "cells": 200,
+  "real": {
+   "relief_m": 130.76,
+   "area_pct_over_45": 0.8251770095793418,
+   "area_pct_over_50": 0.41389004581424405,
+   "area_pct_over_60": 0.0234277384423157,
+   "cliff_line_km_per_km2": 0.04666666666666666,
+   "cliff_piece_height_m_area_median": 8.559999999999945,
+   "cliff_piece_height_m_area_p90": 8.559999999999945,
+   "max_steep_share": 0.02420135527589545,
+   "separate_steep_height_bands": 0
+  },
+  "dropped": {
+   "relief_m": 130.16064453125,
+   "area_pct_over_45": 1.0099958350687213,
+   "area_pct_over_50": 0.6221366097459392,
+   "area_pct_over_60": 0.12755102040816327,
+   "cliff_line_km_per_km2": 0.16333333333333333,
+   "cliff_piece_height_m_area_median": 22.8258056640625,
+   "cliff_piece_height_m_area_p90": 30.6988525390625,
+   "max_steep_share": 0.03934669636228656,
+   "separate_steep_height_bands": 0,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.8862656402031183
+  },
+  "truth": {
+   "relief_m": 130.102783203125,
+   "area_pct_over_45": 0.9969804248229904,
+   "area_pct_over_50": 0.6013119533527697,
+   "area_pct_over_60": 0.11193252811328613,
+   "cliff_line_km_per_km2": 0.14333333333333334,
+   "cliff_piece_height_m_area_median": 22.34423828125,
+   "cliff_piece_height_m_area_p90": 30.1234130859375,
+   "max_steep_share": 0.039317507418397624,
+   "separate_steep_height_bands": 0,
+   "seconds": 0.46,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.8849100695592661
+  }
+ },
+ "ut-x49y419-mixed": {
+  "land": "Capitol Reef country",
+  "cells": 200,
+  "real": {
+   "relief_m": 261.05999999999995,
+   "area_pct_over_45": 1.7180341524364848,
+   "area_pct_over_50": 0.9813619325281133,
+   "area_pct_over_60": 0.27592669720949603,
+   "cliff_line_km_per_km2": 0.405,
+   "cliff_piece_height_m_area_median": 38.63999999999987,
+   "cliff_piece_height_m_area_p90": 41.679999999999836,
+   "max_steep_share": 0.10955710955710955,
+   "separate_steep_height_bands": 0
+  },
+  "dropped": {
+   "relief_m": 261.435791015625,
+   "area_pct_over_45": 1.8924406497292794,
+   "area_pct_over_50": 1.1661807580174928,
+   "area_pct_over_60": 0.22386505622657227,
+   "cliff_line_km_per_km2": 0.355,
+   "cliff_piece_height_m_area_median": 22.988525390625,
+   "cliff_piece_height_m_area_p90": 36.007080078125,
+   "max_steep_share": 0.15346121768140117,
+   "separate_steep_height_bands": 1,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.9086121891095886
+  },
+  "truth": {
+   "relief_m": 261.43505859375,
+   "area_pct_over_45": 1.858600583090379,
+   "area_pct_over_50": 1.1531653477717618,
+   "area_pct_over_60": 0.22126197417742607,
+   "cliff_line_km_per_km2": 0.34833333333333333,
+   "cliff_piece_height_m_area_median": 25.070556640625,
+   "cliff_piece_height_m_area_p90": 36.1845703125,
+   "max_steep_share": 0.1531986531986532,
+   "separate_steep_height_bands": 1,
+   "seconds": 0.46,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.8991304492885563
+  }
+ },
+ "ut-x49y419-typical": {
+  "land": "Capitol Reef country",
+  "cells": 200,
+  "real": {
+   "relief_m": 100.6400000000001,
+   "area_pct_over_45": 0.010412328196584757,
+   "area_pct_over_50": 0.005206164098292379,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.00023020257826887662,
+   "separate_steep_height_bands": 0
+  },
+  "dropped": {
+   "relief_m": 101.7005615234375,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": null
+  },
+  "truth": {
+   "relief_m": 101.6651611328125,
+   "area_pct_over_45": 0.0,
+   "area_pct_over_50": 0.0,
+   "area_pct_over_60": 0.0,
+   "cliff_line_km_per_km2": 0.0,
+   "cliff_piece_height_m_area_median": 0.0,
+   "cliff_piece_height_m_area_p90": 0.0,
+   "max_steep_share": 0.0,
+   "separate_steep_height_bands": 0,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": null
+  }
+ },
+ "ut-x50y417-mixed": {
+  "land": "Utah canyon and slickrock country",
+  "cells": 200,
+  "real": {
+   "relief_m": 373.05999999999995,
+   "area_pct_over_45": 14.52780091628488,
+   "area_pct_over_50": 10.159829237817576,
+   "area_pct_over_60": 4.724593919200333,
+   "cliff_line_km_per_km2": 4.511666666666667,
+   "cliff_piece_height_m_area_median": 108.27999999999975,
+   "cliff_piece_height_m_area_p90": 319.6200000000001,
+   "max_steep_share": 0.26595744680851063,
+   "separate_steep_height_bands": 2
+  },
+  "dropped": {
+   "relief_m": 370.7459716796875,
+   "area_pct_over_45": 16.860162432319868,
+   "area_pct_over_50": 12.58850478967097,
+   "area_pct_over_60": 6.442628071636817,
+   "cliff_line_km_per_km2": 5.18,
+   "cliff_piece_height_m_area_median": 155.4505615234375,
+   "cliff_piece_height_m_area_p90": 259.74560546875,
+   "max_steep_share": 0.5079171741778319,
+   "separate_steep_height_bands": 2,
+   "seconds": 0.45,
+   "alarms": [
+    "max_steep_share"
+   ],
+   "told_vs_drawn_corr": 0.8868587500046198
+  },
+  "truth": {
+   "relief_m": 369.4970703125,
+   "area_pct_over_45": 16.823719283631817,
+   "area_pct_over_50": 12.58850478967097,
+   "area_pct_over_60": 6.458246563931695,
+   "cliff_line_km_per_km2": 5.155,
+   "cliff_piece_height_m_area_median": 146.2452392578125,
+   "cliff_piece_height_m_area_p90": 253.21142578125,
+   "max_steep_share": 0.5167525773195877,
+   "separate_steep_height_bands": 2,
+   "seconds": 0.45,
+   "alarms": [
+    "max_steep_share"
+   ],
+   "told_vs_drawn_corr": 0.8841226161715686
+  }
+ },
+ "ut-x50y417-typical": {
+  "land": "Utah canyon and slickrock country",
+  "cells": 200,
+  "real": {
+   "relief_m": 313.82000000000016,
+   "area_pct_over_45": 2.6082882132444816,
+   "area_pct_over_50": 1.9028529779258643,
+   "area_pct_over_60": 1.2703040399833403,
+   "cliff_line_km_per_km2": 0.9983333333333333,
+   "cliff_piece_height_m_area_median": 128.6199999999999,
+   "cliff_piece_height_m_area_p90": 128.6199999999999,
+   "max_steep_share": 0.13231064237775647,
+   "separate_steep_height_bands": 0
+  },
+  "dropped": {
+   "relief_m": 315.7738037109375,
+   "area_pct_over_45": 2.741045397750937,
+   "area_pct_over_50": 2.079862557267805,
+   "area_pct_over_60": 1.3718242399000415,
+   "cliff_line_km_per_km2": 1.15,
+   "cliff_piece_height_m_area_median": 125.408203125,
+   "cliff_piece_height_m_area_p90": 125.408203125,
+   "max_steep_share": 0.16538882803943045,
+   "separate_steep_height_bands": 1,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.873563054996004
+  },
+  "truth": {
+   "relief_m": 315.3363037109375,
+   "area_pct_over_45": 2.7176176593086216,
+   "area_pct_over_50": 2.0876718034152435,
+   "area_pct_over_60": 1.390045814244065,
+   "cliff_line_km_per_km2": 1.1466666666666667,
+   "cliff_piece_height_m_area_median": 136.9691162109375,
+   "cliff_piece_height_m_area_p90": 136.9691162109375,
+   "max_steep_share": 0.17448200654307525,
+   "separate_steep_height_bands": 1,
+   "seconds": 0.45,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.8762650398077579
+  }
+ },
+ "grand-canyon-x41y402": {
+  "land": "Grand Canyon, the held-out tile (10 m survey as truth)",
+  "cells": 720,
+  "real": {
+   "relief_m": 1189.95,
+   "area_pct_over_45": 6.277113698074342,
+   "area_pct_over_50": 4.752504603476796,
+   "area_pct_over_60": 2.7240488748790614,
+   "cliff_line_km_per_km2": 1.8167438271604939,
+   "cliff_piece_height_m_area_median": 103.90000000000009,
+   "cliff_piece_height_m_area_p90": 322.75,
+   "max_steep_share": 0.5368248772504092,
+   "separate_steep_height_bands": 3
+  },
+  "dropped": {
+   "relief_m": 1180.4256591796875,
+   "area_pct_over_45": 6.7992962142255235,
+   "area_pct_over_50": 4.824482694048251,
+   "area_pct_over_60": 2.7564292625074125,
+   "cliff_line_km_per_km2": 1.9402006172839508,
+   "cliff_piece_height_m_area_median": 130.62109375,
+   "cliff_piece_height_m_area_p90": 296.9390869140625,
+   "max_steep_share": 0.5483253588516747,
+   "separate_steep_height_bands": 3,
+   "seconds": 1.18,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.9063399772727696
+  },
+  "truth": {
+   "relief_m": 1187.34423828125,
+   "area_pct_over_45": 6.761649137043163,
+   "area_pct_over_50": 4.836186448612715,
+   "area_pct_over_60": 2.7652070784307607,
+   "cliff_line_km_per_km2": 1.9270833333333335,
+   "cliff_piece_height_m_area_median": 130.21728515625,
+   "cliff_piece_height_m_area_p90": 291.651123046875,
+   "max_steep_share": 0.4891846921797005,
+   "separate_steep_height_bands": 3,
+   "seconds": 1.19,
+   "alarms": [],
+   "told_vs_drawn_corr": 0.9312751540362009
+  }
+ }
+}

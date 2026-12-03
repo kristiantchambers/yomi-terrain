@@ -1,0 +1,50 @@
+{
+ "7.5m_3.36km": {
+  "real": {
+   "relief_m": 958.95,
+   "area_pct_over_45": 3.255113221329438,
+   "area_pct_over_50": 2.409504098693288,
+   "area_pct_over_60": 1.301639477315153,
+   "cliff_line_km_per_km2": 0.9310560161564626,
+   "cliff_piece_height_m_area_median": 97.0,
+   "cliff_piece_height_m_area_p90": 208.60000000000014,
+   "max_steep_share": 0.4867469879518072,
+   "separate_steep_height_bands": 3
+  },
+  "drawn": {
+   "relief_m": 881.3250732421875,
+   "area_pct_over_45": 6.4037009982955935,
+   "area_pct_over_50": 3.6796932067202337,
+   "area_pct_over_60": 1.0880813245678111,
+   "cliff_line_km_per_km2": 1.1582562712585034,
+   "cliff_piece_height_m_area_median": 67.94580078125,
+   "cliff_piece_height_m_area_p90": 230.158447265625,
+   "max_steep_share": 0.3957345971563981,
+   "separate_steep_height_bands": 2,
+   "alarms": []
+  }
+ },
+ "30m_5.4km": {
+  "real_survey": {
+   "relief_m": 1187.1875000000002,
+   "relief_under_240m_rms_m": 22.986369295318514,
+   "area_pct_over_25": 49.47701446280991,
+   "area_pct_over_35": 17.100335743801654,
+   "area_pct_over_45": 6.934400826446281
+  },
+  "drawn": {
+   "relief_m": 1176.727783203125,
+   "relief_under_240m_rms_m": 21.262346588476777,
+   "area_pct_over_25": 44.385976239669425,
+   "area_pct_over_35": 19.350464876033058,
+   "area_pct_over_45": 5.384814049586777
+  },
+  "copernicus_30m": {
+   "relief_m": 1164.6000000000001,
+   "relief_under_240m_rms_m": 21.01083651697522,
+   "area_pct_over_25": 48.43427169421488,
+   "area_pct_over_35": 16.70648243801653,
+   "area_pct_over_45": 5.933626033057851
+  }
+ }
+}

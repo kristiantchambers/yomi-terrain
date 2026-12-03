@@ -1,0 +1,136 @@
+{
+ "az-x37y402-mixed": {
+  "real_area_pct_over_50": 12.592500000000001,
+  "dropped": {
+   "area_pct_over_50": 15.2725,
+   "rms_change_from_dropped_m": 0.0
+  },
+  "truth": {
+   "area_pct_over_50": 15.0625,
+   "rms_change_from_dropped_m": 2.7234657931775907
+  },
+  "all_zero": {
+   "area_pct_over_50": 15.2525,
+   "rms_change_from_dropped_m": 1.1809882979099662
+  },
+  "all_one": {
+   "area_pct_over_50": 15.5975,
+   "rms_change_from_dropped_m": 3.065667912357252
+  },
+  "walk_1.875m": {
+   "dropped_area_pct_over_50": 10.01434326171875,
+   "all_one_area_pct_over_50": 10.01129150390625,
+   "rms_change_m": 0.06888587853214966
+  }
+ },
+ "az-x42y401-mixed": {
+  "real_area_pct_over_50": 27.305,
+  "dropped": {
+   "area_pct_over_50": 28.567500000000003,
+   "rms_change_from_dropped_m": 0.0
+  },
+  "truth": {
+   "area_pct_over_50": 29.115000000000002,
+   "rms_change_from_dropped_m": 4.24704300692806
+  },
+  "all_zero": {
+   "area_pct_over_50": 28.285,
+   "rms_change_from_dropped_m": 1.173057501077517
+  },
+  "all_one": {
+   "area_pct_over_50": 29.6825,
+   "rms_change_from_dropped_m": 3.387520149351646
+  },
+  "walk_1.875m": {
+   "dropped_area_pct_over_50": 12.799072265625,
+   "all_one_area_pct_over_50": 12.79754638671875,
+   "rms_change_m": 0.03640860377328786
+  }
+ },
+ "az-x45y409-mixed": {
+  "real_area_pct_over_50": 6.612500000000001,
+  "dropped": {
+   "area_pct_over_50": 4.2975,
+   "rms_change_from_dropped_m": 0.0
+  },
+  "truth": {
+   "area_pct_over_50": 4.697500000000001,
+   "rms_change_from_dropped_m": 3.0891019844436642
+  },
+  "all_zero": {
+   "area_pct_over_50": 4.1025,
+   "rms_change_from_dropped_m": 0.870060390697634
+  },
+  "all_one": {
+   "area_pct_over_50": 4.8125,
+   "rms_change_from_dropped_m": 3.767262924428558
+  },
+  "walk_1.875m": {
+   "dropped_area_pct_over_50": 10.906982421875,
+   "all_one_area_pct_over_50": 10.97412109375,
+   "rms_change_m": 0.06483074171370487
+  }
+ },
+ "ut-x50y417-mixed": {
+  "real_area_pct_over_50": 10.0725,
+  "dropped": {
+   "area_pct_over_50": 12.4625,
+   "rms_change_from_dropped_m": 0.0
+  },
+  "truth": {
+   "area_pct_over_50": 12.4675,
+   "rms_change_from_dropped_m": 1.0529740700273889
+  },
+  "all_zero": {
+   "area_pct_over_50": 12.022499999999999,
+   "rms_change_from_dropped_m": 1.7167232442042974
+  },
+  "all_one": {
+   "area_pct_over_50": 13.1825,
+   "rms_change_from_dropped_m": 4.2067501574859465
+  },
+  "walk_1.875m": {
+   "dropped_area_pct_over_50": 16.17279052734375,
+   "all_one_area_pct_over_50": 16.290283203125,
+   "rms_change_m": 0.04935419807434928
+  }
+ },
+ "az-x37y400-mixed": {
+  "real_area_pct_over_50": 0.0,
+  "dropped": {
+   "area_pct_over_50": 0.0,
+   "rms_change_from_dropped_m": 0.0
+  },
+  "truth": {
+   "area_pct_over_50": 0.0,
+   "rms_change_from_dropped_m": 0.01394127623063733
+  },
+  "all_zero": {
+   "area_pct_over_50": 0.0,
+   "rms_change_from_dropped_m": 0.01394127623063733
+  },
+  "all_one": {
+   "area_pct_over_50": 0.0,
+   "rms_change_from_dropped_m": 0.11427843322847427
+  },
+  "walk_1.875m": {
+   "dropped_area_pct_over_50": 0.0,
+   "all_one_area_pct_over_50": 0.0,
+   "rms_change_m": 0.008694292598119498
+  }
+ },
+ "world at the 2A pin": {
+  "7.5m": {
+   "side_m": 3840.0,
+   "dropped_area_pct_over_50": 3.250885009765625,
+   "all_one_area_pct_over_50": 4.3796539306640625,
+   "rms_change_m": 2.2035915483882844
+  },
+  "1.875m": {
+   "side_m": 960.0,
+   "dropped_area_pct_over_50": 8.295822143554688,
+   "all_one_area_pct_over_50": 10.986328125,
+   "rms_change_m": 3.141834345413586
+  }
+ }
+}

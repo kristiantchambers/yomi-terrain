@@ -1,0 +1,135 @@
+{
+ "h-badlands-12x72y398": {
+  "family": "badlands",
+  "truth": "lidar at 30 m",
+  "counts_in_exam": true,
+  "real": {
+   "relief_m": 103.313232421875,
+   "relief_under_240m_rms_m": 2.1333936383160896,
+   "area_pct_over_25": 0.04409171075837742,
+   "area_pct_over_35": 0.0015747039556563368,
+   "area_pct_over_45": 0.0
+  },
+  "drawn": {
+   "relief_m": 107.45458984375,
+   "relief_under_240m_rms_m": 2.1353497191203834,
+   "area_pct_over_25": 0.0173217435122197,
+   "area_pct_over_35": 0.0,
+   "area_pct_over_45": 0.0
+  }
+ },
+ "h-badlands-13x66y482": {
+  "family": "badlands",
+  "truth": "lidar at 30 m",
+  "counts_in_exam": true,
+  "real": {
+   "relief_m": 118.716552734375,
+   "relief_under_240m_rms_m": 3.3843040265546125,
+   "area_pct_over_25": 0.00472411186696901,
+   "area_pct_over_35": 0.0,
+   "area_pct_over_45": 0.0
+  },
+  "drawn": {
+   "relief_m": 117.134521484375,
+   "relief_under_240m_rms_m": 3.2999636169371227,
+   "area_pct_over_25": 0.0,
+   "area_pct_over_35": 0.0,
+   "area_pct_over_45": 0.0
+  }
+ },
+ "h-sandstonehills-12x39y414": {
+  "family": "sandstone_hills",
+  "truth": "lidar at 30 m",
+  "counts_in_exam": true,
+  "real": {
+   "relief_m": 364.355224609375,
+   "relief_under_240m_rms_m": 13.992792819713051,
+   "area_pct_over_25": 8.77739984882842,
+   "area_pct_over_35": 4.665847820609725,
+   "area_pct_over_45": 2.4029982363315696
+  },
+  "drawn": {
+   "relief_m": 354.739990234375,
+   "relief_under_240m_rms_m": 13.68915110361222,
+   "area_pct_over_25": 6.210632401108591,
+   "area_pct_over_35": 3.6848072562358274,
+   "area_pct_over_45": 2.2187578735197784
+  }
+ },
+ "h-sandstonepillars-12x61y414": {
+  "family": "sandstone_pillars",
+  "truth": "lidar at 30 m",
+  "counts_in_exam": true,
+  "real": {
+   "relief_m": 299.31201171875,
+   "relief_under_240m_rms_m": 8.232020548976681,
+   "area_pct_over_25": 3.9824263038548753,
+   "area_pct_over_35": 1.5526581002771478,
+   "area_pct_over_45": 0.14487276392038298
+  },
+  "drawn": {
+   "relief_m": 316.1649169921875,
+   "relief_under_240m_rms_m": 8.230322643136029,
+   "area_pct_over_25": 4.056437389770723,
+   "area_pct_over_35": 0.9952128999748048,
+   "area_pct_over_45": 0.10550516502897454
+  }
+ },
+ "h-tablemountains-12x68y415": {
+  "family": "table_mountains",
+  "truth": "lidar at 30 m",
+  "counts_in_exam": true,
+  "real": {
+   "relief_m": 349.5909423828125,
+   "relief_under_240m_rms_m": 10.407008835538434,
+   "area_pct_over_25": 8.78212396069539,
+   "area_pct_over_35": 1.338498362307886,
+   "area_pct_over_45": 0.07243638196019149
+  },
+  "drawn": {
+   "relief_m": 344.855712890625,
+   "relief_under_240m_rms_m": 10.060898537344942,
+   "area_pct_over_25": 7.117661879566642,
+   "area_pct_over_35": 2.0093222474174857,
+   "area_pct_over_45": 0.08818342151675485
+  }
+ },
+ "grandcanyon": {
+  "family": "canyon",
+  "truth": "Copernicus at 30 m",
+  "counts_in_exam": false,
+  "real": {
+   "relief_m": 1674.1456298828125,
+   "relief_under_240m_rms_m": 35.60909270733601,
+   "area_pct_over_25": 67.84297052154194,
+   "area_pct_over_35": 45.05700428319476,
+   "area_pct_over_45": 24.086671705719326
+  },
+  "drawn": {
+   "relief_m": 1713.8701782226562,
+   "relief_under_240m_rms_m": 37.835360918600834,
+   "area_pct_over_25": 66.4273116654069,
+   "area_pct_over_35": 47.028533635676496,
+   "area_pct_over_45": 25.15117157974301
+  }
+ },
+ "zion": {
+  "family": "canyon",
+  "truth": "Copernicus at 30 m",
+  "counts_in_exam": false,
+  "real": {
+   "relief_m": 1093.0421142578125,
+   "relief_under_240m_rms_m": 29.71144835119003,
+   "area_pct_over_25": 45.06802721088435,
+   "area_pct_over_35": 25.541698160745778,
+   "area_pct_over_45": 13.980221718316956
+  },
+  "drawn": {
+   "relief_m": 1069.844970703125,
+   "relief_under_240m_rms_m": 30.418891369034295,
+   "area_pct_over_25": 43.30435878054926,
+   "area_pct_over_35": 26.171579743008316,
+   "area_pct_over_45": 13.868417737465357
+  }
+ }
+}
