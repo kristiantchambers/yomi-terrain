@@ -118,9 +118,10 @@ def _rederive_bare_earth_c30(r: np.ndarray, c: np.ndarray, blur_s: float = 0.0) 
 class Packs:
     """Memory-mapped commercial-clean lv75 packs (zero Japan GSI, zero stereo, zero WorldClim, optional bare-earth c30)."""
 
-    def __init__(self, dirs, land_share, stereo=False, held_too=False, bare_earth_c30=True):
+    def __init__(self, dirs, land_share, stereo=False, held_too=False, bare_earth_c30=True, bed_dz=LI.BED_DZ):
         self.res, self.cop, self.area, rows = [], [], [], []
         self.bare_earth_c30 = bool(bare_earth_c30)
+        self.bed_dz = float(bed_dz)
         dropped_shards, dropped_wins = 0, 0
         for d in dirs:
             dp = Path(d)
@@ -210,7 +211,7 @@ class Packs:
                 # Keep c_bare clean on CPU; realistic two-sided lv30 degradation runs vectorized on GPU against clean h75!
                 r, c = _rederive_bare_earth_c30(r, c, blur_s=0.0)
             zj = float(rng.normal(0.0, beds_jitter)) if beds_jitter > 0 else 0.0
-            bd = np.nan_to_num(LI.beds_from_window(r, c, z_jitter_m=zj), nan=0.0, posinf=1.0, neginf=0.0)
+            bd = np.nan_to_num(LI.beds_from_window(r, c, z_jitter_m=zj, bed_dz=self.bed_dz), nan=0.0, posinf=1.0, neginf=0.0)
             cm = float(c.mean())
             q = int(rng.integers(0, 8))
             res_b[k] = _dihedral(r, q)
@@ -352,7 +353,8 @@ def assemble_gpu_batch(res, c30, area, beds, cvec_base, meta, crop, drop, amount
     keep_all = (u[0] >= drop["all"]).float()
     keep_hp = (u[1] >= drop.get("cop_hp", 0.0)).float()
     keep_dr = (u[2] >= drop.get("drain", 0.0)).float()
-    keep_bd = (u[3] >= drop.get("beds", 0.5)).float()
+    # Force keep_bd=0 on synthetic on-policy rows so beds computed from real cop30 never leak or misalign with c30_syn!
+    keep_bd = (u[3] >= drop.get("beds", 0.5)).float() * (~sm_c).to(dev, non_blocking=True).float()
     # Force keep_am=0 on all degraded and synthetic on-policy rows so coarse blur/rollouts never leak via amount!
     keep_am = (u[4] >= drop.get("amount", 0.4)).float() * (~(do_deg_c | sm_c)).to(dev, non_blocking=True).float()
     keep_cl = (u[5] >= drop.get("climate", 0.15)).float()
@@ -494,17 +496,18 @@ def sit_exam(net, meta, dev, steps, tile=256, quick=False, amp=False, guide=1.0,
     rec["dial_probe"] = dial
 
     if not quick:
+        bdz = float(meta.get("bed_dz", LI.BED_DZ))
         cop_can = LI.up30_pad(canyon["cop30"])
         gy, gx = np.gradient(canyon["survey7"], LI.DX)
         steep = (np.hypot(gx, gy) > LI.STEEP).astype(np.float64)
-        z0 = np.floor(min(float(canyon["survey7"].min()), float(cop_can.min())) / LI.BED_DZ) * LI.BED_DZ
-        kk = np.clip(((canyon["survey7"] - z0) / LI.BED_DZ).astype(int), 0, None)
-        nb = int(max(int(kk.max()), int((float(cop_can.max()) - z0) / LI.BED_DZ)) + 2)
+        z0 = np.floor(min(float(canyon["survey7"].min()), float(cop_can.min())) / bdz) * bdz
+        kk = np.clip(((canyon["survey7"] - z0) / bdz).astype(int), 0, None)
+        nb = int(max(int(kk.max()), int((float(cop_can.max()) - z0) / bdz)) + 2)
         cnt = np.bincount(kk.ravel(), minlength=nb).astype(np.float64)
         prof = np.bincount(kk.ravel(), weights=steep.ravel(), minlength=nb) / np.maximum(cnt, 1.0)
         from scipy import ndimage as nd
         prof = nd.gaussian_filter1d(np.where(cnt > 0, prof, 0.0), 1.0, mode="nearest")
-        u = np.clip((cop_can - z0) / LI.BED_DZ - 0.5, 0, nb - 1)
+        u = np.clip((cop_can - z0) / bdz - 0.5, 0, nb - 1)
         lo = np.floor(u).astype(int)
         ff = u - lo
         b_full = np.clip((prof[lo] * (1.0 - ff) + prof[np.minimum(lo + 1, nb - 1)] * ff) / LI.BED_SCALE, 0.0, 1.0)

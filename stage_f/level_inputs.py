@@ -78,28 +78,29 @@ def real_size(tgt):
     return np.sqrt(gauss(tgt ** 2, BAND))
 
 
-def beds(truth, cop7, z_jitter_m=0.0):
-    """1D elevation-binned cliff share (>50 deg in 15 m bins), read at cop7 + z_jitter_m, normalized to [0, 1]."""
+def beds(truth, cop7, z_jitter_m=0.0, bed_dz=BED_DZ):
+    """1D elevation-binned cliff share (>50 deg in `bed_dz` m bins), read at cop7 + z_jitter_m, normalized to [0, 1]."""
+    dz = float(bed_dz)
     gy, gx = np.gradient(truth, DX)
     steep = (np.hypot(gx, gy) > STEEP).astype(np.float64)
-    z0 = np.floor(min(float(truth.min()), float(cop7.min())) / BED_DZ) * BED_DZ
-    k = np.clip(((truth - z0) / BED_DZ).astype(int), 0, None)
-    n = int(max(int(k.max()), int((float(cop7.max()) - z0) / BED_DZ)) + 2)
+    z0 = np.floor(min(float(truth.min()), float(cop7.min())) / dz) * dz
+    k = np.clip(((truth - z0) / dz).astype(int), 0, None)
+    n = int(max(int(k.max()), int((float(cop7.max()) - z0) / dz)) + 2)
     cnt = np.bincount(k.ravel(), minlength=n).astype(np.float64)
     prof = np.bincount(k.ravel(), weights=steep.ravel(), minlength=n) / np.maximum(cnt, 1.0)
     # Require >=16 pixels per elevation bin (matching lv_walk_inputs.square_beds_profile — eliminates single-pixel spikes!)
     prof = nd.gaussian_filter1d(np.where(cnt >= 16.0, prof, 0.0), 1.0, mode="nearest")
-    u = np.clip((cop7 + z_jitter_m - z0) / BED_DZ - 0.5, 0, n - 1)
+    u = np.clip((cop7 + z_jitter_m - z0) / dz - 0.5, 0, n - 1)
     lo = np.floor(u).astype(int)
     f = u - lo
     field = prof[lo] * (1.0 - f) + prof[np.minimum(lo + 1, n - 1)] * f
     return np.clip(field / BED_SCALE, 0.0, 1.0).astype(np.float32)
 
 
-def beds_from_window(res, c30, z_jitter_m=0.0):
+def beds_from_window(res, c30, z_jitter_m=0.0, bed_dz=BED_DZ):
     """Fast CPU-worker helper (~2.3 ms): upsample c30 -> interior cop7 -> beds(cop7 + res, cop7)."""
     cop7 = up30_pad(c30)[MARGIN7:MARGIN7 + 256, MARGIN7:MARGIN7 + 256]
-    return beds(cop7 + np.asarray(res, np.float64), cop7, z_jitter_m=z_jitter_m)
+    return beds(cop7 + np.asarray(res, np.float64), cop7, z_jitter_m=z_jitter_m, bed_dz=bed_dz)
 
 
 def fit(pairs):

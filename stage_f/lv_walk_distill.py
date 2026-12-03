@@ -57,9 +57,9 @@ def load_weights(path):
     sd = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(sd, dict):
         if "ema" in sd and isinstance(sd["ema"], dict):
-            return sd["ema"].get("0.05", sd["ema"]) if "0.05" in sd["ema"] else sd["ema"]
-        if "net" in sd and isinstance(sd["net"], dict):
-            return sd["net"]
+            sd = sd["ema"].get("0.05", sd["ema"]) if "0.05" in sd["ema"] else sd["ema"]
+        elif "net" in sd and isinstance(sd["net"], dict):
+            sd = sd["net"]
     return {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
 
 
@@ -99,9 +99,10 @@ def _decode_rel_walk(x_norm: torch.Tensor, cond_sp: torch.Tensor, dx_t: torch.Te
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--teacher", required=True)
-    ap.add_argument("--teacher-ema", default="ema-0.1.pt")
-    ap.add_argument("--guide-ema", default="")
+    ap.add_argument("--teacher", default="", help="Teacher directory (optional if --teacher-meta and --teacher-ema are file paths)")
+    ap.add_argument("--teacher-ema", default="ema-0.1.pt", help="Teacher checkpoint filename inside --teacher, or direct path")
+    ap.add_argument("--teacher-meta", default="", help="Optional explicit teacher meta.json path (overrides <teacher>/meta.json)")
+    ap.add_argument("--guide-ema", default="", help="Guide checkpoint filename inside --teacher, or direct path")
     ap.add_argument("--guide", type=float, default=1.20)
     ap.add_argument("--packs", required=True)
     ap.add_argument("--out", required=True)
@@ -157,29 +158,36 @@ def main():
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    tdir = Path(a.teacher)
+    tdir = Path(a.teacher) if a.teacher else Path(a.teacher_ema).parent
+    tmeta_p = Path(a.teacher_meta) if a.teacher_meta else (tdir / "meta.json")
     dev = device()
     torch.manual_seed(a.seed)
 
-    tmeta = json.loads((tdir / "meta.json").read_text())
+    tmeta = json.loads(tmeta_p.read_text())
     ch = tuple(tmeta["ch"])
     blocks = tuple(tmeta["blocks"])
     td = int(tmeta["td"])
     cond_dim = int(tmeta["cond_dim"])
+    attn_levels = tuple(tmeta["attn_levels"]) if tmeta.get("attn_levels") is not None else None
+    sp_slice = tuple(tmeta["sp_slice"]) if tmeta.get("sp_slice") is not None else None
 
     def make_net():
-        return LN.LevelUNet(cin=tmeta["spatial_in"], cond_dim=cond_dim, ch=ch, blocks=blocks, td=td,
-                            attn=bool(tmeta["attn"])).to(dev)
+        return LN.LevelUNet(
+            cin=tmeta["spatial_in"], cond_dim=cond_dim, ch=ch, blocks=blocks, td=td,
+            attn=bool(tmeta["attn"]), attn_levels=attn_levels, sp_slice=sp_slice,
+        ).to(dev)
 
-    t_sd = load_weights(tdir / a.teacher_ema)
+    t_ema_p = Path(a.teacher_ema) if Path(a.teacher_ema).is_file() else (tdir / a.teacher_ema)
+    t_sd = load_weights(t_ema_p)
     teacher = make_net().eval()
     teacher.load_state_dict(t_sd)
     set_requires_grad(teacher, False)
 
     guide_net = None
     if a.guide_ema and a.guide != 1.0:
+        g_ema_p = Path(a.guide_ema) if Path(a.guide_ema).is_file() else (tdir / a.guide_ema)
         guide_net = make_net().eval()
-        guide_net.load_state_dict(load_weights(tdir / a.guide_ema))
+        guide_net.load_state_dict(load_weights(g_ema_p))
         set_requires_grad(guide_net, False)
 
     student = make_net()
@@ -221,8 +229,9 @@ def main():
         lr=a.disc_lr, betas=(0.5, 0.99),
     )
 
+    eff_guide = float(a.guide) if guide_net is not None else 1.0
     meta = dict(tmeta, distilled=True, distill_method="ect+dmd2_ttur5_msgan_demgrad_pass1",
-                teacher_ema=a.teacher_ema, guide_ema=a.guide_ema, guide=a.guide,
+                teacher_ema=str(t_ema_p.name), guide_ema=(Path(a.guide_ema).name if a.guide_ema else ""), guide=eff_guide,
                 student_steps=int(a.student_steps), mid_sigma=float(a.mid_sigma),
                 blur_prob=float(a.blur_prob), scarce_share=float(a.scarce_share),
                 gan_w=a.gan_w, demgrad_w=a.demgrad_w, sharp_w=float(a.sharp_w), syn_sharp_w=float(a.syn_sharp_w),
@@ -341,8 +350,13 @@ def main():
                 )
                 c96_in = c96.clone()
                 c96_in[idx_75_g] = c8_syn
+                from concurrent.futures import ThreadPoolExecutor
                 c8_np = c8_syn.detach().cpu().numpy()
-                ar_syn = np.stack([IW.drain_log10_cells(c8_np[j]).astype(np.float32) for j in range(len(c8_np))], axis=0)
+                if len(c8_np) > 1:
+                    with ThreadPoolExecutor(max_workers=min(len(c8_np), 8)) as ex:
+                        ar_syn = np.stack(list(ex.map(lambda x: IW.drain_log10_cells(x).astype(np.float32), [c8_np[j] for j in range(len(c8_np))])), axis=0)
+                else:
+                    ar_syn = IW.drain_log10_cells(c8_np[0]).astype(np.float32)[None]
                 ar_in = ar.clone()
                 ar_in[idx_75_g] = torch.from_numpy(ar_syn).to(dev, non_blocking=True)
                 c_syn_rel = c8_syn - c8_syn.mean((-2, -1), keepdim=True)
@@ -544,7 +558,7 @@ def main():
     if pass1_net is None and a.pass1_prob > 0.0:
         pass1_net = eval_ema.net
     t_log, nan_streak = time.time(), 0
-    seen_dmd, seen_gan, seen_dem, seen_anc, seen_f, seen_d = [], [], [], [], [], []
+    seen_dmd, seen_gan, seen_dem, seen_sh, seen_anc, seen_f, seen_d = [], [], [], [], [], [], []
     while dmd_done < a.dmd_steps:
         use_step2 = (a.student_steps >= 2)
         for _ in range(a.ttur):
@@ -642,14 +656,15 @@ def main():
         seen_dmd.append(float(loss_dmd.detach()))
         seen_gan.append(float(loss_gan.detach()))
         seen_dem.append(float(loss_dem.detach()))
+        seen_sh.append(float((loss_sharp + loss_syn_sharp).detach()))
         seen_anc.append(float(loss_anc.detach()))
 
         if dmd_done % a.log_every == 0 or dmd_done == a.dmd_steps:
             print(f"[Phase B walk] G={dmd_done:4d}/{a.dmd_steps} | dmd={np.mean(seen_dmd):.4f} "
-                  f"gan={np.mean(seen_gan):+.3f} dem={np.mean(seen_dem):.3f} anc={np.mean(seen_anc):.4f} | "
+                  f"gan={np.mean(seen_gan):+.3f} dem={np.mean(seen_dem):.3f} sh={np.mean(seen_sh):.4f} anc={np.mean(seen_anc):.4f} | "
                   f"fake={np.mean(seen_f):.4f} disc={np.mean(seen_d):.4f} | {(time.time()-t_log):.1f}s", flush=True)
             t_log = time.time()
-            seen_dmd, seen_gan, seen_dem, seen_anc, seen_f, seen_d = [], [], [], [], [], []
+            seen_dmd, seen_gan, seen_dem, seen_sh, seen_anc, seen_f, seen_d = [], [], [], [], [], [], []
 
         if a.exam_every and (dmd_done % a.exam_every == 0 or dmd_done == a.dmd_steps):
             sp = out / f"student-g{dmd_done}.pt"

@@ -2,11 +2,13 @@
 
 Single source of truth for this branch as of 3 Dec 2026. Obsolete milestones (`yomi_prime` M1, M3 post-model cliff passes) in `docs/atlas_contract.md` are **cancelled**. See `docs/handoff_2026-12-03_to_gemini.md` for full history of earlier mistakes.
 
-## Direction (from the owner)
+## Direction (from the owner, updated 3 Dec 2026)
 
-- **No retraining, no Colab, no edits to `~/Code/Pilgrim`, no Godot.**
-- **Our world:** `build/world/world-r77-real` (APFS clone of Pilgrim's canonical world, upgraded here).
-- **Goal:** Feed the existing trained cascade (`240 m -> 30 m -> 7.5 m -> 1.875 m -> 0.47 m`) the exact inputs it was trained on, upgrade world inputs (exact-mean 240 m store, true land/sea mask, corrected landform/geology labels, world-scale drainage, 3D rock strata beds, non-Earth 240 m conditioning), and reserve real-time physics strictly for what heightfield models genuinely cannot do.
+- **Fix the cascade properly (Option 1):**
+  - Keep `~/Code/Pilgrim` read-only and never retrain strong existing teachers from scratch.
+  - Fix local runtime/distillation bugs first (`as_trained_inputs=True`, 32-cell `7.5 m` halo + wider D8, per-pixel ocean clamping, `bed_dz=15.0`, synthetic-row `beds` leak, slope-separated sharpness & dual-bucket flat quietness, `coarse_deg_prob=0.0` on real `cop30`).
+  - Re-distill **1-step** `lv75` (`30 m -> 7.5 m`) and `lv_walk` (`7.5 m -> 1.875 m -> 0.47 m`) **on-policy** on Colab from our existing golden teachers (`lv75-v2-karst/teacher75-ema0.1.pt + ag20k`, `lv_walk_v5_clean/teacher/ema-step60000-0.1.pt`), verbatim to [`docs/training_recipe.md`](training_recipe.md) (strictly 1-step for fine streaming latency, Gemini Pro pre-flight & post-run critic gates).
+- **Our world:** `build/world/world-r77-real` (APFS clone of Pilgrim's canonical world, upgraded here with exact-mean 240 m Earth store, Mars `soft_dem` sharpening, and patched geology labels for Dead Horse Point, Death Valley, and Yosemite).
 - **Judgment:** 1:1 native-resolution plates (`1 px = 1 cell`, max 4 terrains per image, `.jpg < 2 MB` inline in chat) beside real 1 m USGS 3DEP lidar (`build/test_3dep_1m/`).
 
 ## Machine & Guardrails
@@ -33,9 +35,15 @@ Single source of truth for this branch as of 3 Dec 2026. Obsolete milestones (`y
    - **Dead Horse Point upgrades:** fixing world's wrong `badlands/shale` label to `canyon` matches real `>45°` (`11.35%` vs `11.11%` lidar); wiring `geology-strata.npy` (`sandstone` + `canyon plateau`) adds `2.75 m` RMS at 7.5 m (`amt 0.765 -> 0.808, lap 0.586 -> 0.631`) and `1.70 m` RMS at 1.875 m (`amt 0.985 -> 1.023, lap 0.819 -> 0.857`), visibly restoring horizontal cliff benches. World-scale trunk drainage (`104 -> 12,379 km²` on Colorado River) had only `0.13–0.17 m` RMS effect on `lv30/lv75`.
    - **Non-Earth 240 m audit:** Earth exact `lap/hp2 = 1.876`; baked `model` layer (Venus/Moon/Pluto) `lap/hp2 = 2.070` (already sharper than Earth, renders crisply at 30 m and 7.5 m); Mars HRSC-MOLA (`soft_dem=1`) `lap/hp2 = 0.917` (half Earth's Nyquist sharpness; `lv30_amount=+0.6` gives only `1.03x` boost on `v5 g1800`).
 
+4. **Forensic model/cascade audit & local streamer/distiller fixes (3 Dec 2026):**
+   - Direct 4-way 1:1 audit on Dead Horse Point (`build/atlas/golden_teacher_audit/`) proved the root cause: chaining two non-on-policy 1-step students (`g1800 -> lv75_pure -> walk_s1`) collapsed `1.875 m` (`amt=0.374, >30°=10.4%`) and turned `0.47 m` into sandpaper static (`+0.5` pass-2 hack), whereas the golden multi-step teachers already on disk (`lv30_teacher16` 16-step -> Pilgrim `teacher75-ema0.1.pt` 36-step -> `walk_s2 g3500`) jumped `1.875 m` to `amt=0.650, >30°=22.4% (truth 20.0%), >45°=3.97% (truth 4.17%)`, matching Oracle Real Copernicus 30 m (`amt=0.599`).
+   - Found `lv75_pure` had been distilled with `lv30_onpolicy=False`, `sharp_w=flat_w=demgrad_w=0`, and a silent `BED_DZ=5.0` vs `15.0` mismatch; `lvwalk_v5_s1_v2` never wired `--lv75-onpolicy-ckpt`.
+   - Fixed local streamer & world store (`stage_f/infinite_streamer.py`, `stage_f/world_store240.py`): `as_trained_inputs=True` default, `beds_supply=None` default, 32-cell `128×128` halo (`> 4*BAND=96 px`) + wider D8 at `7.5 m`, per-pixel `is_sea_grid` ocean clamping, Mars `sharpen_soft_dem=True`, `lv30_v5_g1800_ane` default, and local `geology-cells.npy` patches (Dead Horse Point, Death Valley, Yosemite).
+   - Fixed all 4 Gemini Pro Pre-Flight Red-Team blockers in `stage_f/level_inputs.py`, `stage_f/level_train.py`, `stage_f/level_distill.py`, `stage_f/lv_walk_distill.py`, `stage_f/level_export.py`, and `docs/training_recipe.md` (propagated `bed_dz=15.0`, gated `keep_bd` by `~sm_c` on synthetic rows, slope-separated `min_deg=10.0` sharpness + dual-bucket flat quietness on real & synthetic rows, `--coarse-deg-prob` defaulting to `0.0` on real `cop30`, `--teacher-meta` support, `_orig_mod.` unwrap fix, parallelized CPU D8). Independent Gemini Pro Pre-Flight Verdict: **PASS**.
+
 ## Next
 
-1. **Tighten overlap feather in `InfiniteTerrainStreamer._stitch_tiles`** (e.g., narrow raised-cosine over the middle 32 px of the 64-px overlap so `lv75_pure` stops smearing cliffs whenever a rim crosses a seam).
-2. **Adopt `lv30_v5_g1800_ane` + `geology-strata.npy` beds + Earth landform label corrections** cleanly in the default world-store path.
-3. **Mars `soft_dem=1` sharpness:** test offline 240 m unsharp/deconvolution pre-conditioning (or `v2-karst` `blur_s` on `soft_dem=1` cells) vs `v5 g1800`.
-4. **Targeted real-time physics** only for verified remaining gaps (3D overhangs/alcoves, karst sink <-> cave hydrology, braided alluvial washes).
+1. **Colab Balance Confirmation:** Current balance is `90.42` compute units (below the `100.0` / `300.0` reserve floor). Awaiting owner approval to either top up or spend ~32–40 u from the existing balance.
+2. **Run 1 (`lv75` 1-step on-policy distillation on A100-80GB, ~16–20 u):** Distill Pilgrim `lv75-v2-karst/teacher75-ema0.1.pt + ag20k` (`g=1.35`, `bed_dz=15.0`, `--no-bare-earth-c30`, `coarse_deg_prob=0.0`) with `--lv30-onpolicy-ckpt lv30_v5_clean_b/student-g1800.pt --onpolicy-prob 0.35`, slope-separated sharpness & dual-bucket flat quietness. Audit with Gemini Pro Critic & 1:1 chained Dead Horse Point / Grand Canyon plates.
+3. **Run 2 (`lv_walk` 1-step on-policy distillation on A100-80GB, ~16–20 u, after Run 1 PASSES):** Distill locked Step `60k` `lv_walk_v5_clean/teacher/ema-step60000-0.1.pt` with `--lv75-onpolicy-ckpt <new_lv75_s1> --lv75-onpolicy-prob 0.30 --pass1-ckpt live --pass1-prob 0.55 --syn-sharp-w 0.08 --guide 1.0`.
+4. **Export both new 1-step students to 100% Core ML ANE**, run full 7-site 1:1 visual audit vs real Earth LiDAR, and judge whether any flat-lying canyon/mesa bench-cliff shaping is still needed afterward.

@@ -196,9 +196,9 @@ def load_weights(path):
     sd = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(sd, dict):
         if "ema" in sd and isinstance(sd["ema"], dict):
-            return sd["ema"].get("0.05", sd["ema"]) if "0.05" in sd["ema"] else sd["ema"]
-        if "net" in sd and isinstance(sd["net"], dict):
-            return sd["net"]
+            sd = sd["ema"].get("0.05", sd["ema"]) if "0.05" in sd["ema"] else sd["ema"]
+        elif "net" in sd and isinstance(sd["net"], dict):
+            sd = sd["net"]
     return {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
 
 
@@ -210,9 +210,10 @@ def _decode_rel_h75(x_norm: torch.Tensor, cond_sp: torch.Tensor, meta: dict) -> 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--teacher", required=True)
-    ap.add_argument("--teacher-ema", default="ema-0.1.pt")
-    ap.add_argument("--guide-ema", default="")
+    ap.add_argument("--teacher", default="", help="Teacher directory (optional if --teacher-meta and --teacher-ema are file paths)")
+    ap.add_argument("--teacher-ema", default="ema-0.1.pt", help="Teacher checkpoint filename inside --teacher, or direct path")
+    ap.add_argument("--teacher-meta", default="", help="Optional explicit teacher meta.json path (overrides <teacher>/meta.json)")
+    ap.add_argument("--guide-ema", default="", help="Guide checkpoint filename inside --teacher, or direct path")
     ap.add_argument("--guide", type=float, default=1.25)
     ap.add_argument("--packs", required=True)
     ap.add_argument("--out", required=True)
@@ -236,6 +237,7 @@ def main():
     ap.add_argument("--also-eval-2step", action="store_true", help="Also run & save 2-step exam alongside 1-step")
     ap.add_argument("--bare-earth-c30", action="store_true", default=False)
     ap.add_argument("--no-bare-earth-c30", dest="bare_earth_c30", action="store_false")
+    ap.add_argument("--coarse-deg-prob", type=float, default=-1.0, help="Coarse blur/chatter probability on real rows (-1 => 0.28 if bare_earth_c30 else 0.0)")
     ap.add_argument("--lv30-onpolicy-ckpt", default="", help="Optional frozen lv30 v3 1-step student for unpaired Phase B")
     ap.add_argument("--lv30-onpolicy-meta", default="", help="Optional meta.json path for lv30 student")
     ap.add_argument("--onpolicy-prob", type=float, default=0.35)
@@ -267,8 +269,9 @@ def main():
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    tdir = Path(a.teacher)
-    tmeta = json.loads((tdir / "meta.json").read_text())
+    tdir = Path(a.teacher) if a.teacher else Path(a.teacher_ema).parent
+    tmeta_p = Path(a.teacher_meta) if a.teacher_meta else (tdir / "meta.json")
+    tmeta = json.loads(tmeta_p.read_text())
     dev = device()
     torch.manual_seed(a.seed)
     H = int(tmeta.get("crop", 256))
@@ -276,22 +279,27 @@ def main():
     if a.student_steps >= 2 and float(a.mid_sigma) < 0.35:
         raise ValueError(f"--mid-sigma must be >= 0.35 for Split-FP32 parity (got {a.mid_sigma})")
     ch = tuple(tmeta["ch"])
+    attn_levels = tuple(tmeta["attn_levels"]) if tmeta.get("attn_levels") is not None else None
+    sp_slice = tuple(tmeta["sp_slice"]) if tmeta.get("sp_slice") is not None else None
 
     def make_net():
         return LN.LevelUNet(
             cin=tmeta["spatial_in"], cond_dim=tmeta["cond_dim"], ch=ch,
-            blocks=tmeta["blocks"], td=tmeta["td"], attn=tmeta["attn"],
+            blocks=tmeta["blocks"], td=tmeta["td"], attn=bool(tmeta["attn"]),
+            attn_levels=attn_levels, sp_slice=sp_slice,
         ).to(dev)
 
-    t_sd = load_weights(tdir / a.teacher_ema)
+    t_ema_p = Path(a.teacher_ema) if Path(a.teacher_ema).is_file() else (tdir / a.teacher_ema)
+    t_sd = load_weights(t_ema_p)
     teacher = make_net().eval()
     teacher.load_state_dict(t_sd)
     set_requires_grad(teacher, False)
 
     guide_net = None
     if a.guide_ema and a.guide != 1.0:
+        g_ema_p = Path(a.guide_ema) if Path(a.guide_ema).is_file() else (tdir / a.guide_ema)
         guide_net = make_net().eval()
-        guide_net.load_state_dict(load_weights(tdir / a.guide_ema))
+        guide_net.load_state_dict(load_weights(g_ema_p))
         set_requires_grad(guide_net, False)
 
     lv30_net, lv30_meta = None, None
@@ -321,13 +329,15 @@ def main():
         lr=a.disc_lr, betas=(0.5, 0.99),
     )
 
+    coarse_deg_prob = float(a.coarse_deg_prob) if float(a.coarse_deg_prob) >= 0.0 else (0.28 if a.bare_earth_c30 else 0.0)
+    eff_guide = float(a.guide) if guide_net is not None else 1.0
     meta = {
         **tmeta, "distilled": True, "distill_method": "ect+dmd2_ttur5_msgan_demgrad_onpolicy",
-        "teacher_ema": a.teacher_ema, "guide_ema": a.guide_ema, "guide": a.guide,
+        "teacher_ema": str(t_ema_p.name), "guide_ema": (Path(a.guide_ema).name if a.guide_ema else ""), "guide": eff_guide,
         "student_steps": int(a.student_steps), "mid_sigma": float(a.mid_sigma),
         "gan_w": a.gan_w, "demgrad_w": a.demgrad_w, "sharp_w": a.sharp_w, "syn_sharp_w": a.syn_sharp_w,
         "flat_w": a.flat_w, "anchor_w": a.anchor_w, "ttur": a.ttur,
-        "huber_c": a.huber_c, "bare_earth_c30": bool(a.bare_earth_c30),
+        "huber_c": a.huber_c, "bare_earth_c30": bool(a.bare_earth_c30), "coarse_deg_prob": coarse_deg_prob,
         "lv30_onpolicy": bool(lv30_net is not None), "onpolicy_prob": float(a.onpolicy_prob),
         "zero_worldclim": True,
     }
@@ -397,8 +407,9 @@ def main():
                 )
         stream = _fake_stream()
     else:
-        packs = LT.Packs(pack_paths, tmeta.get("land_share", 0.6), False, False, bare_earth_c30=a.bare_earth_c30)
-        print(json.dumps({"packs": packs.count, "device": str(dev), "bare_earth_c30": a.bare_earth_c30}), flush=True)
+        bed_dz_val = float(tmeta.get("bed_dz", LI.BED_DZ))
+        packs = LT.Packs(pack_paths, tmeta.get("land_share", 0.6), False, False, bare_earth_c30=a.bare_earth_c30, bed_dz=bed_dz_val)
+        print(json.dumps({"packs": packs.count, "device": str(dev), "bare_earth_c30": a.bare_earth_c30, "bed_dz": bed_dz_val}), flush=True)
         stream = batch_stream(lambda rng: packs.make_raw_batch(rng, a.batch, 4.0, family_balance=0.80, return_cmean=True),
                               seed=a.seed + 31 * (ect_done + dmd_done), workers=a.workers)
 
@@ -441,21 +452,25 @@ def main():
                 c30_in = c30.clone()
                 c30_syn = OP.synthesize_lv30_c30_gpu(lv30_net, lv30_meta, c30[idx_syn_g], gen, amp=a.amp, c_mean=cm[idx_syn_g], fam_oh=cv[idx_syn_g, 6:26])
                 c30_in[idx_syn_g] = c30_syn
-                # Recompute D8 drainage on synthesized c30 (NEVER leak GT coarse drainage!) & real residual vs syn coarse
-                import level_data as LD
+                # Recompute D8 drainage on synthesized c30 in parallel (NEVER leak GT coarse drainage!) & real residual vs syn coarse
+                from concurrent.futures import ThreadPoolExecutor
                 ar_in = ar.clone()
                 c_np = c30_syn.detach().cpu().numpy()
-                ar_syn = np.stack([np.log10(LD.area_m2(c_np[j])).astype(np.float32) for j in range(len(c_np))], axis=0)
+                if len(c_np) > 1:
+                    with ThreadPoolExecutor(max_workers=min(len(c_np), 8)) as ex:
+                        ar_syn = np.stack(list(ex.map(lambda x: np.log10(LD.area_m2(x)).astype(np.float32), [c_np[j] for j in range(len(c_np))])), axis=0)
+                else:
+                    ar_syn = np.log10(LD.area_m2(c_np[0])).astype(np.float32)[None]
                 ar_in[idx_syn_g] = torch.from_numpy(ar_syn).to(dev, non_blocking=True)
                 cop_syn = LI.up30_t(c30_syn, n=384, first=0)[:, sl_m, sl_m]
                 r_in = r.clone()
                 r_in[idx_syn_g] = (cop_real[idx_syn_g] + r[idx_syn_g]) - cop_syn
                 is_syn = do_syn_c.to(dev, non_blocking=True)
 
-        # Skip coarse blur ONLY on synthetic rows via per-row mask (aligned with level_train.py coarse_deg_prob=0.28!)
+        # Skip coarse blur ONLY on synthetic rows via per-row mask (default 0.0 for real cop30, 0.28 for bare_earth_c30)
         y, cond_sp, cond_vec = LT.assemble_gpu_batch(
             r_in, c30_in, ar_in, bd, cv, meta, H, drop, 0.12, gen,
-            coarse_deg_prob=0.28, skip_deg_mask=do_syn_c,
+            coarse_deg_prob=coarse_deg_prob, skip_deg_mask=do_syn_c,
         )
         return y, cond_sp, cond_vec, is_syn, h_real_clean
 
@@ -635,7 +650,7 @@ def main():
 
     # ==== PHASE B: Fixed-Normalizer DMD2 (5:1 TTUR, Split-FP32 <0.25) + MultiScaleDiscHead + Unpaired DemGrad ====
     t_log, nan_streak = time.time(), 0
-    seen_dmd, seen_gan, seen_dem, seen_anc, seen_f, seen_d = [], [], [], [], [], []
+    seen_dmd, seen_gan, seen_dem, seen_sh, seen_fl, seen_anc, seen_f, seen_d = [], [], [], [], [], [], [], []
     while dmd_done < a.dmd_steps:
         use_step2 = (a.student_steps >= 2) and (dmd_done % 4 != 3)
         for _ in range(a.ttur):
@@ -689,23 +704,33 @@ def main():
             loss_dem = OP.r3gan_g_loss(lr_dem, lf_dem)
 
         loss_sharp = torch.zeros((), device=dev)
-        if a.sharp_w > 0 and int(real_mask.sum()) >= 2:
-            loss_sharp = OP.pixel_sharpness_loss(
-                h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=0.10, deficit_mult=1.0,
-            )
+        loss_flat = torch.zeros((), device=dev)
+        if int(real_mask.sum()) >= 2:
+            if a.sharp_w > 0:
+                loss_sharp = OP.pixel_sharpness_loss(
+                    h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=0.10,
+                    deficit_mult=1.0, overshoot_mult=1.0, dx=7.5, min_deg=10.0, slope_sigma=2.0, unpaired=False,
+                )
+            if a.flat_w > 0:
+                loss_flat = (
+                    OP.flat_quietness_loss(h_gen_r[real_mask], h_real_clean[real_mask], dx=7.5, min_deg=0.0, max_deg=2.5, eps=0.02, unpaired=False, overshoot_mult=1.8, local_w=0.5)
+                    + OP.flat_quietness_loss(h_gen_r[real_mask], h_real_clean[real_mask], dx=7.5, min_deg=2.5, max_deg=5.0, eps=0.02, unpaired=False, overshoot_mult=1.8, local_w=0.5)
+                )
 
         loss_syn_sharp = torch.zeros((), device=dev)
         syn_mask = is_syn
-        if a.syn_sharp_w > 0 and int(syn_mask.sum()) >= 2:
-            loss_syn_sharp = OP.pixel_sharpness_loss(
-                h_gen_r[syn_mask], h_real_clean[syn_mask], scale_ref=0.10, deficit_mult=1.0,
-            ) * syn_mask.float().mean()
-
-        loss_flat = torch.zeros((), device=dev)
-        if a.flat_w > 0 and int(real_mask.sum()) >= 2:
-            loss_flat = OP.flat_quietness_loss(
-                h_gen_r[real_mask], h_real_clean[real_mask], dx=7.5, max_deg=3.0, eps=0.02,
-            )
+        if int(syn_mask.sum()) >= 2:
+            syn_frac = syn_mask.float().mean()
+            if a.syn_sharp_w > 0:
+                loss_syn_sharp = syn_frac * OP.pixel_sharpness_loss(
+                    h_gen_r[syn_mask], h_real_clean[syn_mask], scale_ref=0.10,
+                    deficit_mult=1.0, overshoot_mult=1.0, dx=7.5, min_deg=10.0, slope_sigma=2.0, unpaired=True,
+                )
+            if a.flat_w > 0:
+                loss_flat = loss_flat + syn_frac * (
+                    OP.flat_quietness_loss(h_gen_r[syn_mask], h_real_clean[syn_mask], dx=7.5, min_deg=0.0, max_deg=2.5, eps=0.02, unpaired=True, overshoot_mult=1.8, local_w=0.5)
+                    + OP.flat_quietness_loss(h_gen_r[syn_mask], h_real_clean[syn_mask], dx=7.5, min_deg=2.5, max_deg=5.0, eps=0.02, unpaired=True, overshoot_mult=1.8, local_w=0.5)
+                )
 
         nf_anc = B if (use_step2 and float(a.mid_sigma) < 0.25) else 0
         with torch.no_grad():
@@ -738,14 +763,17 @@ def main():
         seen_dmd.append(float(loss_dmd.detach()))
         seen_gan.append(float(loss_gan.detach()))
         seen_dem.append(float(loss_dem.detach()))
+        seen_sh.append(float((loss_sharp + loss_syn_sharp).detach()))
+        seen_fl.append(float(loss_flat.detach()))
         seen_anc.append(float(loss_anc.detach()))
 
         if dmd_done % a.log_every == 0 or dmd_done == a.dmd_steps:
             print(f"[Phase B lv75] G={dmd_done:4d}/{a.dmd_steps} | dmd={np.mean(seen_dmd):.4f} "
-                  f"gan={np.mean(seen_gan):+.3f} dem={np.mean(seen_dem):.3f} anc={np.mean(seen_anc):.4f} | "
+                  f"gan={np.mean(seen_gan):+.3f} dem={np.mean(seen_dem):.3f} sh={np.mean(seen_sh):.4f} "
+                  f"fl={np.mean(seen_fl):.4f} anc={np.mean(seen_anc):.4f} | "
                   f"fake={np.mean(seen_f):.4f} disc={np.mean(seen_d):.4f} | {(time.time()-t_log):.1f}s", flush=True)
             t_log = time.time()
-            seen_dmd, seen_gan, seen_dem, seen_anc, seen_f, seen_d = [], [], [], [], [], []
+            seen_dmd, seen_gan, seen_dem, seen_sh, seen_fl, seen_anc, seen_f, seen_d = [], [], [], [], [], [], [], []
 
         if a.exam_every and (dmd_done % a.exam_every == 0 or dmd_done == a.dmd_steps):
             sp = out / f"student-g{dmd_done}.pt"
