@@ -18,7 +18,9 @@ and longitude and their change along the cell's rows and columns. Sea (a point t
 lifted by its piece's lift. Both as Pilgrim's Earth bake does.
 
 `bake` writes a new layer beside the old one (real_exact/), only the tiles the old layer holds for Earth; a tile whose
-new mean is more than 200 m from the old tile's is another body's and is kept as it was. `swap` clones every block the
+new mean is more than 200 m from the old tile's is another body's and is kept as it was. Where the old tile read the
+mosaic's no-data value (open sea beyond the 30 m tiles: stored near -32,768 m plus the lift) the new tile is written:
+sea there is 0, as it is inside the tiles. `swap` clones every block the
 bake did not touch, moves the old layer away and the new one into its place. `check` draws the 30 m level from the old
 and the new layer at lidar places beside the lidar.
 """
@@ -44,6 +46,7 @@ MAGIC, VERSION = b"YSK240\0\0", 1
 HEAD = struct.Struct("<8sIIIIII")
 REC = 8 + 2 * C * C
 OTHER_BODY_M = 200.0
+NO_DATA_BELOW_M = -20000.0
 
 
 def read_block(path: Path) -> dict:
@@ -171,20 +174,22 @@ def _bake_block(job):
     bz, bx, keys, ent = job
     old = read_block(STORE / "real" / f"b_{bz}_{bx}.bin")
     tiles = dict(old)
-    done = kept = 0
+    done = kept = void = 0
     for i0 in range(0, len(keys), 32):                     # 32 tiles at a time: 2.1 million points
         new = exact_tiles(ent[i0:i0 + 32])
         for k, t in zip(keys[i0:i0 + 32], new):
             k = (int(k[0]), int(k[1]))
             if k not in old:
                 continue                                    # the old layer holds no tile here (off the tiles' cover)
-            if abs(float(t.mean()) - float(old[k].mean())) > OTHER_BODY_M:
+            if float(old[k].min()) < NO_DATA_BELOW_M:
+                void += 1                                   # the old tile read the mosaic's no-data value: open sea
+            elif abs(float(t.mean()) - float(old[k].mean())) > OTHER_BODY_M:
                 kept += 1
                 continue
             tiles[k] = t
             done += 1
     write_block(STORE / "real_exact" / f"b_{bz}_{bx}.bin", tiles)
-    return bz, bx, done, kept
+    return bz, bx, done, kept, void
 
 
 def earth_jobs(near: list | None = None) -> list:
@@ -230,15 +235,16 @@ def bake(workers: int, near: list | None, limit: int) -> None:
     if limit:
         todo = todo[:limit]
     print(json.dumps({"earth_blocks": len(jobs), "to_bake": len(todo), "tiles": int(sum(len(j[2]) for j in todo))}), flush=True)
-    done = kept = n = 0
+    done = kept = void = n = 0
     log = STORE / "real_exact" / "bake_log.jsonl"
     with ProcessPoolExecutor(workers, initializer=_one_thread) as ex, open(log, "a") as fh:
-        for bz, bx, d, k in ex.map(_bake_block, todo, chunksize=2):
-            done += d; kept += k; n += 1
-            fh.write(json.dumps({"b": [bz, bx], "tiles": d, "kept_other_body": k}) + "\n")
+        for bz, bx, d, k, v in ex.map(_bake_block, todo, chunksize=2):
+            done += d; kept += k; void += v; n += 1
+            fh.write(json.dumps({"b": [bz, bx], "tiles": d, "kept_other_body": k, "old_no_data": v}) + "\n")
             if n % 200 == 0 or n == len(todo):
                 fh.flush()
-                print(json.dumps({"blocks": n, "of": len(todo), "tiles": done, "kept_other_body": kept, "minutes": round((time.time() - t0) / 60, 1)}), flush=True)
+                print(json.dumps({"blocks": n, "of": len(todo), "tiles": done, "kept_other_body": kept, "old_no_data": void,
+                                  "minutes": round((time.time() - t0) / 60, 1)}), flush=True)
 
 
 def swap() -> None:
@@ -259,6 +265,7 @@ def swap() -> None:
         "made_by": "yomi-terrain stage_f/world_store240.py bake", "points_a_cell": SUB * SUB,
         "source": "bare-earth Copernicus 30 m tiles with drain corrections, bilinear, 8 x 8 means on the world's lattice",
         "tiles": int(sum(x["tiles"] for x in last.values())), "kept_other_body": int(sum(x["kept_other_body"] for x in last.values())),
+        "old_no_data_tiles_now_sea": int(sum(x["old_no_data"] for x in last.values())),
         "blocks": len(last), "files_cloned_from_old_layer": n}
     os.rename(old, STORE / "real_pilgrim")
     os.rename(new, old)
