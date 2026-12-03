@@ -82,6 +82,7 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 - Cached source papers: `build/review_2026-12-02/sources/` (ignored, 247 MB). Fuller scout reports: `build/review_2026-12-02/03_recovered_scouts.md` (ignored, written by the Antigravity agent from this session's transcript).
 - Scratch and outputs: `build/atlas/`. Run log: `build/atlas/run_log.md`.
 - Disk is under the owner's 1 TB line (400 GiB free). No downloads.
+- Timings taken at 22:26 on 2 Dec for open question 1 (timing only, nothing kept): world build and load 2.7 s; whole world read at 240 m (640 x 640 cells) 5.8 s; the implicit river solver on that grid 51 ms per 2,500-year step (62 ms with its talus step), so 250 kyr in 5 to 6 s; one 256 x 256 cascade block 0.65 s at 7.5 m and 0.37 s at 1.875 m. The explicit cliff solver costs 3.7 ms per one-year step on 48,000 cells.
 - Read the clock (`date`) before writing a time in this file or in the run log. Several earlier times were written from memory and were wrong.
 - The paper's PDF with its figures is at `build/review_2026-12-02/sources/pdfs3/ward.pdf` (Figures 12 to 14 on pages 14 to 16).
 
