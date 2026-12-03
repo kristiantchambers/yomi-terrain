@@ -4,7 +4,9 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**1.3** Cliff solver on canonical tests (milestone M1). **Open and stopped** on 2 Dec at 22:22: the owner interrupted the runs and asked what long solver runs are for if the terrain must be generated in real time. A stop report is posted in the conversation. No step after 1.2 is closed. Do not resume before the owner answers the open question below.
+**1.3** of the rewritten contract: close the offline branch and freeze the budgets (milestone M1). **Not started.**
+
+The contract was rewritten around real-time generation on 2 Dec at 23:00, after the owner chose option 1 of the stop report ("1"). The first version's step 1.3 (cliff solver on canonical tests) was stopped at 22:22 during attempt 1 and is not resumed. Steps 1.1 and 1.2 stay closed. The goal run that was active was written for the first version; the new steps start when the owner starts a run for the rewritten contract.
 
 ## Closed steps
 
@@ -30,7 +32,8 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Attempts used
 
-- Step 1.3, attempt 1 of 3 (2 Dec, 21:27 to 22:22). The paper's rule set written anew in `physics/cliff_retreat.py`, with the slope-threshold rule and the present undermining rule as two failure rules. T0 passes. T1 fails for both: no finished run has one cliff on more than 4 % of transects; in the 2,000 m wide slope-threshold runs the caprock is gone by 300 kyr; the turned undermining run shows a comb. T3 and T4 cannot be judged, T5 was not run. Four of eleven runs were stopped unfinished. Cause of the collapse not diagnosed. Evidence: `docs/evidence/2026-12-02-atlas-m1-1.3/`.
+- None on the rewritten steps.
+- First version, step 1.3 (dropped by the rewrite), attempt 1 (2 Dec, 21:27 to 22:22). The paper's rule set written anew in `physics/cliff_retreat.py`, with the slope-threshold rule and the present undermining rule as two failure rules. T0 passes. T1 fails for both: no finished run has one cliff on more than 4 % of transects; in the 2,000 m wide slope-threshold runs the caprock is gone by 300 kyr; the turned undermining run shows a comb. T3 and T4 cannot be judged, T5 was not run. Four of eleven runs were stopped unfinished. Cause of the collapse not diagnosed. Evidence: `docs/evidence/2026-12-02-atlas-m1-1.3/`.
 
 ## Frozen values
 
@@ -51,7 +54,7 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 6. Quad limit: the Blender script refuses a job whose heightfields total more than 1.8 M quads. That is stricter than "1.8 M per heightfield" and is kept.
 7. Step 1.1: erodibility and the cliff flag are carried by two rock classes (Ward, Berlin & Anderson 2011, Table III), not by a number per unit. Joint spacing and parting are unset because no source has been read. This is a gap against the step as written.
 8. Step 1.1: the datum is the top of the Kayenta Formation at the highest 960 m cell within five cells of the 2A pin. It uses the pin to choose a world point, and nothing else of the panel.
-9. Step 1.1: plate 2A of the atlas script is a placeholder until step 1.5, and the handover's proof driver is deleted. `refine_canyon_nested` is kept but nothing calls it.
+9. Step 1.1: plate 2A of the atlas script is a placeholder until step 1.6 of the rewritten contract, and the handover's proof driver is deleted. `refine_canyon_nested` is kept but nothing calls it.
 10. Step 1.2: the lithology cannot give the share of steep ground by elevation, so the beds channel is dropped (zeros, told 0), as R7 prescribes.
 11. Step 1.2: the fixes sit behind one switch that is off by default, so other panels keep the ground they had. The owner decides at G1 whether it becomes the only path.
 12. Step 1.2: `physics/nested_state.py` is deleted although appendix A said keep (contract Changes, step 1.2).
@@ -71,31 +74,30 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Open questions for the owner
 
-1. The contract puts process solvers at 240 m and 30 m and a physics pass after each net on the 2A path. A solver with rivers needs its whole drainage basin, so none of that can run as the streamer asks for ground. Should the contract be rewritten around real-time generation (physics only in the whole-world 960 m and 240 m states at world build; cliffs below that from the cascade, which would need a rock input it can be given on the fly and therefore retraining, a stop under rule R7), or should M1 be finished as written, as an offline showcase of one province?
-2. If M1 continues as written: the T1 criterion "lower slope near 34 degrees" is the field value; the paper's own model profiles are steeper (its Figure 14). Keep it, or judge T1 against the paper's figures?
+1. Training is not approved. Stage B of rule R7 (a rock input added to the nets by warm-start expansion, then distillation and export) comes up only if the truth arm of step 1.4 fails. It needs the owner's written go-ahead naming the compute units.
+2. The world's canyon at the 2A pin is deeper than the reference (1,290 m of relief in the 10 km square against about 710 m at Dead Horse Point). A river pass cannot make it shallower. Accept a deeper canyon judged for its forms, or approve another pin?
+3. The two budgets of rule R13 (30 s for the world build; block times not more than 10 % above today's) are my proposal. The owner can set other numbers.
 
 ## Notes for the next session
 
 - Interpreter: `/Users/krisalberic/Code/Pilgrim/build/td-venv/bin/python`. Limit every process to 6 threads (`OMP_NUM_THREADS=6 OPENBLAS_NUM_THREADS=6 MKL_NUM_THREADS=6 VECLIB_MAXIMUM_THREADS=6 NUMBA_NUM_THREADS=6`).
-- World: `UnifiedWorld.from_preset("yomi_prime", size=160, seed=42, mode_30m="unified_ane", g2_mode="ane")`. For anything on the 2A path from step 1.4 on, add `as_trained_inputs=True`. Loads in 2 s. Reading all six rings for one view takes about 25 s; one render about 15 s.
+- World: `UnifiedWorld.from_preset("yomi_prime", size=160, seed=42, mode_30m="unified_ane", g2_mode="ane")`. For anything on the 2A path from step 1.5 on, add `as_trained_inputs=True`. Loads in 2 s. Reading all six rings for one view takes about 25 s; one render about 15 s.
 - The framing rule on the unmodified world at the 2A pin gives two views looking west; the 10 km square there has 1,290 m of relief (the real tile: 710 m). At 240 m cells over 30.7 km the world has 1,791 m of relief and the real ground 727 m. The pin sits at the head of a canyon cut into a plateau at about 2,300 m; the canyon floor falls to 559 m at the south-west corner of that square.
 - Cached source papers: `build/review_2026-12-02/sources/` (ignored, 247 MB). Fuller scout reports: `build/review_2026-12-02/03_recovered_scouts.md` (ignored, written by the Antigravity agent from this session's transcript).
 - Scratch and outputs: `build/atlas/`. Run log: `build/atlas/run_log.md`.
 - Disk is under the owner's 1 TB line (400 GiB free). No downloads.
-- Timings taken at 22:26 on 2 Dec for open question 1 (timing only, nothing kept): world build and load 2.7 s; whole world read at 240 m (640 x 640 cells) 5.8 s; the implicit river solver on that grid 51 ms per 2,500-year step (62 ms with its talus step), so 250 kyr in 5 to 6 s; one 256 x 256 cascade block 0.65 s at 7.5 m and 0.37 s at 1.875 m. The explicit cliff solver costs 3.7 ms per one-year step on 48,000 cells.
+- Timings taken at 22:26 on 2 Dec for the real-time question (timing only, nothing kept; rule R13 quotes them): world build and load 2.7 s; whole world read at 240 m (640 x 640 cells) 5.8 s; the implicit river solver on that grid 51 ms per 2,500-year step (62 ms with its talus step), so 250 kyr in 5 to 6 s; one 256 x 256 cascade block 0.65 s at 7.5 m and 0.37 s at 1.875 m. The explicit cliff solver costs 3.7 ms per one-year step on 48,000 cells.
 - Read the clock (`date`) before writing a time in this file or in the run log. Several earlier times were written from memory and were wrong.
 - The paper's PDF with its figures is at `build/review_2026-12-02/sources/pdfs3/ward.pdf` (Figures 12 to 14 on pages 14 to 16).
 
 ## Findings that later steps must face
 
-- The plateau top is level at about 2,300 m while the beds dip at 1.75 degrees, so it cuts across about 415 m of section in 13 km east of the pin. 45 % of the ground above 2,200 m in the 30.7 km square lies on slope-class units. The 960 m state that holds it there is frozen. Step 1.4 has to say what a process model does with that.
+- The plateau top is level at about 2,300 m while the beds dip at 1.75 degrees, so it cuts across about 415 m of section in 13 km east of the pin. 45 % of the ground above 2,200 m in the 30.7 km square lies on slope-class units. The 960 m state that holds it there is frozen. Step 1.5 has to say what a whole-world pass does with that.
 - The canyon at the pin exposes about 1,000 m of section, down into the upper Hermosa. The real square has 710 m of relief.
 - A fault with 190 m of throw passes about 250 m from the pin and is drawn by the lithology function as a bend about a kilometre wide.
-- The 7.5 m net's drainage plane needs the upstream area of each 30 m cell with the area entering the window included. Step 1.4 must store it with the refined 30 m level (`set_refined(..., log10_area_m2=...)`).
-- `yomi_cliff_bench.h` computes bed heights from its own dip and fold. Whatever solver stays after step 1.3 must take bed heights from the lithology function.
+- The 7.5 m net's drainage plane needs the upstream area of each 30 m cell with the area entering the block included. Under rule R13 no 30 m window is stored, so that area has to come from a whole-world grid made at world build. Steps 1.5 and 1.6 must settle how; `set_refined` may then hold whole-world levels only.
+- The river pass of step 1.5 must take rock from the lithology function at the current surface, not from a column of its own. The exam fixtures for step 1.4 are those of `stage_f/exam.py`, `stage_f/exam30.py` and `stage_f/exam_walk.py`; a held-out 7.5 m box `canyonlands-x61y426` lies next to the Dead Horse Point tile.
 
 ## Next action
 
-Wait for the owner's answer to open question 1. Nothing is running.
-
-If the answer is to continue step 1.3 as written, attempt 2 starts with a diagnosis, not a new rule: run `ward_10` to 300 kyr with surfaces saved every 20 kyr and read `failures_per_kyr` and `failures_peak_in_one_step_per_kyr` (added to `run_retreat` after attempt 1) to see whether the caprock is lost to a chain of failures inside one step or to canyon heads. One 10 m run of 400 kyr takes about 28 minutes on one thread.
+Step 1.3 of the rewritten contract, once the owner starts the run: delete `physics/cliff_retreat.py`, the cliff runs of `stage_f/atlas_canonical.py` (T0 stays) and `physics/native/yomi_cliff_bench.h` with its bindings and self-test, one commit per file; mark deviations D5 to D15 as belonging to deleted code; take the deleted files off the lint lists; write `stage_f/atlas_timing.py` and freeze its table in appendix B of the contract. Nothing is running.
