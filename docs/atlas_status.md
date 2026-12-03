@@ -4,9 +4,11 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**3.1** of milestone M3 (cliffs at Dead Horse Point, on Pilgrim's world): the chain on the game's own cells, and the budgets. Not started; it starts when the owner starts the goal run for M3. M3 was written on 3 Dec at 11:06 on the owner's choice. M2 is closed, with its cave part not done. M1 stays suspended.
+**M3 as written will not start.** An outside review (Gemini, 3 Dec) and the run it asked for showed that most of the missing cliffs come from drawing the 30 m level from 240 m ground: given real 30 m ground, the existing finer models keep most of them (addendum in `docs/evidence/2026-12-03-atlas-m2/README.md`).
 
-M3's steps: 3.1 the chain and budgets; 3.2 real rock under real ground; 3.3 the 30 m pass; 3.4 the 7.5 m and 1.875 m pass; 3.5 the whole chain and a place the passes never saw; 3.6 gate G3. Nothing in Pilgrim is changed.
+The owner's direction of 3 Dec (it outranks the contract's M3): no better 30 m model is trained, the models are given the right input; nothing is done inside Pilgrim's repository; its world is taken here and the upgraded version is built here; which trained exports are best is not settled.
+
+Done under that direction so far: this repository's copy of the world at `build/world/world-r77-real` (taken from Pilgrim at `bbd7ff8ec`; the measuring tool reads it); a first comparison of two model sets on real 30 m ground (same evidence folder, last section). Next: both sets through one runtime on the same input, and this repository's streamer serving the copied world with real 30 m ground on its real cells.
 
 ## Closed steps
 
