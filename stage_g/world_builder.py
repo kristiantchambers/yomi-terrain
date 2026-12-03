@@ -2161,6 +2161,14 @@ def build_multi_biome_world(
                 PH.IntrusionSpec(kind=2, cx=neck_cx, cy=neck_cy, cz=950.0, rx=1400.0, ry=1400.0, rz=900.0, hardness=0.96),
                 PH.IntrusionSpec(kind=1, cx=0.72 * span_m_yp, cy=0.68 * span_m_yp, cz=1250.0, rx=4500.0, ry=4200.0, rz=650.0, hardness=0.94, dome_lift_m=140.0),
             ],
+            # The plateau province's rock column and its one datum (docs/atlas_contract.md, step 1.1). The datum is
+            # the top of the Kayenta Formation at the highest ground of this 960 m world within five cells of the
+            # canyon pin: cell (row 132, col 113), 2,310 m. Lohman 1974 has the Kayenta capping most high mesas.
+            # The column does not enter the hardness used to build this 960 m world; that still comes from the
+            # periodic beds of the native function.
+            column=PH.PLATEAU_COLUMN,
+            datum_unit="Kayenta Formation",
+            datum_xyz_m=(108960.0, 127200.0, 2310.0),
         )
         litho_s = PH.eval_lithology_surface(h, 0.0, 0.0, G.PLAN_DX, litho_yp)
         hard_960 = litho_s["hardness"].copy()
