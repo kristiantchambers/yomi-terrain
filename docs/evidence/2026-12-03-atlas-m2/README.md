@@ -164,3 +164,43 @@ One real place, one landform kind, physics and models together, judged against t
 3. **Where the code lives.** Written and tested here against lidar, behind the same call shape as Pilgrim's levels,
    then moved into `runtime/tdrt` once judged. Another agent is rewriting `runtime/tdrt` today; writing there now
    would collide with it.
+
+## Addendum, 3 Dec 11:47: after an outside review (Gemini), and one more run
+
+The owner had this work reviewed. I checked the review's main claims against the code and my saved arrays; these hold, and they change what the pages above say.
+
+**The 30 m level is where most of the gap comes from, and real 30 m ground closes most of it.** Run: `stage_f/atlas_pilgrim.py parent30`, the same 7.5 m and 1.875 m calls on the same windows, with Copernicus GLO-30 (on disk in Pilgrim's `build/sources-1920/earth30`, not shown by the game) as the 30 m parent. Sheets `parent30_<place>_<level>.jpg`: lidar, the game as drawn today, the game's models on real 30 m ground.
+
+| place | level | over 30 deg: lidar / game today / on real 30 m (%) | over 45 deg (%) | over 60 deg (%) | relief under 8 cells RMS (m) | height difference from lidar RMS: today / on real 30 m (m) |
+|---|---|---|---|---|---|---|
+| arches | 7.5 m | 1.24 / 0.04 / 1.06 | 0.35 / 0.0 / 0.15 | 0.03 / 0.0 / 0.01 | 2.878 / 1.286 / 2.684 | 4.8 / 1.3 |
+| arches | 1.875 m | 3.22 / 0.39 / 3.25 | 1.02 / 0.01 / 0.83 | 0.41 / 0.0 / 0.16 | 1.311 / 0.51 / 1.027 | 6.5 / 1.9 |
+| crater_lake | 7.5 m | 16.79 / 13.86 / 15.82 | 4.45 / 4.03 / 4.99 | 1.63 / 0.6 / 1.02 | 8.267 / 5.767 / 6.92 | 15.6 / 9.8 |
+| crater_lake | 1.875 m | 25.93 / 25.01 / 23.95 | 6.0 / 10.31 / 9.33 | 3.02 / 2.08 / 2.29 | 3.395 / 2.121 / 2.118 | 19.8 / 14.3 |
+| dead_horse_point | 7.5 m | 33.21 / 24.34 / 31.63 | 10.92 / 4.0 / 8.34 | 3.87 / 0.84 / 2.71 | 14.42 / 8.676 / 13.288 | 27.2 / 12.9 |
+| dead_horse_point | 1.875 m | 32.02 / 25.11 / 31.1 | 11.35 / 4.17 / 8.38 | 5.36 / 1.1 / 2.66 | 5.186 / 2.012 / 3.195 | 27.4 / 13.1 |
+| death_valley | 7.5 m | 0.02 / 0.02 / 0.03 | 0.0 / 0.0 / 0.0 | 0.0 / 0.0 / 0.0 | 0.504 / 1.022 / 0.478 | 11.4 / 0.3 |
+| death_valley | 1.875 m | 0.03 / 0.01 / 0.02 | 0.0 / 0.0 / 0.0 | 0.0 / 0.0 / 0.0 | 0.172 / 0.198 / 0.142 | 7.4 / 0.3 |
+| devils_postpile | 7.5 m | 15.76 / 6.43 / 12.9 | 1.36 / 0.27 / 0.83 | 0.09 / 0.0 / 0.05 | 6.318 / 4.285 / 5.83 | 14.4 / 4.2 |
+| devils_postpile | 1.875 m | 10.36 / 5.27 / 7.08 | 0.86 / 0.45 / 0.56 | 0.22 / 0.02 / 0.12 | 1.173 / 0.802 / 0.95 | 12.8 / 4.2 |
+| great_sand_dunes | 7.5 m | 16.43 / 5.75 / 15.52 | 1.14 / 0.26 / 1.07 | 0.31 / 0.01 / 0.17 | 5.812 / 3.264 / 5.477 | 13.9 / 2.3 |
+| great_sand_dunes | 1.875 m | 5.04 / 2.53 / 4.62 | 0.44 / 0.12 / 0.54 | 0.2 / 0.02 / 0.2 | 0.971 / 0.492 / 0.88 | 7.2 / 1.8 |
+| yosemite | 7.5 m | 21.94 / 16.4 / 21.0 | 7.1 / 5.0 / 6.37 | 3.29 / 1.59 / 2.68 | 11.619 / 7.463 / 11.178 | 26.2 / 13.9 |
+| yosemite | 1.875 m | 17.3 / 15.58 / 18.12 | 2.97 / 1.49 / 2.42 | 0.82 / 0.19 / 0.51 | 1.226 / 0.895 / 1.063 | 12.7 / 4.7 |
+
+At 30 m itself, on the squares of the 30 m table above: ground over 45 degrees at Dead Horse Point is 7.28 % in lidar, 6.59 % in Copernicus, 3.41 % in the game's 30 m level; the height difference from lidar is 11.5 m RMS for Copernicus and 24.4 m for the game. What is still wrong on real 30 m ground (I looked at the two Dead Horse Point sheets only): at 1.875 m the cliff line and ledges are soft and the butte's rough top is smooth, and ground over 60 degrees is 2.7 % against 5.4 %.
+
+**Corrections to the pages above.**
+
+- Gap 1's layer: the cliffs are lost because the game draws its 30 m level from 240 m ground; given real 30 m ground the same finer models keep most of them.
+- Gap 3, Death Valley: the pan lies below sea level; the world gives its cell a real weight of 0.601 and blends in planned ground. The game's ground there is 39 m too high in the mean (-34.0 m against -73.0 m), which my mean-removed difference hid. The channels are not the 30 m model's alone.
+- "On real ground the far level only does drainage": it does drainage only on every ground of this world, real or not, whenever the learnt 30 m level is loaded (`far_window_real` returns `landform_is_level_`). My explanation by the karst cell's real weight was wrong.
+- "Rock reaches fine ground only through the 7.5 m model": wrong. The walking model also takes beds (my own run log shows it), river beds take a resistance per rock, and the voxel code breaks steep rock by its kind and undercuts strata.
+- "The cave network can only be drawn inside the game": wrong. Pilgrim's cave grower is plain C++ with no Godot in it and could have been built here as a bench. I did not try.
+- The light in every picture comes from the lattice's lower left, not its upper left (a sign error in `hillshade`; both panels of a pair share it).
+- Lidar "at 7.5 m" was averaged over 8 m blocks (`round(7.5)` gives 8) and then read bilinearly, which smooths the real ground slightly.
+- The 0.47 m level was run on a 1,024-cell lattice; the game's foot cell is 448 cells. Its 0.65 s is not the game's call time.
+- The dunes' window was found on the folder's second lidar tile, while `places.json` names the first.
+- A curved dark scar at the lower right of the game's 1.875 m panel in `near_devils_postpile.jpg` is not in my list.
+- The voxel rock, overhangs and stream cuts the game adds within about 2 m are not in any picture here; the 0.47 m sheets cannot stand for what the game shows on steep rock.
+- Puerto Rico's closed-hollow share is not a target for tower karst.
