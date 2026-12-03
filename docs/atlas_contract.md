@@ -1,3 +1,6 @@
+> [!WARNING]
+> **SUPERSEDED / ARCHIVED (3 Dec 2026).** Do NOT follow M1 or M3 in this file. M1 (`yomi_prime`) and M3 (post-model cliff passes) were cancelled after proving the 30 m loss came from Pilgrim's softened 240 m store, not the models. Read [docs/atlas_status.md](atlas_status.md) and [docs/handoff_2026-12-03_to_gemini.md](handoff_2026-12-03_to_gemini.md) for the active plan.
+
 # Atlas takeover contract
 
 Written 2 Dec 2026 by Claude for the owner. It governs the takeover of the pure-clay `yomi_prime` atlas from the Antigravity agent. It takes effect when the owner starts the goal run. The owner's newest message outranks it. Only the owner can relax a term; every change is recorded at the bottom. **Rewritten on 2 Dec 2026 around real-time generation, at the owner's choice** (Changes, last entry): rule R13 is new, rules R2, R3, R4 and R7 are changed, and milestone M1 is replaced from step 1.3 on. **Changed again on 3 Dec 2026, at the owner's direction, to the unified stack of `docs/terrain_stack.md`:** physics and models at every level, and milestone M1 is now one vertical slice through all of them.
