@@ -1,0 +1,66 @@
+{
+ "as_found": {
+  "7.5": {
+   "relief": 912.6,
+   "median_slope": 12.67,
+   "over25": 26.9,
+   "over40": 7.79,
+   "over50": 1.94
+  },
+  "1.875": {
+   "relief": 526.8,
+   "median_slope": 27.86,
+   "over25": 57.1,
+   "over40": 18.7,
+   "over50": 6.49
+  },
+  "0.46875": {
+   "relief": 252.0,
+   "median_slope": 33.18,
+   "over25": 71.96,
+   "over40": 30.59,
+   "over50": 12.4
+  }
+ },
+ "as_trained": {
+  "7.5": {
+   "relief": 912.4,
+   "median_slope": 12.67,
+   "over25": 26.81,
+   "over40": 7.63,
+   "over50": 1.83
+  },
+  "1.875": {
+   "relief": 525.9,
+   "median_slope": 27.86,
+   "over25": 57.1,
+   "over40": 18.4,
+   "over50": 6.17
+  },
+  "0.46875": {
+   "relief": 252.0,
+   "median_slope": 33.43,
+   "over25": 72.57,
+   "over40": 31.27,
+   "over50": 12.71
+  }
+ },
+ "identity_max_abs_m": 0.0,
+ "bump_response": {
+  "max_m": 68.5,
+  "cells_changed_share": 0.1312
+ },
+ "refined_30_read_back_max_abs_m": 0.0,
+ "difference_7.5": {
+  "rms_m": 0.391,
+  "max_abs_m": 12.93
+ },
+ "difference_1.875": {
+  "rms_m": 0.855,
+  "max_abs_m": 13.87
+ },
+ "difference_0.46875": {
+  "rms_m": 0.952,
+  "max_abs_m": 8.89
+ }
+}
