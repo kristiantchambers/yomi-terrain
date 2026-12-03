@@ -12,7 +12,7 @@ Made by `python stage_f/atlas_sheet.py baseline2a` at commit `5f32f5e` of branch
 
 ## How the pictures were made
 
-- One framing rule (`stage_f/atlas_frame.py`) run on a 10 km square of each terrain at 30 m cells. No camera or sun was placed by hand. The rule picks its own subject on each terrain, so the two columns do not show the same kind of place by construction: on the real tile it looks east off a canyon rim, on the world it looks west off a mountain ridge.
+- One framing rule (`stage_f/atlas_frame.py`) run on a 10 km square of each terrain at 30 m cells. No camera or sun was placed by hand. The rule picks its own subject on each terrain, so the two columns do not show the same kind of place by construction: on the real tile it looks east off a canyon rim, on the world it looks west from above the upper wall of a canyon, down into it.
 - One render job (`stage_f/pure_renderer.py`): one diffuse clay material, one sun, a sky. No water, no meshes, no haze, no displacement. `atlas_sheet.audit_job` checks this on every job.
 - Real rings at 1, 2, 4, 8, 16 and 32 m cells; world rings at 0.94, 1.875, 3.75, 7.5, 15 and 30 m. Each ring ends where one cell spans one pixel. Fine data is only ever averaged. Real ground beyond the 1 m tile comes from the 3DEP 10 m product.
 - In the 7.5 m ladder the real side has 8 m cells, because the 1 m tile averages exactly to 8 m and not to 7.5 m.
@@ -39,7 +39,16 @@ Alarm-style numbers only. They can show a gap. They do not grade anything.
 
 ## Where the mesas and cliff lines go missing
 
-At 240 m cells, the coarsest level looked at. The real ground at 240 m is already a set of flat surfaces at a few fixed heights, cut by narrow branching canyons and bounded by long continuous scarps. The world at 240 m around the pin is one smooth plain with a ridge crossing it, and the ridge carries evenly spaced ribs at right angles to its crest. It has no flat-topped block, no scarp line and no canyon. It also has two and a half times the relief of the real square (1,791 m against 727 m) and less than half the median slope. The 30 m and 7.5 m levels add valleys and gullies to that ridge but inherit its shape: at 30 m the world has a third of the real share of ground steeper than 40 degrees (2.9 % against 10.3 %), and nowhere a level bench, a cliff band that holds its height along a wall, or a rim. So the finer levels are not where the canyon rim is lost. It was never in the 240 m state they are conditioned on.
+Corrected on 2 December at step 1.1. The first version of this section read the 240 m hillshade with its relief upside down and said the world there was a plain crossed by a ridge, with no flat-topped block and no canyon. The heights say otherwise, and the paragraph below replaces it.
+
+At 240 m cells the world around the pin is a plateau at about 2,200 to 2,350 m (53 % of the 30.7 km square lies above 2,200 m) cut by one canyon that runs in from the south-west corner, where its floor is at 559 m, and heads near the pin. So the coarse layout of a plateau and a canyon is present. What is missing at 240 m:
+
+- The canyon is about 1,700 m deep at the edge of the square. The real square has 727 m of relief in all.
+- Each wall is a single slope from rim to floor, cut by evenly spaced side gullies at right angles to the canyon. There is no bench part-way down, and no scarp that keeps its height along the wall. The real ground at 240 m is already a set of flat surfaces at a few fixed heights bounded by long continuous scarps.
+- The plateau top has nothing on it: no shallow drainage, no second level, no outlier. The real upland is cut by narrow branching canyons.
+- There is one trunk canyon with no tributary canyons. The real square has several orders of them.
+
+The 30 m and 7.5 m levels add ridges and gullies to those walls but keep their shape: at 30 m the world has less than a third of the real share of ground steeper than 40 degrees (2.9 % against 10.3 %), and nowhere a level bench, a cliff band that holds its height along a wall, or a sharp rim. So the stepped walls are not lost at the fine levels. They are absent from the 240 m state those levels are conditioned on.
 
 ## What looks wrong in these pictures themselves
 
