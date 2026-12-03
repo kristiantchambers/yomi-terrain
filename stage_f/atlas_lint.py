@@ -83,7 +83,6 @@ PANEL_PATHS: dict[str, list[str]] = {
         "stage_f/infinite_streamer.py",
         "physics/__init__.py",
         "physics/engine.py",
-        "physics/nested_state.py",
         "physics/native/yomi_common.h",
         "physics/native/yomi_lithology.h",
         "physics/native/yomi_cliff_bench.h",
