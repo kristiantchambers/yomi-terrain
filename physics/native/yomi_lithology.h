@@ -62,7 +62,9 @@ struct LithologyVolume {
 
     inline LithologySample eval(double wx, double wy, double wz) const {
         LithologySample out{};
-        // 1) Check embedded magmatic intrusions FIRST + compute laccolith strata doming lift
+        // 1) Intrusions first, and the lift of the beds over a laccolith.
+        // lithology: ellipsoids, a neck and a dike at fixed world positions. The lift falls off as a Gaussian of
+        // distance and the outlines are roughened with value noise. Invented structure, from no source.
         double dome_lift = 0.0;
         for (const auto& m : intrusions) {
             double dx = wx - m.cx;
@@ -122,7 +124,8 @@ struct LithologyVolume {
             }
         }
 
-        // 2) Compute 3D tectonic deformation: regional dip + anticline/syncline folds + explicit 3D fault throws!
+        // 2) Regional dip and folds.
+        // lithology: two sine folds across the fold axis, their phase shifted by value noise. Invented structure.
         const double cf = std::cos(p.fold_az_rad), sf = std::sin(p.fold_az_rad);
         const double u_fold = wx * cf + wy * sf;
         const double v_fold = -wx * sf + wy * cf;
@@ -132,6 +135,8 @@ struct LithologyVolume {
             0.25 * std::sin(2.0 * PI * (u_fold * 2.1 + 0.35 * v_fold) / std::max(p.fold_wl_m, 100.0) - 0.7 * phase_warp)
         );
 
+        // lithology: each fault offsets the beds by its throw, tapering to zero at its ends. A tanh sets the width
+        // of the step across the fault plane and a Gaussian the width of the damage zone. Invented structure.
         double fault_z = 0.0;
         double f_damage = 0.0;
         for (const auto& f : faults) {
@@ -150,7 +155,9 @@ struct LithologyVolume {
             if (dmg > f_damage) f_damage = dmg;
         }
 
-        // 3) Conjugate aperiodic tectonic joint sets + discrete joint-block vertical throw!
+        // 3) Two joint sets and a small vertical throw of each joint block.
+        // lithology: fixed azimuths; the position, persistence and throw of each joint come from a hash of its
+        // number, and value noise bends the lines. Invented structure, from no source.
         double j_dmg = 0.0;
         double j_throw = 0.0;
         if (p.joint_spacing_m > 0.5) {
@@ -195,7 +202,10 @@ struct LithologyVolume {
             j_throw = p.joint_throw_m * hash2_signed(blk[0], blk[1], p.seed + 409);
         }
 
-        // 4) Deformed stratigraphic elevation -> aperiodic alternating hard caprock / soft shale beds!
+        // 4) Stratigraphic height, then hardness from repeating beds.
+        // lithology: every bed_period_m a hard band over a soft one, each with hashed position, thickness and
+        // hardness. Invented. The frozen 960 m world was built with this hardness. The plateau province's named
+        // units (PLATEAU_COLUMN in physics/engine.py) are looked up from z_strat and do not use these beds.
         const double z_strat = wz - p.dip_x * wx - p.dip_y * wy - fold_z - dome_lift - fault_z + j_throw;
         const double bp = std::max(p.bed_period_m, 2.0);
         const double u_b = z_strat / bp;
@@ -203,7 +213,8 @@ struct LithologyVolume {
         const double f_b = u_b - double(bid);
         const uint64_t bs = p.seed ^ 0x7F4A7C159E3779B9ULL;
 
-        // Every formation has a resistant caprock band (hard sandstone/limestone) over a weaker shale slope
+        // lithology: the hard band of each repeating bed and a thinner second one, positions and hardness hashed
+        // from the bed number, edges eased with smoothstep. Invented.
         const double cap_lo = 0.54 + 0.16 * (0.5 + 0.5 * hash2_signed(bid, 11, bs));
         const double cap_thick = 0.20 + 0.14 * (0.5 + 0.5 * hash2_signed(bid, 29, bs));
         const double cap_hi = std::min(0.95, cap_lo + cap_thick);
@@ -219,7 +230,7 @@ struct LithologyVolume {
         const double bed_h = r_shale + (r_cap - r_shale) * clampd(cap_w + sub_cap, 0.0, 1.0);
         double hard = 0.55 + p.strata_contrast * (bed_h - 0.55);
 
-        // Damage along faults & joints weakens rock locally -> real slot canyons, fault scarps, sea caves!
+        // Rock near a fault or a joint is made weaker.
         const double total_dmg = clampd(std::max(f_damage, j_dmg * p.joint_weakness), 0.0, 0.92);
         hard = clampd(hard * (1.0 - 0.72 * total_dmg), 0.08, 1.0);
 
