@@ -189,6 +189,83 @@ class IntrusionSpec:
     dome_lift_m: float = 0.0
 
 
+@dataclass(frozen=True)
+class RockClass:
+    """Rock properties of one class, as printed in Table III of Ward, Berlin & Anderson 2011
+    (Earth Surf. Process. Landforms 36, 1023-1043). Their caprock is Book Cliffs sandstone and their substrate is
+    Mancos Shale. Using the two classes for the units below is an assumption of this file, not a measurement."""
+    name: str
+    k_fluvial: float           # fluvial erodibility constant, 1/(m/yr) as printed, stream power exponents m = n = 1
+    regolith_rate_m_yr: float  # bare-rock regolith production rate
+    regolith_depth_m: float    # e-folding depth for the falloff of regolith production
+    rockfall_slope: float      # slope (m/m) above which a cell is a rockfall source; inf: never
+
+
+ROCK_CLASSES: dict[str, RockClass] = {
+    "cliff": RockClass("caprock (rocktype 1)", 1.0e-7, 1.0e-6, 0.003, 3.0),
+    "slope": RockClass("default substrate (rocktype 0)", 5.0e-6, 0.01, 0.01, float("inf")),
+}
+
+FT = 0.3048
+
+
+@dataclass(frozen=True)
+class RockUnit:
+    name: str
+    thickness_ft: tuple[float, float] | None  # published range; None: open-ended
+    thickness_m: float                        # the value used; inf: open-ended
+    rock_class: str                           # key of ROCK_CLASSES
+    basis: str                                # where the thickness and the class come from
+    joint_spacing_m: float | None = None      # None: no source read yet
+    parting_m: float | None = None            # None: no source read yet
+
+
+def _unit(name: str, lo_ft: float, hi_ft: float, rock_class: str, basis: str) -> RockUnit:
+    """A unit whose thickness is the midpoint of its published range."""
+    return RockUnit(name, (lo_ft, hi_ft), 0.5 * (lo_ft + hi_ft) * FT, rock_class, basis)
+
+
+# The rock column of the plateau province, oldest first.
+#
+# Source: S. W. Lohman, 1974, The Geologic Story of Canyonlands National Park, U.S. Geological Survey Bulletin 1327,
+# figure 9 ("Rock column of Canyonlands National Park"), read on 2 Dec 2026. Order and thickness ranges (feet) are as
+# printed there. Three things below are not in the figure and are choices of this file:
+#   1. Each unit is given the midpoint of its printed range. The ranges cover the whole park and are wide.
+#   2. The Cutler Formation (800-1,000 ft) is printed undivided. Its three members are split here from statements in
+#      the bulletin's text: Cedar Mesa Sandstone Member "500 to 600 feet or more" (550 ft used), Organ Rock Tongue at
+#      least 305 ft (the height of a spire of it in Monument Basin), White Rim Sandstone Member the remaining 45 ft of
+#      the 900 ft midpoint. The White Rim figure is arithmetic, not a measured thickness.
+#   3. The class of each unit is read from the figure's wording on how it weathers ("forms highest cliffs", "forms
+#      slopes broken by thin ledges"). Where the figure gives only the rock type, the class is an assumption and the
+#      basis says so. Joint spacing and parting are left unset: no source for them has been read.
+_L = "Lohman 1974, fig. 9"
+PLATEAU_COLUMN: tuple[RockUnit, ...] = (
+    RockUnit("Paradox Member of the Hermosa Formation and older rocks", None, float("inf"), "slope",
+             f"{_L} prints no thickness; class assumed"),
+    _unit("Hermosa Formation, upper member", 900.0, 1800.0, "cliff", f'{_L}: "forms steep canyon walls"'),
+    _unit("Rico Formation", 250.0, 585.0, "slope", f'{_L}: "forms moderately steep slopes"'),
+    RockUnit("Cutler Formation, Cedar Mesa Sandstone Member", (500.0, 600.0), 550.0 * FT, "cliff",
+             "Lohman 1974, text on the benchlands: 500 to 600 feet or more, hard and well cemented"),
+    RockUnit("Cutler Formation, Organ Rock Tongue", (305.0, 305.0), 305.0 * FT, "slope",
+             "Lohman 1974, text on Monument Basin: a 305 ft spire of it; a lower bound"),
+    RockUnit("Cutler Formation, White Rim Sandstone Member", (45.0, 45.0), 45.0 * FT, "cliff",
+             "remainder of the 900 ft Cutler midpoint (arithmetic); Lohman: it caps the White Rim bench"),
+    _unit("Moenkopi Formation, Hoskinnini Tongue", 0.0, 120.0, "cliff", f'{_L}: "forms ledges"'),
+    _unit("Moenkopi Formation, upper member", 250.0, 940.0, "slope", f'{_L}: "forms slopes broken by thin ledges"'),
+    _unit("Chinle Formation, Moss Back Member", 0.0, 80.0, "cliff",
+          f"{_L}: sandstone and conglomerate; class assumed from the rock type"),
+    _unit("Chinle Formation, upper member", 205.0, 740.0, "slope",
+          f'{_L}: "forms steep slopes at base of highest cliffs"'),
+    _unit("Wingate Sandstone", 210.0, 340.0, "cliff", f'{_L}: "forms highest cliffs"'),
+    _unit("Kayenta Formation", 160.0, 300.0, "cliff",
+          f'{_L}: "caps most high mesas and forms tops of highest cliffs"'),
+    _unit("Navajo Sandstone", 325.0, 550.0, "cliff", f'{_L}: "residual rounded patches on highest mesas"; class assumed'),
+    _unit("Entrada Sandstone", 400.0, 500.0, "cliff", f'{_L}: "forms steep-sided buttes"'),
+    RockUnit("Rocks younger than the Entrada Sandstone", None, float("inf"), "slope",
+             "not in the part of the column used here; class assumed"),
+)
+
+
 @dataclass
 class LithologyConfig:
     seed: int = 42
@@ -206,6 +283,11 @@ class LithologyConfig:
     solubility_base: float = 0.0
     faults: list[FaultSpec] = field(default_factory=list)
     intrusions: list[IntrusionSpec] = field(default_factory=list)
+    # Named rock units, oldest first (empty: none). The first and last are open-ended. The column is fixed to the
+    # world by one point: the top of `datum_unit` passes through `datum_xyz_m`. Dip, folds and faults do the rest.
+    column: tuple[RockUnit, ...] = ()
+    datum_unit: str = ""
+    datum_xyz_m: tuple[float, float, float] | None = None
 
     def _pack(self):
         p = np.array([
@@ -245,7 +327,37 @@ def eval_lithology_surface(
         _c_dp(p), _c_dp(f), nf, _c_dp(m), nm,
         _c_dp(hard), _c_dp(sol), _c_dp(jdmg), _c_dp(zst),
     )
-    return {"hardness": hard, "solubility": sol, "joint_damage": jdmg, "z_strat": zst}
+    out = {"hardness": hard, "solubility": sol, "joint_damage": jdmg, "z_strat": zst}
+    if cfg.column:
+        out["unit"] = unit_index(zst, cfg)
+    return out
+
+
+def column_contacts(cfg: LithologyConfig) -> np.ndarray:
+    """Stratigraphic height (m) of the top of each unit of `cfg.column` but the last, oldest first."""
+    names = [u.name for u in cfg.column]
+    d = names.index(cfg.datum_unit)
+    if not 1 <= d <= len(names) - 2 or cfg.datum_xyz_m is None:
+        raise ValueError("the datum must be the top of a unit of finite thickness at one world point")
+    x, y, z = cfg.datum_xyz_m
+    lib = load_lib()
+    p, f, nf, m, nm = cfg._pack()
+    zst = np.empty((1, 1), dtype=np.float64)
+    # A grid of one 1 m cell centred on the datum point.
+    lib.yomi_litho_eval_surface(
+        _c_dp(np.array([[z]], dtype=np.float64)), 1, 1, float(x) - 0.5, float(y) - 0.5, 1.0,
+        _c_dp(p), _c_dp(f), nf, _c_dp(m), nm, None, None, None, _c_dp(zst),
+    )
+    above_base = np.cumsum([u.thickness_m for u in cfg.column[1:-1]])  # top of unit i above the top of unit 0
+    return np.concatenate([[0.0], above_base]) - above_base[d - 1] + float(zst[0, 0])
+
+
+def unit_index(z_strat: np.ndarray, cfg: LithologyConfig) -> np.ndarray:
+    """Index into `cfg.column` of the unit at each stratigraphic height.
+
+    Inside an intrusion the native function returns the plain height as `z_strat`, so the index means nothing there.
+    """
+    return np.searchsorted(column_contacts(cfg), z_strat, side="right").astype(np.int16)
 
 
 def eval_lithology_volume(
@@ -404,25 +516,6 @@ class CliffBenchConfig:
     creep_substeps: int = 8
     fix_border: bool = True
     seed: int = 42
-
-
-def colorado_plateau_column(base_z_m: float = 1180.0) -> list[StratUnitSpec]:
-    """Canonical Colorado Plateau / Dead Horse Point physical unit column (`02_replacements.md` Section 2 & 4/2A).
-
-    Physical `log10(K)` for m=0.5 (1/yr): soft Chinle/Moenkopi shales ~10^-5.1 (~0.5-1 mm/yr in 10 km^2 canyons),
-    massive Wingate/Navajo cliff-formers ~10^-6.7 (~40x more resistant, NO artificial slope limit!).
-    Joint spacing scales ~0.9-1.0x unit thickness (Narr & Suppe 1991; Bai & Pollard 2000).
-    """
-    b = float(base_z_m)
-    return [
-        StratUnitSpec("Moenkopi",   b - 400.0, b + 80.0,  log10_k=-5.15, is_cliff=False, w0_m_yr=0.0012, joint_spacing_m=3.0,  parting_m=0.4, boulder_frac=0.15),
-        StratUnitSpec("WhiteRim",   b + 80.0,  b + 106.0, log10_k=-6.55, is_cliff=True,  w0_m_yr=0.00004, joint_spacing_m=24.0, parting_m=1.8, boulder_frac=0.60),
-        StratUnitSpec("Chinle",     b + 106.0, b + 315.0, log10_k=-5.05, is_cliff=False, w0_m_yr=0.0018, joint_spacing_m=2.0,  parting_m=0.3, boulder_frac=0.10),
-        StratUnitSpec("Wingate",    b + 315.0, b + 420.0, log10_k=-6.75, is_cliff=True,  w0_m_yr=0.00002, joint_spacing_m=95.0, parting_m=3.5, boulder_frac=0.70),
-        StratUnitSpec("Kayenta",    b + 420.0, b + 495.0, log10_k=-5.75, is_cliff=False, w0_m_yr=0.0006, joint_spacing_m=14.0, parting_m=1.2, boulder_frac=0.35),
-        StratUnitSpec("Navajo",     b + 495.0, b + 610.0, log10_k=-6.60, is_cliff=True,  w0_m_yr=0.00003, joint_spacing_m=90.0, parting_m=2.4, boulder_frac=0.65),
-        StratUnitSpec("CarmelCap",  b + 610.0, b + 1600.0, log10_k=-5.80, is_cliff=False, w0_m_yr=0.0005, joint_spacing_m=10.0, parting_m=0.9, boulder_frac=0.25),
-    ]
 
 
 def run_cliff_bench(
@@ -824,7 +917,7 @@ def selftest() -> None:
     t_all = time.perf_counter()
     load_lib(force_rebuild=True)
 
-    # 1) Pillar 1: 3D Lithology (folded/faulted strata + joints + laccolith intrusion)
+    # 1) Pillar 1: 3D Lithology (folded/faulted strata + joints + laccolith intrusion)  # numeric: test fixture, an analytic surface for the selftest; not production ground
     t0 = time.perf_counter()
     Y, X = np.meshgrid(np.linspace(0, 6000, 128), np.linspace(0, 6000, 128), indexing="ij")
     h_test = 600.0 + 400.0 * np.exp(-((X - 3000) ** 2 + (Y - 3000) ** 2) / (1800.0 ** 2))
@@ -837,7 +930,7 @@ def selftest() -> None:
     assert lres["hardness"].std() > 0.12 and lres["joint_damage"].max() > 0.3
     print(f"  OK Pillar 1 (3D Lithology/Faults/Joints/Intrusions): H=[{lres['hardness'].min():.2f}, {lres['hardness'].max():.2f}], std={lres['hardness'].std():.2f} ({time.perf_counter()-t0:.3f}s)")
 
-    # 2) Pillar 2: Momentum-Conserving SGT + Mass Wasting
+    # 2) Pillar 2: Momentum-Conserving SGT + Mass Wasting  # numeric: test fixture, an analytic surface for the selftest; not production ground
     t0 = time.perf_counter()
     h_slope = 800.0 * np.clip(1.0 - X / 5200.0, 0.0, 1.0) - 40.0 * np.clip((X - 4800.0) / 1200.0, 0.0, 1.0)
     h_slope += 35.0 * np.sin(Y / 420.0) * np.exp(-((X - 2400.0) / 1600.0) ** 2)
@@ -845,7 +938,7 @@ def selftest() -> None:
     assert np.isfinite(sres["h_total"]).all() and sres["h_sed"].max() > 1.0 and sres["flow_accum"].max() > 50.0
     print(f"  OK Pillar 2 (Momentum-Conserving Parcel Transport + Mass Wasting): max_sed={sres['h_sed'].max():.1f}m, max_flow={sres['flow_accum'].max():.0f} ({time.perf_counter()-t0:.3f}s)")
 
-    # 2B) Exact O(N) Braun-Willett (2013) / Cordonnier (2016) Implicit Stream Power + Tectonic Uplift + Mass-Conserving Talus
+    # 2B) Exact O(N) Braun-Willett (2013) / Cordonnier (2016) Implicit Stream Power + Tectonic Uplift + Mass-Conserving Talus  # numeric: test fixture, an analytic surface for the selftest; not production ground
     t0 = time.perf_counter()
     rng_spl = np.random.default_rng(7)
     h_spl0 = 40.0 + 18.0 * rng_spl.random((128, 128))
@@ -885,7 +978,7 @@ def selftest() -> None:
     )
     print(f"  OK Pillar 2C (Cliff-Bench Undermining + Roering): max_blk={cb_res['h_blk'].max():.1f}m, max_sl={max_sl_cb:.1f}deg, mass_err={cb_mass_err:.2e} ({time.perf_counter()-t0:.3f}s)")
 
-    # 4) Pillar 4: Glacial Glen's Flow Law SIA + Cirques + Moraines
+    # 4) Pillar 4: Glacial Glen's Flow Law SIA + Cirques + Moraines  # numeric: test fixture, an analytic surface for the selftest; not production ground
     t0 = time.perf_counter()
     h_alp = 1100.0 + 1600.0 * np.exp(-((X - 1800.0) ** 2 + (Y - 3000.0) ** 2) / (1900.0 ** 2))
     h_alp -= 220.0 * np.exp(-((Y - 3000.0) / 480.0) ** 2) * np.clip((X - 1600.0) / 2800.0, 0.0, 1.0)
@@ -895,7 +988,7 @@ def selftest() -> None:
     assert bed_cut > 10.0, f"Expected glacial bed erosion, got {bed_cut}"
     print(f"  OK Pillar 4 (Glen SIA Glacier + Cirques + Moraines): max_ice={gres['h_ice'].max():.1f}m, max_cut={bed_cut:.1f}m, moraine={gres['h_moraine'].max():.1f}m ({time.perf_counter()-t0:.3f}s)")
 
-    # 5) Pillar 5: Coastal Wave Refraction + Cliff Retreat + Longshore Drift
+    # 5) Pillar 5: Coastal Wave Refraction + Cliff Retreat + Longshore Drift  # numeric: test fixture, an analytic surface for the selftest; not production ground
     t0 = time.perf_counter()
     # Headland jutting out into deep sea on west (X < 2500)
     coast_x = 2600.0 - 900.0 * np.exp(-((Y - 3000.0) / 750.0) ** 2)
@@ -938,7 +1031,7 @@ def selftest() -> None:
     assert has_air_below and has_rock_lintel, f"Stress arch failed to lock lintel! air={has_air_below}, lintel={has_rock_lintel}"
     print(f"  OK Pillar 6+10 (3D Voxel-FEM Stress Weathering + WoS PDE): max_comp={sw['stress_comp_pa'].max()/1e6:.2f} MPa, arch_lintel_locked=True ({time.perf_counter()-t0:.3f}s)")
 
-    # 7) Pillar 7: Aeolian Dunes & Yardangs
+    # 7) Pillar 7: Aeolian Dunes & Yardangs  # numeric: test fixture, an analytic surface for the selftest; not production ground
     t0 = time.perf_counter()
     rng = np.random.default_rng(42)
     h_erg_bed = np.zeros((128, 128), dtype=np.float64)
@@ -948,7 +1041,7 @@ def selftest() -> None:
     assert np.isfinite(ares["h_sand"]).all() and (ares["h_sand"].max() - ares["h_sand"].min()) > 4.0
     print(f"  OK Pillar 7 (Aeolian Saltation + 33 deg Slip-Face Dunes): sand_relief={ares['h_sand'].max() - ares['h_sand'].min():.1f}m ({time.perf_counter()-t0:.3f}s)")
 
-    # 8) Pillar 8: Ring-Fault Caldera + Exhumed Shiprock Neck/Dikes + Hex Columnar Basalt
+    # 8) Pillar 8: Ring-Fault Caldera + Exhumed Shiprock Neck/Dikes + Hex Columnar Basalt  # numeric: test fixture, an analytic surface for the selftest; not production ground
     t0 = time.perf_counter()
     h_v = 2400.0 * np.exp(-((X - 3000) ** 2 + (Y - 3000) ** 2) / (1800.0 ** 2))
     h_cal = apply_ring_fault_caldera(h_v, 0.0, 0.0, 6000.0 / 128.0, CalderaConfig(3000.0, 3000.0, 720.0, 620.0))
@@ -957,7 +1050,7 @@ def selftest() -> None:
     assert (h_v.max() - h_cal[64, 64]) > 200.0 and h_nk.max() > 350.0 and hd_nk.max() > 0.90 and cb.std() > 0.15
     print(f"  OK Pillar 8 (Ring-Fault Caldera + Exhumed Neck/Dikes + Hex Basalt): caldera_drop={h_v.max()-h_cal[64,64]:.0f}m, neck={h_nk.max():.0f}m ({time.perf_counter()-t0:.3f}s)")
 
-    # 9) Pillar 9: Regolith Production, Orographic Rain-Shadow & Biogeomorphology
+    # 9) Pillar 9: Regolith Production, Orographic Rain-Shadow & Biogeomorphology  # numeric: test fixture, an analytic surface for the selftest; not production ground
     t0 = time.perf_counter()
     # N-S mountain barrier at X=3000m with moist ocean on West (X < 1000m) -> leeward East MUST show rain shadow!
     h_bar = np.where(X < 900.0, -50.0, 450.0 + 1700.0 * np.exp(-((X - 2800.0) / 850.0) ** 2))
