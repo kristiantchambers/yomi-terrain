@@ -37,6 +37,8 @@ if str(REPO) not in sys.path:
 BLENDER_BIN = "/opt/homebrew/bin/blender"
 RENDER_SCRIPT = REPO / "volumetric" / "caves" / "render_blender.py"
 DEFAULT_3DEP_MOAB = REPO / "build" / "test_3dep" / "USGS_13_n39w110.tif"
+# Share of the frame added on every side when deciding which quads the camera can see.
+FRAME_PAD = 0.06
 
 
 def pure_sky_world(gi_strength: float = 0.28, sky_strength: float = 1.0) -> dict:
@@ -194,13 +196,14 @@ def build_clipmap_job(
     meshes: list[dict] | None = None,
     px_per_quad_max: float = 2.0,
     max_slope_cut_deg: float | None = None,
+    shadow_caster: dict | None = None,
 ) -> dict:
-    """Assemble a geometry-only Cycles job using exact square-nested Losasso & Hoppe (2004) clipmap rings.
+    """Assemble a Cycles job from nested rings of height grids, finest nearest the camera.
 
-    - Zero overlapping geometry: each outer ring cuts an exact axis-aligned `hole` matching the inner ring's
-      outer perimeter (snapped to coarse grid cells), while the inner ring morphs its outer 10% (`blend_coarse`)
-      continuously onto the coarser ring so ring borders coincide seamlessly with ZERO cracks and ZERO Z-fighting.
-    - Off-frustum shadow caster uses `invert_cone=True` so it NEVER overlaps any visible quad (ZERO black pits!).
+    Ring k reaches out to the distance at which one of its cells spans 2 / px_per_quad_max pixels, clamped to its
+    grid, so a caller may pass grids that cover only the ground the view can see. Each coarser ring has a hole
+    where the finer ring sits, and the finer ring's outer tenth is blended onto the coarser one so the border
+    closes. Quads outside the frame are dropped from the visible rings and carried by the shadow caster instead.
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     levels = sorted(ring_levels, key=lambda d: float(d["dx"]))
@@ -264,9 +267,7 @@ def build_clipmap_job(
                 "look_at": look_p.tolist(),
                 "lens": float(lens_mm),
                 "res": [W_px, H_px],
-                "d_min": 0.0,
-                "d_max": 1e9,
-                "fov_pad": 1.18,
+                "frame_pad": FRAME_PAD,
             },
         }
         if prev_box is not None:
@@ -287,17 +288,26 @@ def build_clipmap_job(
         hf_specs.append(spec)
         prev_box = box
 
-    # Strictly OFF-FRUSTUM coarse shadow caster (`invert_cone=True` -> ZERO overlap with visible rings, ZERO black pits!)
-    coarsest = saved[-1]
-    ny_c, nx_c = coarsest["shape"]
-    if ny_c * nx_c <= 262144:
+    # Ground outside the frame still casts shadows into it. It is carried by one coarser grid that the camera does
+    # not see: the caller's shadow_caster, or else the coarsest level when that is small enough.
+    caster = None
+    if shadow_caster is not None:
+        Hs = np.asarray(shadow_caster["H"], dtype=np.float64)
+        sdx, sox, soy = float(shadow_caster["dx"]), float(shadow_caster["ox"]), float(shadow_caster["oy"])
+        caster = {
+            "dx": sdx, "ox": sox, "oy": soy, "npz": _save_ring_npz(work_dir / f"shadow_{sdx:.3f}m.npz", Hs),
+            "region": [sox, soy, sox + Hs.shape[1] * sdx, soy + Hs.shape[0] * sdx],
+        }
+    elif saved[-1]["shape"][0] * saved[-1]["shape"][1] <= 262144:
+        caster = saved[-1]
+    if caster is not None:
         hf_specs.append({
-            "name": "shadow_caster_off_frustum",
-            "npz": coarsest["npz"],
+            "name": "shadow_caster_off_frame",
+            "npz": caster["npz"],
             "key": "H",
-            "dx": coarsest["dx"],
-            "origin": [coarsest["ox"], coarsest["oy"]],
-            "region": coarsest["region"],
+            "dx": caster["dx"],
+            "origin": [caster["ox"], caster["oy"]],
+            "region": caster["region"],
             "material": "pure_clay",
             "visible_camera": False,
             "frustum_clip": {
@@ -305,11 +315,12 @@ def build_clipmap_job(
                 "look_at": look_p.tolist(),
                 "lens": float(lens_mm),
                 "res": [W_px, H_px],
-                "fov_pad": 1.18,
+                "frame_pad": FRAME_PAD,
                 "invert_cone": True,
             },
         })
 
+    coarsest = saved[-1]
     planes = []
     if water_z is not None:
         rx0, ry0, rx1, ry1 = coarsest["region"]
