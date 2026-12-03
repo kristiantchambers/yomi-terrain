@@ -4,7 +4,7 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**1.2** Cascade call check (milestone M1). M0 and step 1.1 are closed.
+**1.3** Cliff solver on canonical tests (milestone M1). M0 and steps 1.1 and 1.2 are closed.
 
 ## Closed steps
 
@@ -22,6 +22,7 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 | 0.6 | 2 Dec 20:40 | Deletions in commits `4c50a15` (karst), `0cddb9d` (caldera), `a63cf7f` (sea cave), `0920a40` (arch), `c39a080` (caverns file), `c6a740b` (atlas script); supporting changes `7f17bf8`, `fc4b76e`, `604cd1c`, `4078eff`. Lint debt: 1,268 untagged of 1,487 before, 999 of 1,223 after. |
 | 0.7 | 2 Dec 20:50 | Baseline sheet and level ladder in `docs/evidence/2026-12-02-atlas-baseline/` (commit `9991e03`), made by `python stage_f/atlas_sheet.py baseline2a` at `5f32f5e`. At 240 m the world is a plateau at about 2,300 m cut by one canyon about 1,700 m deep with unstepped walls; benches, cliff lines and tributary canyons are missing there. (The first write-up misread the hillshade as a plain with a ridge; corrected at step 1.1.) |
 | 1.1 | 2 Dec 21:15 | Column, datum and unit lookup in commits `cf6414f` (engine), `ac316cd` (world settings), `c1ddda6` and `35d5c51` (old columns and their users removed), `3da6698` (native function tagged). Evidence in `docs/evidence/2026-12-02-atlas-m1-1.1/` (commit `3e4287c`), made by `python stage_f/atlas_geology.py sections2a`. Lint: 0 untagged in `yomi_lithology.h`, `engine.py` and `atlas_geology.py`. The 960 m heights are unchanged. |
+| 1.2 | 2 Dec 21:50 | Table and measurements in `docs/evidence/2026-12-02-atlas-m1-1.2/`. Fixes in `stage_f/infinite_streamer.py` behind `as_trained_inputs` (off by default); refined levels stored by world position with `set_refined`; `physics/nested_state.py` deleted. |
 
 The status file was not updated at the exits of steps 0.3, 0.4 and 0.5 as the goal requires. Their rows were added at the exit of 0.6.
 
@@ -49,6 +50,9 @@ None yet.
 7. Step 1.1: erodibility and the cliff flag are carried by two rock classes (Ward, Berlin & Anderson 2011, Table III), not by a number per unit. Joint spacing and parting are unset because no source has been read. This is a gap against the step as written.
 8. Step 1.1: the datum is the top of the Kayenta Formation at the highest 960 m cell within five cells of the 2A pin. It uses the pin to choose a world point, and nothing else of the panel.
 9. Step 1.1: plate 2A of the atlas script is a placeholder until step 1.5, and the handover's proof driver is deleted. `refine_canyon_nested` is kept but nothing calls it.
+10. Step 1.2: the lithology cannot give the share of steep ground by elevation, so the beds channel is dropped (zeros, told 0), as R7 prescribes.
+11. Step 1.2: the fixes sit behind one switch that is off by default, so other panels keep the ground they had. The owner decides at G1 whether it becomes the only path.
+12. Step 1.2: `physics/nested_state.py` is deleted although appendix A said keep (contract Changes, step 1.2).
 
 ## Known debt outside 2A (not touched until its milestone)
 
@@ -70,7 +74,7 @@ None.
 ## Notes for the next session
 
 - Interpreter: `/Users/krisalberic/Code/Pilgrim/build/td-venv/bin/python`. Limit every process to 6 threads (`OMP_NUM_THREADS=6 OPENBLAS_NUM_THREADS=6 MKL_NUM_THREADS=6 VECLIB_MAXIMUM_THREADS=6 NUMBA_NUM_THREADS=6`).
-- World: `UnifiedWorld.from_preset("yomi_prime", size=160, seed=42, mode_30m="unified_ane", g2_mode="ane")`. Loads in 2 s. Reading all six rings for one view takes about 25 s; one render about 15 s.
+- World: `UnifiedWorld.from_preset("yomi_prime", size=160, seed=42, mode_30m="unified_ane", g2_mode="ane")`. For anything on the 2A path from step 1.4 on, add `as_trained_inputs=True`. Loads in 2 s. Reading all six rings for one view takes about 25 s; one render about 15 s.
 - The framing rule on the unmodified world at the 2A pin gives two views looking west; the 10 km square there has 1,290 m of relief (the real tile: 710 m). At 240 m cells over 30.7 km the world has 1,791 m of relief and the real ground 727 m. The pin sits at the head of a canyon cut into a plateau at about 2,300 m; the canyon floor falls to 559 m at the south-west corner of that square.
 - Cached source papers: `build/review_2026-12-02/sources/` (ignored, 247 MB). Fuller scout reports: `build/review_2026-12-02/03_recovered_scouts.md` (ignored, written by the Antigravity agent from this session's transcript).
 - Scratch and outputs: `build/atlas/`. Run log: `build/atlas/run_log.md`.
@@ -81,8 +85,9 @@ None.
 - The plateau top is level at about 2,300 m while the beds dip at 1.75 degrees, so it cuts across about 415 m of section in 13 km east of the pin. 45 % of the ground above 2,200 m in the 30.7 km square lies on slope-class units. The 960 m state that holds it there is frozen. Step 1.4 has to say what a process model does with that.
 - The canyon at the pin exposes about 1,000 m of section, down into the upper Hermosa. The real square has 710 m of relief.
 - A fault with 190 m of throw passes about 250 m from the pin and is drawn by the lithology function as a bend about a kilometre wide.
+- The 7.5 m net's drainage plane needs the upstream area of each 30 m cell with the area entering the window included. Step 1.4 must store it with the refined 30 m level (`set_refined(..., log10_area_m2=...)`).
 - `yomi_cliff_bench.h` computes bed heights from its own dip and fold. Whatever solver stays after step 1.3 must take bed heights from the lithology function.
 
 ## Next action
 
-Step 1.2: for each net used below 30 m, list the inputs `docs/training_recipe.md` section 10 requires against what `stage_f/infinite_streamer.py` passes. Compute the trained `beds` statistic (`beds()` in `stage_f/level_inputs.py`) on the real tile and compare it with what `make_strat_beds_fn` in `physics/nested_state.py` produces. Fix each mismatch to the recipe, or stop.
+Step 1.3: the canonical tests T0 to T5 of the contract, before the world. Read the test list in the contract and the cliff rule of Ward, Berlin & Anderson 2011 from the cached paper (`build/review_2026-12-02/sources/pdfs3/ward.txt`). Run the slope-threshold rule and the present undermining rule of `physics/native/yomi_cliff_bench.h` through T1 to T4. The one that passes stays and must take its bed heights from the lithology function; the other is deleted.
