@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <atomic>
 #include <chrono>
@@ -31,10 +32,22 @@ namespace {
 
 const double BIG = 1e30;   // (a large finite value; post_native.cpp's INF, an infinity, sits beside it in yomi_cavegen.cpp)
 
+// Cap worker threads strictly at <= 6 (half the machine by default, or YOMI_MAX_THREADS clamped to [1, 6])
+// so macOS WindowServer/Metal stays cool and never hits thermal/memory overload.
+inline int stope_max_threads() {
+    if (const char* env = std::getenv("YOMI_MAX_THREADS")) {
+        int v = std::atoi(env);
+        if (v >= 1) return std::min(6, v);
+    }
+    unsigned n = std::thread::hardware_concurrency();
+    if (n == 0) return 4;
+    return int(std::min(6u, std::max(1u, n / 2u)));
+}
+
 // f(i) for i in [0, n) on the machine's cores; each i writes only its own part of the output, so the result is the
 // same whatever the threads' order.
 template <class F> void parallel_for(int n, F f) {
-    int T = std::min(int(std::max(1u, std::thread::hardware_concurrency())), n);
+    int T = std::min(stope_max_threads(), n);
     if (T <= 1) { for (int i = 0; i < n; ++i) f(i); return; }
     std::atomic<int> next{0};
     std::vector<std::thread> th;

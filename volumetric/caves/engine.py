@@ -1498,11 +1498,13 @@ class CaveTile:
         columnar_basalt_amp_m: float = 0.0,
         columnar_basalt_dia_m: float = 2.0,
         ply_stress_color: bool = False,
+        use_dual_contour: bool = True,
     ) -> dict:
         """Sample C++17 void field + `carve_native` CarveRock cliff-band outcrops + karst seating + springs/swallets
         + 3D Voronoi columnar basalt + 3D Voxel-FEM stress-coupled weathering & Walk-on-Spheres PDE + alcoves/arches,
-        run Marching Cubes, and export Z-up `.ply` + watertight Y-up `.glb`/`.obj`."""
+        extract sharp-featured mesh via Ju et al. (2002) Hermite QEF Dual Contouring (ZERO Taubin!), and export."""
         from skimage.measure import marching_cubes
+        from volumetric.caves.dual_contour import extract_dual_contour_mesh
         import trimesh
         import physics as PH
 
@@ -1510,6 +1512,13 @@ class CaveTile:
         sx = max(4, int(math.floor((x1 - x0) / step_m)) + 1)
         sy = max(4, int(math.floor((y1 - y0) / step_m)) + 1)
         sz = max(4, int(math.floor((z1 - z0) / step_m)) + 1)
+        # Machine-safety voxel budget guard (`02_replacements.md` Rule 4: memory check before any voxel allocation!)
+        if sx * sy * sz > 16_000_000:
+            scale_step = ((sx * sy * sz) / 14_000_000.0) ** (1.0 / 3.0)
+            step_m = float(step_m) * scale_step
+            sx = max(4, int(math.floor((x1 - x0) / step_m)) + 1)
+            sy = max(4, int(math.floor((y1 - y0) / step_m)) + 1)
+            sz = max(4, int(math.floor((z1 - z0) / step_m)) + 1)
 
         if self.touches(x0, y0, z0, x1, y1, z1):
             void = self.void_field(x0, y0, z0, sx, sy, sz, step_m)  # (sx, sy, sz): void < 0 inside cave
@@ -1577,7 +1586,25 @@ class CaveTile:
             gz_ht, gx_ht = np.gradient(ht_g, step_m)
             grad_ht = np.hypot(gx_ht, gz_ht)
             invn = 1.0 / np.sqrt(1.0 + grad_ht * grad_ht)
-            natural_sdf = (ys[None, :, None] - ht[:, None, :]) * invn[:, None, :]
+
+            # Perimeter taper for overhang/coastal relief -> 0.000m seam vs outer terrain
+            edge_f = None
+            ht_base = ht
+            if overhang_spec is not None:
+                ex_f = np.minimum(xs - x0, (x0 + (sx - 1) * step_m) - xs)
+                ez_f = np.minimum(zs - z0, (z0 + (sz - 1) * step_m) - zs)
+                edge_f = np.clip(np.minimum(ex_f[:, None], ez_f[None, :]) / 11.0, 0.0, 1.0)
+                edge_f = edge_f * edge_f * (3.0 - 2.0 * edge_f)
+                if overhang_spec.style == "coastal_notch":
+                    # Relax tiny 2.5D ANE vertical ridge-flute curtains strictly on near-vertical coastal walls (>52 deg)
+                    # BEFORE adding outcrop/basalt/recess offsets so nothing is ever overwritten!
+                    vert_w = np.clip((grad_ht - 1.25) / 0.85, 0.0, 1.0)
+                    vert_w = vert_w * vert_w * (3.0 - 2.0 * vert_w) * edge_f
+                    if float(vert_w.max()) > 1e-4:
+                        ht_rel = ndimage.gaussian_filter(ht, sigma=max(2.5, 2.2 / max(step_m, 0.3)), mode="nearest")
+                        ht_base = (1.0 - 0.72 * vert_w) * ht + (0.72 * vert_w) * ht_rel
+
+            natural_sdf = (ys[None, :, None] - ht_base[:, None, :]) * invn[:, None, :]
 
             # Authentic C++17 `carve_native` CarveRock undulating cliff-band outcrops on sheer cliffs only
             # (pre-smoothed slope gate + continuous smooth outcrop -> zero pinhole dimples or waffle grids!)
@@ -1585,10 +1612,10 @@ class CaveTile:
                 steep = np.clip((grad_ht - 0.85) / 0.60, 0.0, 1.0)
                 steep = steep * steep * (3.0 - 2.0 * steep)
                 if float(steep.max()) > 1e-4:
-                    depth_s = ht[:, None, :] - ys[None, :, None]
+                    depth_s = ht_base[:, None, :] - ys[None, :, None]
                     near_f = np.exp(-((depth_s / 12.0) ** 2))
-                    h_sm_b = ndimage.gaussian_filter(ht, sigma=max(2.0, 8.0 / max(step_m, 0.5)), mode="nearest")
-                    back_g = np.clip((h_sm_b - (ht - 8.0)) / 8.0, 0.0, 1.0)
+                    h_sm_b = ndimage.gaussian_filter(ht_base, sigma=max(2.0, 8.0 / max(step_m, 0.5)), mode="nearest")
+                    back_g = np.clip((h_sm_b - (ht_base - 8.0)) / 8.0, 0.0, 1.0)
                     outcrop_d = self.outcrop_field(x0, y0, z0, sx, sy, sz, step_m, outcrop_m=float(carve_outcrop_m))
                     natural_sdf = natural_sdf + outcrop_d * steep[:, None, :] * back_g[:, None, :] * near_f
 
@@ -1600,7 +1627,7 @@ class CaveTile:
                 steep_b = np.clip((grad_ht - 0.55) / 0.45, 0.0, 1.0)
                 steep_b = steep_b * steep_b * (3.0 - 2.0 * steep_b)
                 if float(steep_b.max()) > 1e-4:
-                    depth_b = ht[:, None, :] - ys[None, :, None]
+                    depth_b = ht_base[:, None, :] - ys[None, :, None]
                     near_b = np.exp(-((depth_b / 10.0) ** 2))
                     cb_d = PH.eval_columnar_basalt_3d(
                         (sx, sy, sz), (x0, y0, z0), step_m,
@@ -1608,41 +1635,25 @@ class CaveTile:
                     ).astype(np.float64)
                     natural_sdf = natural_sdf + cb_d * steep_b[:, None, :] * near_b
 
-            # Pillar 5: Wave-cut basal cliff notch + angular fractured dipping coastal sedimentary bedrock
-            # across the ENTIRE headland, cave arch brow, and sheer cliff walls (ZERO smooth putty drape,
-            # ZERO sinusoidal corduroy pillows, ZERO Cartesian waffle grids, ZERO vertical heightfield curtaining!)
-            if overhang_spec is not None and overhang_spec.style == "coastal_notch":
-                # Taper relief cleanly to zero near the chunk x/z perimeter -> 0.000m seam vs outer terrain!
-                ex_f = np.minimum(xs - x0, (x0 + (sx - 1) * step_m) - xs)
-                ez_f = np.minimum(zs - z0, (z0 + (sz - 1) * step_m) - zs)
-                edge_f = np.clip(np.minimum(ex_f[:, None], ez_f[None, :]) / 11.0, 0.0, 1.0)
-                edge_f = edge_f * edge_f * (3.0 - 2.0 * edge_f)
-
-                # Relax tiny 2.5D ANE vertical ridge-flute curtains strictly on near-vertical walls (>52 deg)
-                vert_w = np.clip((grad_ht - 1.25) / 0.85, 0.0, 1.0)
-                vert_w = vert_w * vert_w * (3.0 - 2.0 * vert_w) * edge_f
-                if float(vert_w.max()) > 1e-4:
-                    ht_rel = ndimage.gaussian_filter(ht, sigma=max(2.5, 2.2 / max(step_m, 0.3)), mode="nearest")
-                    ht_use = (1.0 - 0.72 * vert_w) * ht + (0.72 * vert_w) * ht_rel
-                    natural_sdf = (ys[None, :, None] - ht_use[:, None, :]) * invn[:, None, :]
-
+            # Cliff overhang recess for all supported styles (`sedimentary`, `columnar_basalt`, `coastal_notch`)
+            if overhang_spec is not None:
                 sl_deg = np.degrees(np.arctan(grad_ht))
                 win = max(5, int(round(22.0 / max(step_m, 0.5))))
-                drop_xz = ndimage.maximum_filter(ht, size=win) - ndimage.minimum_filter(ht, size=win)
-                recess = cliff_overhang_recess(overhang_spec, xs, ys, zs, ht, sl_deg, drop_xz)
+                drop_xz = ndimage.maximum_filter(ht_base, size=win) - ndimage.minimum_filter(ht_base, size=win)
+                recess = cliff_overhang_recess(overhang_spec, xs, ys, zs, ht_base, sl_deg, drop_xz)
                 natural_sdf = natural_sdf + recess * edge_f[:, None, :]
 
-                # Carry bedrock stratification continuously across the ENTIRE coastal headland & cave arch brow
-                # (starting gently at ~7 deg slope so lower-left flanks and cave arch NEVER melt into smooth clay!)
-                rock_w = np.clip((grad_ht - 0.12) / 0.28, 0.0, 1.0)
-                rock_w = rock_w * rock_w * (3.0 - 2.0 * rock_w)
-                above_sea = np.clip((ys[None, :, None] + 2.5) / 3.0, 0.0, 1.0)
-                if float(rock_w.max()) > 1e-4:
-                    near_c = np.exp(-((natural_sdf / 4.8) ** 2))
-                    x_ref = float(x0 + 0.5 * (sx - 1) * step_m)
-                    z_ref = float(z0 + 0.5 * (sz - 1) * step_m)
-                    crag_3d = coastal_stratified_rock_delta(xs, ys, zs, x_ref=x_ref, z_ref=z_ref)
-                    natural_sdf = natural_sdf + crag_3d * (rock_w * edge_f)[:, None, :] * near_c * above_sea
+                if overhang_spec.style == "coastal_notch":
+                    # Carry bedrock stratification continuously across the coastal headland & cave arch brow
+                    rock_w = np.clip((grad_ht - 0.12) / 0.28, 0.0, 1.0)
+                    rock_w = rock_w * rock_w * (3.0 - 2.0 * rock_w)
+                    above_sea = np.clip((ys[None, :, None] + 2.5) / 3.0, 0.0, 1.0)
+                    if float(rock_w.max()) > 1e-4:
+                        near_c = np.exp(-((natural_sdf / 4.8) ** 2))
+                        x_ref = float(x0 + 0.5 * (sx - 1) * step_m)
+                        z_ref = float(z0 + 0.5 * (sz - 1) * step_m)
+                        crag_3d = coastal_stratified_rock_delta(xs, ys, zs, x_ref=x_ref, z_ref=z_ref)
+                        natural_sdf = natural_sdf + crag_3d * (rock_w * edge_f)[:, None, :] * near_c * above_sea
 
             # Organically weathered cave/archway intersection (crisp fractured brow on coastal caves too!)
             k_smax = 1.25
@@ -1687,14 +1698,21 @@ class CaveTile:
                 if drop.any():
                     sdf = np.where(drop, np.maximum(np.abs(sdf), 0.35), sdf)
 
-        # With sdf < 0 inside solid and sdf > 0 in air, `gradient_direction='descent'` yields outward +normals into air.
-        sdf_xzy = np.transpose(sdf, (0, 2, 1))
-        verts_local, faces, normals_ply, _ = marching_cubes(
-            sdf_xzy, level=0.0, spacing=(step_m, step_m, step_m), gradient_direction="descent",
-        )
-        verts_ply = verts_local + np.array([[x0, z0, y0]], dtype=np.float32)
-        if taubin_iters > 0:
-            verts_ply = _taubin_smooth(verts_ply, faces, iters=taubin_iters)
+        # Extract sharp-featured surface via Ju et al. (2002) Dual Contouring + Hermite QEF (ZERO Taubin smoothing!)
+        # With sdf < 0 inside solid and sdf > 0 in air, outward normals point into air.
+        sdf_xzy = np.ascontiguousarray(np.transpose(sdf, (0, 2, 1)), dtype=np.float32)
+        if use_dual_contour:
+            verts_ply, faces = extract_dual_contour_mesh(
+                sdf_xzy, origin_xyz=(x0, z0, y0), step_m=step_m, iso=0.0, svd_trunc=0.22, redistance=False,
+            )
+            verts_local = verts_ply - np.array([[x0, z0, y0]], dtype=np.float32)
+        else:
+            verts_local, faces, normals_ply, _ = marching_cubes(
+                sdf_xzy, level=0.0, spacing=(step_m, step_m, step_m), gradient_direction="descent",
+            )
+            verts_ply = verts_local + np.array([[x0, z0, y0]], dtype=np.float32)
+            if taubin_iters > 0:
+                verts_ply = _taubin_smooth(verts_ply, faces, iters=taubin_iters)
 
         vcol = None
         if ply_stress_color and mode == "carved" and stress_comp_pa is not None:
@@ -1850,7 +1868,7 @@ def selftest():
             box, step_m=1.25, mode="carved",
             export_ply=Path(td) / "test.ply",
             export_glb=Path(td) / "test.glb",
-            taubin_iters=4, surface_attrs=True,
+            taubin_iters=0, surface_attrs=True,
             split_surface_ply=Path(td) / "surf.ply",
         )
         assert not res["empty"] and res["faces"] > 500 and res["watertight"]

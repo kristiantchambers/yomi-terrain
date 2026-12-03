@@ -9,6 +9,7 @@ engine plugins. The owner's newest message outranks every note here.
   needed, update `docs/training_recipe.md` in the same commit as the code change.
 - **Best terrain quality, period.** Never discard or retrain strong existing teachers from scratch unless a 1:1 native-resolution visual comparison against real Earth LiDAR proves the teacher weights themselves are broken. Always build on the strongest available teacher checkpoints. No copied non-commercial code repositories (a paper's method may be written anew; no Terrain Diffusion code or weights).
 - **Judged by 1:1 eye and honest exams.** Every model is judged on large 1:1 native-resolution close-ups vs. real Earth LiDAR (at most 4 terrains per image — never downscaled 16-row postage stamps) and honest held-out exams fed real inputs (never oracle-downsampled shortcuts). A training loss or summary score decides nothing.
+- **Always show progress photos inline in chat as `.jpg` under 2 MB.** Whenever visual renders, comparisons, or plates are produced, convert them to `.jpg` strictly `< 2 MB` in the conversation artifact directory and display them inline in chat so the owner immediately sees real visual progress (never leave renders hidden on disk or embed oversized `.png` files).
 - **One path per job.** A replacement deletes what it replaces; a switch lives only until its change is judged; no dead
   code; scratch in `build/` (ignored).
 - **Cloud.** Colab through the `colab` CLI (follow `docs/training_recipe.md` Section 8: max 4 concurrent GPUs unless

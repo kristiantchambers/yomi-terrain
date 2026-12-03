@@ -502,9 +502,10 @@ if _HAS_NUMBA:
         return filled, recv, dist, acc, order_desc, parent
 
     @numba.njit(cache=True)
-    def _wb_breach_depressions_jit(h_in, ocean_u8, min_grad_m=0.05, max_breach_depth=260.0):
+    def _wb_breach_depressions_jit(h_in, ocean_u8, preserve_u8, min_grad_m=0.05, max_breach_depth=260.0):
         """Exact Lindsay (2016) Least-Cost Priority-Flood Breaching + gentle floor grading.
-        Carves monotonic downhill outlet notches through damming rims so ZERO unintended closed pits remain."""
+        Carves monotonic downhill outlet notches through damming rims so ZERO unintended closed pits remain,
+        while leaving cells marked in `preserve_u8` (karst, volcanic, sand_sea, glacial/fjord basins) intact."""
         H, W = h_in.shape
         N = H * W
         h = h_in.copy()
@@ -512,13 +513,14 @@ if _HAS_NUMBA:
         h_flat = h.ravel()
         f_flat = filled.ravel()
         oc_flat = ocean_u8.ravel()
+        pr_flat = preserve_u8.ravel()
 
-        # Pass 1: Least-cost breach from deepest pit cells along Priority-Flood parent path to first lower outlet!
+        # Pass 1: Least-cost breach from deepest non-preserved pit cells along Priority-Flood parent path
         path = np.empty(N, dtype=np.int32)
         n_dep = 0
         for t in range(N):
             k = order_asc[t]  # lowest-to-highest pop order
-            if oc_flat[k] != 0:
+            if oc_flat[k] != 0 or pr_flat[k] != 0:
                 continue
             if f_flat[k] <= h_flat[k] + 0.05:
                 continue
@@ -528,6 +530,8 @@ if _HAS_NUMBA:
             plen = 0
             found_low = False
             while p >= 0 and plen < N - 1:
+                if pr_flat[p] != 0:
+                    break
                 path[plen] = p
                 plen += 1
                 if oc_flat[p] != 0 or h_flat[p] < z0 - min_grad_m:
@@ -543,7 +547,7 @@ if _HAS_NUMBA:
                 # Monotonic linear notch strictly downward (h_new <= h_old: ZERO positive lift!)
                 for s in range(plen - 1):
                     node = path[s]
-                    if oc_flat[node] != 0:
+                    if oc_flat[node] != 0 or pr_flat[node] != 0:
                         break
                     frac = float(s + 1) / float(plen)
                     z_tgt = z0 + frac * (z_end - z0)
@@ -555,12 +559,12 @@ if _HAS_NUMBA:
         if n_dep == 0:
             return h
 
-        # Pass 2: Smoothly fill any rare sub-outlet basin bottom whose floor is below every map boundary
+        # Pass 2: Smoothly fill any rare sub-outlet basin bottom outside preserved provinces
         h = h_flat.reshape(H, W)
         filled2, _, _ = _wb_pf_fill_only_jit(h, ocean_u8)
         for i in range(H):
             for j in range(W):
-                if ocean_u8[i, j] == 0 and filled2[i, j] > h[i, j] + 0.02:
+                if ocean_u8[i, j] == 0 and preserve_u8[i, j] == 0 and filled2[i, j] > h[i, j] + 0.02:
                     h[i, j] = filled2[i, j]
         return h
 
@@ -586,15 +590,32 @@ if _HAS_NUMBA:
                     h_flat[k] = (h_flat[k] + a * hr) / (1.0 + a)
 
 
+# Families whose defining landforms include genuine closed basins (dolines, calderas, glacial tarns, interdune hollows)
+PIT_PRESERVE_FAMILIES = frozenset({
+    "shield_lake_country", "karst", "karst_plateau",
+    "volcanic_islands", "volcanic_highlands", "sand_sea",
+    "glacial", "fjords",
+})
+
+
+def _pit_preserve_mask_from_family_map(family_map: np.ndarray) -> np.ndarray:
+    pres_ids = np.array([G.FAMILIES.index(nm) for nm in PIT_PRESERVE_FAMILIES if nm in G.FAMILIES], dtype=np.int16)
+    return np.isin(family_map, pres_ids)
+
+
 def _breach_depressions(h: np.ndarray, ocean: np.ndarray, min_grad_m: float = 0.05,
-                        max_breach_depth: float = 260.0) -> np.ndarray:
-    """Enforce monotonic downhill drainage by breaching damming rims along Priority-Flood spill paths."""
+                        max_breach_depth: float = 260.0,
+                        preserve_mask: np.ndarray | None = None) -> np.ndarray:
+    """Enforce monotonic downhill drainage by breaching damming rims along Priority-Flood spill paths,
+    leaving cells in `preserve_mask` (if supplied) untouched."""
     h64 = np.ascontiguousarray(h, dtype=np.float64)
     oc8 = np.ascontiguousarray(ocean, dtype=np.uint8)
+    pr_b = np.zeros(h64.shape, dtype=np.bool_) if preserve_mask is None else np.asarray(preserve_mask, dtype=np.bool_)
     if _HAS_NUMBA:
-        return _wb_breach_depressions_jit(h64, oc8, float(min_grad_m), float(max_breach_depth))
+        pr8 = np.ascontiguousarray(pr_b, dtype=np.uint8)
+        return _wb_breach_depressions_jit(h64, oc8, pr8, float(min_grad_m), float(max_breach_depth))
     filled, _, _, _, _ = _d8_route_and_fill(h64, ocean, rng=None)
-    return np.where(ocean, h64, np.maximum(h64, filled))
+    return np.where(ocean | pr_b, h64, np.maximum(h64, filled))
 
 
 def _d8_route_and_fill(h: np.ndarray, ocean: np.ndarray,
@@ -1652,9 +1673,9 @@ def build_world(preset: str = "alpine_spine", size: int = 160, seed: int = 42) -
         )
         family = "shale_hills"
 
-    # Enforce monotonic zero-pit drainage for non-lake / non-karst / non-caldera worlds
+    # Enforce monotonic zero-pit drainage outside pit-preserving biomes (karst, volcanic, sand_sea, glacial/fjords)
     allow_lakes = family in ("shield_lake_country",)
-    preserve_pits = allow_lakes or family in ("karst", "karst_plateau", "volcanic_islands", "sand_sea")
+    preserve_pits = allow_lakes or (family in PIT_PRESERVE_FAMILIES)
     if not preserve_pits:
         h = _breach_depressions(h, ocean, min_grad_m=0.05)
 
@@ -1692,9 +1713,13 @@ def _finalize_world960(
 ) -> World960:
     """Compute final Priority-Flood drainage, coastal sea_mask, and smooth cross-scale river polylines."""
     H, W = h.shape
-    preserve_pits = allow_lakes or family in ("karst", "karst_plateau", "volcanic_islands", "sand_sea")
-    if not preserve_pits:
-        h = _breach_depressions(h, ocean, min_grad_m=0.05)
+    if not allow_lakes:
+        if family_map is not None:
+            pres_mask = _pit_preserve_mask_from_family_map(family_map)
+            if not bool(pres_mask.all()):
+                h = _breach_depressions(h, ocean, min_grad_m=0.05, preserve_mask=pres_mask)
+        elif family not in PIT_PRESERVE_FAMILIES:
+            h = _breach_depressions(h, ocean, min_grad_m=0.05)
     filled, _, _, acc_cells, _ = _d8_route_and_fill(h, ocean)
     dep_m = filled - h
     sl_fin = _max_one_sided_slope(h, G.PLAN_DX)
@@ -2094,6 +2119,11 @@ def build_multi_biome_world(
             strata_amp=strata_map, strata_period_m=220.0, talus_max_slope=talus_map,
             diff_alpha=0.030, glacial_strength=glacial_map, cirque_strength=cirque_map, rng=rng,
         )
+        # Apply NE Karst elevation BEFORE computing hydrology `acc_yp`, `Lithology`, and `Biogeomorphology`
+        # so rock hardness, precipitation, and drainage see the true karst topography (`03_recovered_scouts.md:378`).
+        h = h + 0.48 * mogote_relief * wk * (1.0 - 0.85 * in_riv) * (~ocean)
+        h, ocean = _clean_ocean_mask(h)
+
         # Crisp Utah caprock scarps + flat mesas
         _, _, _, acc_yp, _ = _d8_route_and_fill(h, ocean)
         val_prot = np.clip((4.5 - acc_yp.reshape(H, W)) / 2.5, 0.0, 1.0)
@@ -2102,18 +2132,18 @@ def build_multi_biome_world(
         cap_w = wu * val_prot * (1.0 / (1.0 + np.exp((sl - 0.055) / 0.016)))
         h = (1.0 - 0.50 * cap_w) * h + (0.50 * cap_w) * ndimage.gaussian_filter(h, sigma=0.85, mode="nearest")
 
-        # Preserve crisp SW volcanic caldera via Pillar 8 Ring-Fault Trapdoor Collapse + Exhumed Shiprock Neck & Dikes,
-        # plus towering NE Chinese Karst mogotes + ALL 10 COUPLED C++17 PHYSICAL WORLD-BUILDING PILLARS!
+        # Preserve crisp SW volcanic caldera via Pillar 8 Ring-Fault Collapse (Lipman 1997 / Acocella 2007:
+        # D / subsidence < 14 cliff-walled regime, ZERO unphysical Gaussian rim uplift per `02_replacements.md:117`!)
+        # + Exhumed Shiprock Neck & Dikes + ALL COUPLED C++17 PHYSICAL WORLD-BUILDING PILLARS!
         span_m_yp = float(size) * G.PLAN_DX
         pk_y, pk_x = np.unravel_index(int(np.argmax(np.where(w_volc > 0.5, h, -1e9))), (H, W))
         cal_cx = (float(pk_x) + 0.5) * G.PLAN_DX
         cal_cy = (float(pk_y) + 0.5) * G.PLAN_DX
-        # Pillar 8A: Real scalloped 2-bench ring-fault trapdoor caldera + resurgent magma dome!
         h = PH.apply_ring_fault_caldera(
             h, 0.0, 0.0, G.PLAN_DX,
             PH.CalderaConfig(
-                cx=cal_cx, cy=cal_cy, rx=4800.0, ry=4100.0, angle_rad=0.35,
-                drop_m=520.0, rim_uplift_m=185.0, trapdoor_tilt=0.26, resurgent_m=155.0, n_benches=2, seed=seed + 81,
+                cx=cal_cx, cy=cal_cy, rx=4200.0, ry=3800.0, angle_rad=0.35,
+                drop_m=840.0, rim_uplift_m=0.0, trapdoor_tilt=0.22, resurgent_m=165.0, n_benches=2, seed=seed + 81,
             ),
         )
         # Pillar 1: Continent-wide 3D Structural Geology Volume (folded/dipping strata + 2 crustal faults + Shiprock intrusion!)
@@ -2144,7 +2174,6 @@ def build_multi_biome_world(
             ),
             hardness=hard_960,
         )
-        h = h + 0.48 * mogote_relief * wk * (1.0 - 0.85 * in_riv) * (~ocean)
         h, ocean = _clean_ocean_mask(h)
 
         # Pillar 9: Orographic Precipitation (westerly sea winds -> wet NW Fjords/Karst, dry leeward SE Erg!) + Regolith + Root Cohesion!
@@ -2160,12 +2189,13 @@ def build_multi_biome_world(
         h_bed = bio_yp["h_bed"]
         h_reg = bio_yp["h_reg"]
 
-        # Pillar 4: Glen's Flow Law (n=3) SIA Glacier + Cirque Frost-Shattering + Terminal Moraine across NW Fjord/Alpine province!
+        # Pillar 4: Higher-Order Lateral-Drag Membrane-Stress Glacier (Cordonnier 2023 / Herman 2015 / Egholm 2012)
+        # across NW Fjord/Alpine province -> broad U-shaped troughs & cirques from Level 1 (960 m)!
         gl_yp = PH.run_glacial_dynamics(
             h_bed, dx_m=G.PLAN_DX,
             cfg=PH.GlacialConfig(
-                steps=72, dt_yr=10.0, ela_m=920.0, accum_max=1.75, ablation_grad=0.0042,
-                k_quarry=0.0020, k_frost=0.0042, moraine_ratio=0.35, sea_level=0.0, calving_rate=0.40,
+                steps=52, dt_yr=120.0, ela_m=900.0, accum_max=2.0, ablation_grad=0.008,
+                k_quarry=0.0022, k_frost=0.0045, moraine_ratio=0.35, sea_level=0.0, calving_rate=0.45,
             ),
             hardness=hard_960, mask=wf,
         )
@@ -2200,20 +2230,14 @@ def build_multi_biome_world(
         h_sand = co_yp["h_sand"]
         wave_p_960 = co_yp["wave_power"]
 
-        # Pillar 7: Leeward Rain-Shadow Aeolian Erg Province (`sand_sea`) tucked in dry far-SE corner (X > 0.56, Y > 0.16)!
+        # Pillar 7: Leeward Rain-Shadow Aeolian Erg Sand Supply Boundary Field (`sand_sea` in dry far-SE corner).
+        # Per `02_replacements.md:107`, delete the unphysical 960 m dune call (dunes cannot resolve at 960 m cells!):
+        # `h_sand` carries the true sand-supply thickness boundary condition for fine-scale KSH/Parteli continuum dunes!
         w_erg = (1.0 / (1.0 + np.exp(-9.0 * (Xw - 0.56)))) * (1.0 / (1.0 + np.exp(-8.5 * (Yw - 0.16)))) * (~ocean)
-        erg_seed_sand = w_erg * (16.0 + 9.0 * np.clip(_fbm((H, W), base_period=size * 0.14, octaves=3, persistence=0.5, rng=rng), -1.0, 1.0))
+        erg_seed_sand = w_erg * (28.0 + 10.0 * np.clip(_fbm((H, W), base_period=size * 0.18, octaves=3, persistence=0.5, rng=rng), -1.0, 1.0))
         h_sand = h_sand + np.maximum(erg_seed_sand, 0.0)
-        ae_yp = PH.run_aeolian_dunes(
-            h_post_co, h_sand, dx_m=G.PLAN_DX,
-            cfg=PH.AeolianConfig(steps=65, wind_dir_rad=0.22, wind_speed=1.15, q_salt=0.35, k_yardang=0.02, avalanche_substeps=5, periodic_bc=False),
-            hardness=hard_960, mask=w_erg,
-        )
-        h = ae_yp["h_total"]
-        h_sand = ae_yp["h_sand"]
+        h = h_post_co + h_sand
         h, ocean = _clean_ocean_mask(h)
-        # Breach any closed inland depressions outside the erg so continental rivers remain 100% continuous to sea!
-        h = _breach_depressions(h, ocean, min_grad_m=0.05)
 
         wf_f = wf * (1.0 - w_erg)
         wk_f = wk * (1.0 - w_erg)
@@ -2331,10 +2355,15 @@ def selftest():
         oc = h64 <= 0.0
         filled, _, _, _, _ = _d8_route_and_fill(h64, oc, rng=None)
         dep = np.where(~oc, filled - h64, 0.0)
-        pits10 = int((dep > 10.0).sum())
-        max_pit = float(dep.max())
+        if w.family_map is not None:
+            pres_m = _pit_preserve_mask_from_family_map(w.family_map)
+            dep_chk = np.where(~pres_m, dep, 0.0)
+        else:
+            dep_chk = dep
+        pits10 = int((dep_chk > 10.0).sum())
+        max_pit = float(dep_chk.max())
         if expect_zero_pits:
-            assert pits10 == 0, f"{name}: expected pits>10m == 0, got {pits10} (max={max_pit:.1f}m)"
+            assert pits10 == 0, f"{name}: expected non-preserved pits>10m == 0, got {pits10} (max={max_pit:.1f}m)"
 
         # Verify connected ocean (no isolated ponds or 1-px inland ocean holes)
         if oc.any():
@@ -2375,7 +2404,7 @@ def selftest():
             )
         return pits10, max_pit
 
-    pit_preserved = {"shield_lake_country", "karst", "karst_plateau", "volcanic_islands", "sand_sea"}
+    pit_preserved = PIT_PRESERVE_FAMILIES
 
     for p in PRESETS:
         t0 = time.time()

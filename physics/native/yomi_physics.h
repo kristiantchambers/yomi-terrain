@@ -49,6 +49,19 @@ void yomi_sgt_run(
     uint64_t seed
 );
 
+// ---- Pillar 2B: Exact O(N) Braun-Willett (2013) / Cordonnier (2016) Implicit Fastscape Stream Power + Uplift ----
+// `params_10`: (steps, dt_yr, k_erode, m_area, uplift_rate, sea_level, talus_tan, talus_substeps, max_elev_m, uplift_fade_border)
+void yomi_spl_run(
+    double* h_bed,
+    double* h_sed_opt,
+    const double* uplift_opt,
+    const double* hardness_opt,
+    const double* precip_opt,
+    double* area_out,
+    int H, int W, double dx_m,
+    const double* params_10
+);
+
 // ---- Pillar 4: Glacial & Periglacial Ice Dynamics (Glen's Flow Law SIA + Cirques + Moraines) ----
 // `params_13`: (steps, dt_yr, ela_m, accum_max, ablation_grad, glen_A, slide_B,
 //               k_quarry, k_frost, moraine_ratio, sea_level, calving_rate, sun_south_bias)
@@ -132,6 +145,22 @@ void yomi_wos_solve_volume(
     int nx, int ny, int nz,
     double step_m, double y0_world, double narrow_band_m,
     const double* params_7, uint64_t seed
+);
+
+// ---- Unified Stratigraphic Column + Cliff-and-Bench Evolution (Howard-Selby / Roering / Glade / Yuan 2019) ----
+// `units_flat`: [n_units * 9] -> (z_bot_m, z_top_m, log10_k, is_cliff, w0_m_yr, joint_spacing_m, parting_m, solubility, boulder_frac)
+// `params_23`: (steps, dt_yr, m_area, g_dep, k_sed_mult, h_star_m, w_boulder_rate, d_creep, sc_debris, sc_boulder,
+//               undercut_thresh_m, debris_buttress_m, cliff_retreat_k, joint_erode_boost, sea_level,
+//               dip_x, dip_y, fold_amp_m, fold_wl_m, fold_az_rad, joint_az_rad, creep_substeps, fix_border)
+void yomi_cliff_bench_run(
+    double* h_bed, double* h_deb, double* h_blk,
+    const double* uplift_opt, const double* inflow_area_opt, const double* precip_opt,
+    double* area_out, double* unit_id_out,
+    int H, int W,
+    double ox_m, double oy_m, double dx_m,
+    const double* units_flat, int n_units,
+    const double* params_23,
+    uint64_t seed
 );
 
 #ifdef __cplusplus

@@ -45,6 +45,12 @@ def setup_render(job):
     s.cycles.samples = int(job.get("samples", 64))
     s.cycles.use_denoising = True
     s.cycles.max_bounces = int(job.get("bounces", 6))
+    # Bound CPU threads & Metal GPU tile chunks so macOS WindowServer/Metal stays responsive and never hits GPU watchdog crashes!
+    s.render.threads_mode = "FIXED"
+    s.render.threads = int(job.get("threads", 6))
+    if hasattr(s.cycles, "use_auto_tile"):
+        s.cycles.use_auto_tile = True
+        s.cycles.tile_size = int(job.get("tile_size", 512))
     s.render.resolution_x, s.render.resolution_y = job["resolution"]
     s.render.resolution_percentage = 100
     s.render.film_transparent = bool(job.get("transparent", False))
@@ -57,17 +63,16 @@ def setup_render(job):
         except Exception:
             pass
     s.view_settings.exposure = float(job.get("exposure", 0.0))
-    # (the relief diced at 1.5 pixels, coarser off screen: at 1 pixel a wall at the lens made tens of millions of
-    # micropolygons and an 8-minute frame; no visible loss at 1600 x 1000)
-    s.cycles.dicing_rate = float(job.get("dicing_rate", 1.5))
-    s.cycles.offscreen_dicing_scale = float(job.get("offscreen_dicing", 8.0))
-    s.cycles.max_subdivisions = int(job.get("max_subdivisions", 10))
+    # Cap adaptive micropolygon dicing conservatively to prevent Metal GPU BVH memory spikes / rc=-6 crashes
+    s.cycles.dicing_rate = max(float(job.get("dicing_rate", 2.0)), 1.75)
+    s.cycles.offscreen_dicing_scale = max(float(job.get("offscreen_dicing", 10.0)), 8.0)
+    s.cycles.max_subdivisions = min(int(job.get("max_subdivisions", 6)), 6)
 
 
 def world(job):
     w = bpy.data.worlds.new("w"); bpy.context.scene.world = w
     w.use_nodes = True
-    nt = w.node_tree; bg = nt.nodes["Background"]
+    nt = w.node_tree; bg = nt.nodes["Background"]; L = nt.links
     spec = job.get("world", {"type": "color", "color": [0.02, 0.02, 0.02], "strength": 1.0})
     if spec["type"] == "sky":
         sky = nt.nodes.new("ShaderNodeTexSky")
@@ -76,7 +81,35 @@ def world(job):
                 setattr(sky, k, v)
             except Exception:
                 pass
-        nt.links.new(sky.outputs["Color"], bg.inputs["Color"])
+        L.new(sky.outputs["Color"], bg.inputs["Color"])
+    elif spec["type"] == "clay_sky":
+        # Clean monochrome atmospheric gallery sky dome with separate camera-ray visibility vs GI bounce strength:
+        # luminous misty horizon grading to cool neutral zenith (ZERO sun-disc artifact, ZERO dark void!)
+        # while keeping GI sky fill controlled (~0.26) so raking SUN light carves deep, razor-sharp sculptural shadows!
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+        L.new(tc.outputs["Generated"], sep.inputs[0])
+        mr = nt.nodes.new("ShaderNodeMapRange"); mr.interpolation_type = "SMOOTHSTEP"
+        mr.inputs["From Min"].default_value = 0.0
+        mr.inputs["From Max"].default_value = float(spec.get("zenith_height", 0.42))
+        L.new(sep.outputs["Z"], mr.inputs["Value"])
+        mix_c = nt.nodes.new("ShaderNodeMix"); mix_c.data_type = "RGBA"
+        L.new(mr.outputs["Result"], mix_c.inputs["Factor"])
+        mix_c.inputs[6].default_value = (*spec.get("horizon_color", [0.76, 0.78, 0.80]), 1.0)
+        mix_c.inputs[7].default_value = (*spec.get("zenith_color", [0.30, 0.34, 0.40]), 1.0)
+        bg_cam = nt.nodes.new("ShaderNodeBackground")
+        L.new(mix_c.outputs[2], bg_cam.inputs["Color"])
+        bg_cam.inputs["Strength"].default_value = float(spec.get("sky_strength", 1.15))
+        bg_gi = nt.nodes.new("ShaderNodeBackground")
+        L.new(mix_c.outputs[2], bg_gi.inputs["Color"])
+        bg_gi.inputs["Strength"].default_value = float(spec.get("gi_strength", spec.get("strength", 0.32)))
+        lp = nt.nodes.new("ShaderNodeLightPath")
+        ms = nt.nodes.new("ShaderNodeMixShader")
+        L.new(lp.outputs["Is Camera Ray"], ms.inputs["Fac"])
+        L.new(bg_gi.outputs["Background"], ms.inputs[1])
+        L.new(bg_cam.outputs["Background"], ms.inputs[2])
+        L.new(ms.outputs["Shader"], nt.nodes["World Output"].inputs["Surface"])
+        return
     else:
         bg.inputs["Color"].default_value = (*spec["color"], 1.0)
     bg.inputs["Strength"].default_value = float(spec.get("strength", 1.0))
@@ -268,22 +301,30 @@ def rock_relief(g, rock, P, active, dry, up, hfloor, spec=None):
     ze = g.math("ADD", z, und)
     img, lo, step, n = rock["beds"]
     bed_rel, tone, style, dpart = g.row(img, ze, lo, step, n)
+    clean_strata = bool(spec.get("clean_strata", False))
+    if clean_strata:
+        # Preserve broad C++ sedimentary bed shelf steps while clamping razor-narrow 2cm knife-slits
+        # (prevents 1-pixel pitch-black "painted hairline" crevices on pure-clay displacement!)
+        bed_rel = g.math("MAXIMUM", bed_rel, -0.012)
     if cliff_scale != 1.0:
-        # Keep sedimentary bed steps crisp without turning dome ceilings into deep ringed steps
         bed_rel = g.math("MULTIPLY", bed_rel, min(cliff_scale, 2.2))
     # the joints' cracks
     j_rel, crack_d = None, None
-    wob = g.math("MULTIPLY", g.math("SUBTRACT", g.noise(P, 0.35, 3.0), 0.5), 0.6)   # (a joint is no ruled plane)
-    for img, az, lo_t, st, m in rock["joints"]:
-        a = math.radians(az)
-        t = g.math("ADD", g.math("MULTIPLY_ADD", x, math.cos(a), g.math("MULTIPLY", y, -math.sin(a))), wob)
-        r_, d_, _, _ = g.row(img, t, lo_t, st, m)
-        on = g.smooth(g.noise(g.xyz(t, z, 0.0), 0.25, 2.0), 0.38, 0.5)          # (it opens and closes along its plane)
-        r_ = g.math("MULTIPLY", r_, on); d_ = g.math("ADD", d_, g.math("MULTIPLY", g.math("SUBTRACT", 1.0, on), 0.05))
-        j_rel = r_ if j_rel is None else g.math("ADD", j_rel, r_)
-        crack_d = d_ if crack_d is None else g.math("MINIMUM", crack_d, d_)
-    if j_rel is not None and cliff_scale != 1.0:
-        j_rel = g.math("MULTIPLY", j_rel, min(cliff_scale, 3.5))
+    joint_scale = float(spec.get("joint_scale", 0.0 if clean_strata else 1.0))
+    if joint_scale > 0.0:
+        wob = g.math("MULTIPLY", g.math("SUBTRACT", g.noise(P, 0.35, 3.0), 0.5), 0.6)   # (a joint is no ruled plane)
+        for img, az, lo_t, st, m in rock["joints"]:
+            a = math.radians(az)
+            t = g.math("ADD", g.math("MULTIPLY_ADD", x, math.cos(a), g.math("MULTIPLY", y, -math.sin(a))), wob)
+            r_, d_, _, _ = g.row(img, t, lo_t, st, m)
+            on = g.smooth(g.noise(g.xyz(t, z, 0.0), 0.25, 2.0), 0.38, 0.5)          # (it opens and closes along its plane)
+            r_ = g.math("MULTIPLY", r_, on); d_ = g.math("ADD", d_, g.math("MULTIPLY", g.math("SUBTRACT", 1.0, on), 0.05))
+            j_rel = r_ if j_rel is None else g.math("ADD", j_rel, r_)
+            crack_d = d_ if crack_d is None else g.math("MINIMUM", crack_d, d_)
+        if j_rel is not None:
+            j_rel = g.math("MULTIPLY", j_rel, joint_scale * (min(cliff_scale, 3.5) if cliff_scale != 1.0 else 1.0))
+    else:
+        j_rel = 0.0
     # scallops: dishes with sharp rims, ~10 cm where water runs today (fast flow, small scallops), ~30 cm in old dry
     # tubes (the slow phreatic water's), patchy
     sc_scale = g.math("MULTIPLY_ADD", active, 6.5, 3.3)
@@ -294,24 +335,52 @@ def rock_relief(g, rock, P, active, dry, up, hfloor, spec=None):
     # (each bed's pits and chert nodules and the spalled ceilings' facets are gone: the reviewer read them as braille
     # bumps, speckle and crazy paving; the carve's ledges, joints and pockets give the walls their form now)
     style_rel = 0.0
-    # the rock's own roughness: multi-scale angular cliff crags & fractured strata benches when cliff_scale > 1.0
-    rough = g.math("ADD", g.math("MULTIPLY", g.math("SUBTRACT", g.noise(P, 6.5, 8.0, 0.62), 0.5), 0.03 * min(cliff_scale, 2.5)),
-                   g.math("MULTIPLY", g.math("SUBTRACT", g.noise(P, 24.0, 4.0, 0.55), 0.5), 0.012 * min(cliff_scale, 2.0)))
-    crag_amp = float(spec.get("crag_displacement", 0.0))
-    if crag_amp > 0.0:
-        # Anisotropic horizontal-layered fractured rock crag relief (sharp protruding ledges + angular block facets!)
-        p_strat = g.nt.nodes.new("ShaderNodeVectorMath"); p_strat.operation = "MULTIPLY"
-        g.link(P, p_strat.inputs[0]); p_strat.inputs[1].default_value = (0.38, 0.38, 1.35)
-        n_ledge = g.noise(p_strat.outputs[0], 0.45, 7.0, 0.68)
-        # Sharp angular rock facets via Voronoi F2-F1 fracture crevices + medium crags
-        vf_edge = g.voronoi(P, float(spec.get("crag_voronoi_scale", 0.32)), feature="DISTANCE_TO_EDGE", randomness=0.95)["Distance"]
-        cr_groove = g.math("MULTIPLY", g.smooth(vf_edge, 0.16, 0.0), -0.55)
-        vf_f1 = g.voronoi(p_strat.outputs[0], 0.55, feature="F1", randomness=0.92)["Distance"]
-        n_med = g.math("SUBTRACT", g.noise(P, 1.15, 6.0, 0.64), 0.5)
-        crag = g.math("MULTIPLY", g.math("ADD", g.math("ADD", g.math("SUBTRACT", n_ledge, 0.5), cr_groove),
-                                         g.math("MULTIPLY_ADD", g.math("SUBTRACT", 0.5, vf_f1), 0.55, g.math("MULTIPLY", n_med, 0.65))),
-                      crag_amp)
-        rough = g.math("ADD", rough, crag)
+    # the rock's own roughness: omitted in pure-lithology mode (geometry comes strictly from beds & joints)
+    if bool(spec.get("pure_lithology", False)):
+        rough = 0.0
+    else:
+        rough = g.math("ADD", g.math("MULTIPLY", g.math("SUBTRACT", g.noise(P, 6.5, 8.0, 0.62), 0.5), 0.03 * min(cliff_scale, 2.5)),
+                       g.math("MULTIPLY", g.math("MULTIPLY", g.math("SUBTRACT", g.noise(P, 24.0, 4.0, 0.55), 0.5), 0.012 * min(cliff_scale, 2.0)), 1.0))
+        crag_amp = float(spec.get("crag_displacement", 0.0))
+        if crag_amp > 0.0:
+            if clean_strata:
+                nw_c = g.nt.nodes.new("ShaderNodeTexNoise")
+                nw_c.inputs["Scale"].default_value = 0.22; nw_c.inputs["Detail"].default_value = 3.0; nw_c.inputs["Roughness"].default_value = 0.55
+                g.link(P, nw_c.inputs["Vector"])
+                w_sub = g.nt.nodes.new("ShaderNodeVectorMath"); w_sub.operation = "SUBTRACT"
+                g.link(nw_c.outputs["Color"], w_sub.inputs[0]); w_sub.inputs[1].default_value = (0.5, 0.5, 0.5)
+                w_sc = g.nt.nodes.new("ShaderNodeVectorMath"); w_sc.operation = "SCALE"
+                g.link(w_sub.outputs["Vector"], w_sc.inputs[0]); w_sc.inputs["Scale"].default_value = 1.65
+                p_w = g.nt.nodes.new("ShaderNodeVectorMath"); p_w.operation = "ADD"
+                g.link(P, p_w.inputs[0]); g.link(w_sc.outputs["Vector"], p_w.inputs[1])
+
+                p_st = g.nt.nodes.new("ShaderNodeVectorMath"); p_st.operation = "MULTIPLY"
+                g.link(p_w.outputs["Vector"], p_st.inputs[0]); p_st.inputs[1].default_value = (0.24, 0.24, float(spec.get("strata_z_scale", 1.35)))
+                n_bed1 = g.noise(p_st.outputs["Vector"], 0.42, 6.0, 0.62)
+                bed_shelf = g.math("SUBTRACT", g.smooth(n_bed1, 0.34, 0.66), 0.5)
+
+                n_sp1 = g.noise(p_w.outputs["Vector"], 0.52, 6.0, 0.60)
+                ridge1 = g.math("SUBTRACT", 0.55, g.math("ABSOLUTE", g.math("SUBTRACT", g.math("MULTIPLY", n_sp1, 2.0), 1.0)))
+                n_sp2 = g.noise(p_w.outputs["Vector"], 1.65, 5.0, 0.64)
+                ridge2 = g.math("SUBTRACT", 0.52, g.math("ABSOLUTE", g.math("SUBTRACT", g.math("MULTIPLY", n_sp2, 2.0), 1.0)))
+                crag = g.math(
+                    "MULTIPLY",
+                    g.math("ADD", g.math("MULTIPLY", bed_shelf, 1.35),
+                           g.math("ADD", g.math("MULTIPLY", ridge1, 0.85), g.math("MULTIPLY", ridge2, 0.42))),
+                    crag_amp,
+                )
+            else:
+                p_strat = g.nt.nodes.new("ShaderNodeVectorMath"); p_strat.operation = "MULTIPLY"
+                g.link(P, p_strat.inputs[0]); p_strat.inputs[1].default_value = (0.38, 0.38, 1.35)
+                n_ledge = g.noise(p_strat.outputs[0], 0.45, 7.0, 0.68)
+                vf_edge = g.voronoi(P, float(spec.get("crag_voronoi_scale", 0.32)), feature="DISTANCE_TO_EDGE", randomness=0.95)["Distance"]
+                cr_groove = g.math("MULTIPLY", g.smooth(vf_edge, 0.16, 0.0), -0.55)
+                vf_f1 = g.voronoi(p_strat.outputs[0], 0.55, feature="F1", randomness=0.92)["Distance"]
+                n_med = g.math("SUBTRACT", g.noise(P, 1.15, 6.0, 0.64), 0.5)
+                crag = g.math("MULTIPLY", g.math("ADD", g.math("ADD", g.math("SUBTRACT", n_ledge, 0.5), cr_groove),
+                                                 g.math("MULTIPLY_ADD", g.math("SUBTRACT", 0.5, vf_f1), 0.55, g.math("MULTIPLY", n_med, 0.65))),
+                              crag_amp)
+            rough = g.math("ADD", rough, crag)
     # solution pockets: crisp-rimmed, round-bottomed hollows 10-40 cm across, longer along the beds than across them,
     # as deep as a third of their width; where a slow noise runs high (most in the soft beds) they grow until they
     # meet, a honeycomb of spongework as in the scan, and thin out at a patch's edge (one small hollow a cell, alone on
@@ -361,7 +430,12 @@ def rock_relief(g, rock, P, active, dry, up, hfloor, spec=None):
     mud = g.math("MULTIPLY", g.math("MULTIPLY", cr_mud, -0.006), flat)
     # (the cobbles' packed round cells and the mud's polygon tiling off: "bubble wrap" and an even tiling to the
     # reviewer, round 6; the floor is a soft sediment with a slow undulation)
-    floor_rel = g.math("MULTIPLY", g.math("SUBTRACT", g.noise(P, 1.1, 3.0), 0.5), 0.03)
+    floor_rough = float(spec.get("floor_rough", 0.03))
+    floor_rel = g.math(
+        "ADD",
+        g.math("MULTIPLY", g.math("SUBTRACT", g.noise(P, 1.1, 6.0, 0.62), 0.5), floor_rough),
+        g.math("MULTIPLY", g.math("SUBTRACT", g.noise(P, 4.2, 5.0, 0.65), 0.5), floor_rough * 0.42),
+    )
     rel = g.math("ADD", g.math("MULTIPLY", rel, g.math("SUBTRACT", 1.0, up)), g.math("MULTIPLY", floor_rel, up))
     rockness = g.math("SUBTRACT", 1.0, up)   # (the floor's sediment hides the partings and cracks)
     part = g.math("MULTIPLY", g.smooth(dpart, 0.014, 0.004), rockness)
@@ -737,37 +811,81 @@ def mat_terrain(spec):
 
 def mat_water(spec):
     m = bpy.data.materials.new("water"); m.use_nodes = True
-    nt = m.node_tree; bsdf = nt.nodes["Principled BSDF"]; L = nt.links
-    bsdf.inputs["Base Color"].default_value = (*spec.get("color", [0.02, 0.06, 0.07]), 1)
-    bsdf.inputs["Roughness"].default_value = float(spec.get("roughness", 0.04))
+    nt = m.node_tree; bsdf = nt.nodes["Principled BSDF"]; out = nt.nodes["Material Output"]; L = nt.links
+    bsdf.inputs["Base Color"].default_value = (*spec.get("color", [0.04, 0.07, 0.10]), 1)
+    bsdf.inputs["Roughness"].default_value = float(spec.get("roughness", 0.11))
     if "IOR" in bsdf.inputs:
         bsdf.inputs["IOR"].default_value = 1.333
     if "Specular IOR Level" in bsdf.inputs:
-        bsdf.inputs["Specular IOR Level"].default_value = float(spec.get("specular", 0.72))
+        bsdf.inputs["Specular IOR Level"].default_value = float(spec.get("specular", 0.65))
+    # Never apply an unbumped clearcoat lacquer over water (caused dead-flat CG mirror slabs!)
     if "Coat Weight" in bsdf.inputs:
-        bsdf.inputs["Coat Weight"].default_value = float(spec.get("coat", 0.35))
-        bsdf.inputs["Coat Roughness"].default_value = 0.02
-    wave_str = float(spec.get("wave_strength", 0.16))
+        bsdf.inputs["Coat Weight"].default_value = float(spec.get("coat", 0.0))
+    wave_str = float(spec.get("wave_strength", 0.35))
     if wave_str > 0.0:
-        tc = nt.nodes.new("ShaderNodeTexCoord")
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        ws = float(spec.get("wave_scale", 0.14))
+        w_dist = float(spec.get("wave_distance", 0.28))
+        # 1) Directional wind swells (anisotropic along crest direction)
+        mp1 = nt.nodes.new("ShaderNodeMapping")
+        mp1.inputs["Scale"].default_value = (1.0, float(spec.get("swell_aniso", 2.4)), 1.0)
+        mp1.inputs["Rotation"].default_value = (0.0, 0.0, float(spec.get("wave_angle", 0.35)))
+        L.new(geo.outputs["Position"], mp1.inputs["Vector"])
         n1 = nt.nodes.new("ShaderNodeTexNoise")
-        n1.inputs["Scale"].default_value = float(spec.get("wave_scale", 0.18))
-        n1.inputs["Detail"].default_value = 6.0
-        n1.inputs["Roughness"].default_value = 0.56
-        L.new(tc.outputs["Object"], n1.inputs["Vector"])
+        n1.inputs["Scale"].default_value = ws
+        n1.inputs["Detail"].default_value = 5.0
+        n1.inputs["Roughness"].default_value = 0.54
+        L.new(mp1.outputs["Vector"], n1.inputs["Vector"])
+        # 2) Cross-chop waves at oblique angle
+        mp2 = nt.nodes.new("ShaderNodeMapping")
+        mp2.inputs["Scale"].default_value = (1.8, 1.0, 1.0)
+        mp2.inputs["Rotation"].default_value = (0.0, 0.0, float(spec.get("wave_angle", 0.35)) - 0.65)
+        L.new(geo.outputs["Position"], mp2.inputs["Vector"])
         n2 = nt.nodes.new("ShaderNodeTexNoise")
-        n2.inputs["Scale"].default_value = float(spec.get("wave_scale", 0.18)) * 4.5
-        n2.inputs["Detail"].default_value = 5.0
-        n2.inputs["Roughness"].default_value = 0.52
-        L.new(tc.outputs["Object"], n2.inputs["Vector"])
-        add = nt.nodes.new("ShaderNodeMath"); add.operation = "MULTIPLY_ADD"
-        add.inputs[1].default_value = 0.38
-        L.new(n2.outputs["Fac"], add.inputs[0]); L.new(n1.outputs["Fac"], add.inputs[2])
+        n2.inputs["Scale"].default_value = ws * 3.8
+        n2.inputs["Detail"].default_value = 6.0
+        n2.inputs["Roughness"].default_value = 0.58
+        L.new(mp2.outputs["Vector"], n2.inputs["Vector"])
+        # 3) Fine capillary wind ripples
+        n3 = nt.nodes.new("ShaderNodeTexNoise")
+        n3.inputs["Scale"].default_value = ws * 14.0
+        n3.inputs["Detail"].default_value = 5.0
+        n3.inputs["Roughness"].default_value = 0.60
+        L.new(geo.outputs["Position"], n3.inputs["Vector"])
+        add1 = nt.nodes.new("ShaderNodeMath"); add1.operation = "MULTIPLY_ADD"
+        add1.inputs[1].default_value = 0.45
+        L.new(n2.outputs["Fac"], add1.inputs[0]); L.new(n1.outputs["Fac"], add1.inputs[2])
+        add2 = nt.nodes.new("ShaderNodeMath"); add2.operation = "MULTIPLY_ADD"
+        add2.inputs[1].default_value = 0.22
+        L.new(n3.outputs["Fac"], add2.inputs[0]); L.new(add1.outputs[0], add2.inputs[2])
         bmp = nt.nodes.new("ShaderNodeBump")
-        bmp.inputs["Strength"].default_value = wave_str
-        bmp.inputs["Distance"].default_value = float(spec.get("wave_distance", 0.14))
-        L.new(add.outputs[0], bmp.inputs["Height"])
+        bmp.inputs["Strength"].default_value = min(1.0, wave_str)
+        bmp.inputs["Distance"].default_value = w_dist
+        L.new(add2.outputs[0], bmp.inputs["Height"])
         L.new(bmp.outputs["Normal"], bsdf.inputs["Normal"])
+
+    # Optional camera-distance atmospheric mist fade (melts open ocean horizon smoothly into sky haze!)
+    mist_end = float(spec.get("mist_end", 0.0))
+    if mist_end > 0.0:
+        mist_start = float(spec.get("mist_start", mist_end * 0.08))
+        mist_str = float(spec.get("mist_strength", 0.92))
+        mist_col = (*spec.get("mist_color", [0.80, 0.82, 0.84]), 1.0)
+        cd = nt.nodes.new("ShaderNodeCameraData")
+        lp = nt.nodes.new("ShaderNodeLightPath")
+        mr = nt.nodes.new("ShaderNodeMapRange"); mr.interpolation_type = "SMOOTHSTEP"
+        mr.inputs["From Min"].default_value = mist_start; mr.inputs["From Max"].default_value = mist_end
+        mr.inputs["To Min"].default_value = 0.0; mr.inputs["To Max"].default_value = mist_str
+        L.new(cd.outputs["View Z Depth"], mr.inputs["Value"])
+        m_fac = nt.nodes.new("ShaderNodeMath"); m_fac.operation = "MULTIPLY"
+        L.new(mr.outputs["Result"], m_fac.inputs[0]); L.new(lp.outputs["Is Camera Ray"], m_fac.inputs[1])
+        em = nt.nodes.new("ShaderNodeEmission")
+        em.inputs["Color"].default_value = mist_col
+        em.inputs["Strength"].default_value = float(spec.get("mist_emit", 0.98))
+        m_sh = nt.nodes.new("ShaderNodeMixShader")
+        L.new(m_fac.outputs[0], m_sh.inputs["Fac"])
+        L.new(bsdf.outputs["BSDF"], m_sh.inputs[1])
+        L.new(em.outputs["Emission"], m_sh.inputs[2])
+        L.new(m_sh.outputs["Shader"], out.inputs["Surface"])
     return m
 
 
@@ -823,31 +941,310 @@ def mat_veil(spec):
     return m
 
 
-def mat_clay(spec):
-    """Pure untextured matte geological clay for honest 1:1 geometry & overhang inspection (ZERO fake paint or bump!)."""
-    m = bpy.data.materials.new("clay"); m.use_nodes = True
-    nt = m.node_tree; bsdf = nt.nodes["Principled BSDF"]; L = nt.links
-    base_col = (*spec.get("color", [0.74, 0.71, 0.66]), 1.0)
-    ao_str = float(spec.get("ao_strength", 0.35))
+def mat_clay(spec, rock=None, name="clay"):
+    """Pure untextured monochrome matte geological clay with optional true 3D geometric micro-detail:
+    - C++17 `rock_npz` adaptive Cycles micropolygon displacement (crisp bed edges, parting grooves, conjugate joints!)
+    - Pure geometric Voronoi broken-rock planar cleavage (`fracture`) + fine stone micro-grain (`micro_grain`)
+    - Physical Ambient Occlusion cavity shading + zero-noise camera-distance aerial perspective (`mist_end`)!
+    ZERO PBR color textures or painted biome decals — 100% pure sculptural monochrome clay.
+    """
+    m = bpy.data.materials.new(name); m.use_nodes = True
+    nt = m.node_tree; bsdf = nt.nodes["Principled BSDF"]; out = nt.nodes["Material Output"]; L = nt.links
+    base_col = (*spec.get("color", [0.76, 0.74, 0.70]), 1.0)
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    geo = nt.nodes.new("ShaderNodeNewGeometry")
+    sepn = nt.nodes.new("ShaderNodeSeparateXYZ"); L.new(geo.outputs["Normal"], sepn.inputs[0])
+
+    def _mix_rgba(fac, a, b, blend="MIX"):
+        n = nt.nodes.new("ShaderNodeMix"); n.data_type = "RGBA"; n.blend_type = blend
+        for src, idx in ((fac, 0), (a, 6), (b, 7)):
+            if isinstance(src, (int, float)):
+                n.inputs[idx].default_value = src
+            elif isinstance(src, tuple):
+                n.inputs[idx].default_value = (*src, 1.0) if len(src) == 3 else src
+            else:
+                L.new(src, n.inputs[idx])
+        return n.outputs[2]
+
+    def _mr(v, a, b, c=0.0, d=1.0, smooth=True):
+        n = nt.nodes.new("ShaderNodeMapRange"); n.interpolation_type = "SMOOTHSTEP" if smooth else "LINEAR"
+        n.inputs["From Min"].default_value = a; n.inputs["From Max"].default_value = b
+        n.inputs["To Min"].default_value = c; n.inputs["To Max"].default_value = d
+        L.new(v, n.inputs["Value"]); return n.outputs["Result"]
+
+    def _math(op, a, b=None):
+        n = nt.nodes.new("ShaderNodeMath"); n.operation = op
+        for k, v in enumerate((a, b)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                n.inputs[k].default_value = v
+            else:
+                L.new(v, n.inputs[k])
+        return n.outputs[0]
+
+    # Subtle monochrome clay shading (base albedo + optional physical AO cavity darkening)
+    col_sock = None
+    ao_str = float(spec.get("ao_strength", 0.42))
     if ao_str > 0.0:
         ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
-        ao.samples = 2
-        ao.inputs["Distance"].default_value = float(spec.get("ao_distance", 12.0))
+        ao.samples = int(spec.get("ao_samples", 4))
+        ao.inputs["Distance"].default_value = float(spec.get("ao_distance", 10.0))
         ao.inputs["Color"].default_value = base_col
-        mix_ao = nt.nodes.new("ShaderNodeMix"); mix_ao.data_type = "RGBA"
-        mix_ao.inputs["Factor"].default_value = ao_str
-        mix_ao.inputs[6].default_value = (1.0, 1.0, 1.0, 1.0)
-        L.new(ao.outputs["AO"], mix_ao.inputs[7])
-        mul = nt.nodes.new("ShaderNodeMix"); mul.data_type = "RGBA"; mul.blend_type = "MULTIPLY"
-        mul.inputs["Factor"].default_value = 1.0
-        mul.inputs[6].default_value = base_col
-        L.new(mix_ao.outputs[2], mul.inputs[7])
-        L.new(mul.outputs[2], bsdf.inputs["Base Color"])
+        ao_dark = _mix_rgba(ao_str, (1.0, 1.0, 1.0, 1.0), ao.outputs["AO"])
+        col_sock = _mix_rgba(1.0, base_col, ao_dark, "MULTIPLY")
+    else:
+        col_sock = None
+
+    # Optional C++17 `rock_npz` true 3D geometric micropolygon displacement (pure monochrome clay — ZERO painted cracks!)
+    nrm_sock = geo.outputs["Normal"]
+    if rock is not None:
+        g = G(nt); g._geo_node = geo
+        up = _mr(sepn.outputs["Z"], 0.62, 0.88)
+        clay_rock_spec = dict(spec)
+        clay_rock_spec.setdefault("clean_strata", True)
+        clay_rock_spec.setdefault("joint_scale", 0.0)
+        clay_rock_spec.setdefault("floor_rough", 0.085)
+        relief, _tone, part, crack, _cav = rock_relief(g, rock, tc.outputs["Object"], 0.0, 1.0, up, 4.0, spec=clay_rock_spec)
+        # Default ZERO painted albedo lines in pure-clay mode (real 3D geometry + Cycles shadows shade every ledge!)
+        p_dark = float(spec.get("parting_ao", 0.0))
+        c_dark = float(spec.get("crack_ao", 0.0))
+        base_for_cav = col_sock if col_sock is not None else base_col
+        if p_dark > 0.0:
+            base_for_cav = _mix_rgba(_math("MULTIPLY", part, p_dark), base_for_cav, (0.28, 0.27, 0.25, 1.0))
+        if c_dark > 0.0 and isinstance(crack, (int, float)) is False:
+            base_for_cav = _mix_rgba(_math("MULTIPLY", crack, c_dark), base_for_cav, (0.18, 0.17, 0.16, 1.0))
+        col_sock = base_for_cav
+        disp = nt.nodes.new("ShaderNodeDisplacement"); disp.space = "OBJECT"
+        disp.inputs["Midlevel"].default_value = 0.0
+        disp.inputs["Scale"].default_value = float(spec.get("disp_scale", 1.0))
+        L.new(relief, disp.inputs["Height"])
+        L.new(disp.outputs["Displacement"], out.inputs["Displacement"])
+        m.displacement_method = "BOTH"
+        m.max_vertex_displacement = float(spec.get("max_displacement", 0.38))
+
+    # Optional pure geometric domain-warped rock cleavage facets (`fracture`: natural spalled rock faces on steep cliffs,
+    # domain-warped by 3D noise so rock spalls NEVER read as straight-edged Voronoi polygon tiles!)
+    frac_str = float(spec.get("fracture", 0.0))
+    if frac_str > 0.0:
+        f_slope = float(spec.get("fracture_slope_max", 0.80))
+        side_mask = _mr(sepn.outputs["Z"], f_slope, max(0.1, f_slope - 0.30))
+        f_scale = float(spec.get("fracture_scale", 0.35))
+        f_dist = float(spec.get("fracture_dist", 0.35))
+        # Domain-warp coordinate vector before Voronoi F1 so cleavage edges are jagged & geological
+        nw_f = nt.nodes.new("ShaderNodeTexNoise")
+        nw_f.inputs["Scale"].default_value = f_scale * 1.4
+        nw_f.inputs["Detail"].default_value = 4.0
+        nw_f.inputs["Roughness"].default_value = 0.58
+        L.new(tc.outputs["Object"], nw_f.inputs["Vector"])
+        wv_sub = nt.nodes.new("ShaderNodeVectorMath"); wv_sub.operation = "SUBTRACT"
+        L.new(nw_f.outputs["Color"], wv_sub.inputs[0]); wv_sub.inputs[1].default_value = (0.5, 0.5, 0.5)
+        wv_sc = nt.nodes.new("ShaderNodeVectorMath"); wv_sc.operation = "SCALE"
+        L.new(wv_sub.outputs["Vector"], wv_sc.inputs[0]); wv_sc.inputs["Scale"].default_value = 0.55 / max(f_scale, 1e-3)
+        vec_f = nt.nodes.new("ShaderNodeVectorMath"); vec_f.operation = "ADD"
+        L.new(tc.outputs["Object"], vec_f.inputs[0]); L.new(wv_sc.outputs["Vector"], vec_f.inputs[1])
+        for sc_mul, w_mul in ((1.0, 0.72), (2.3, 0.42)):
+            vo = nt.nodes.new("ShaderNodeTexVoronoi"); vo.feature = "F1"
+            vo.inputs["Scale"].default_value = f_scale * sc_mul
+            vo.inputs["Randomness"].default_value = 1.0
+            L.new(vec_f.outputs["Vector"], vo.inputs["Vector"])
+            rel_v = nt.nodes.new("ShaderNodeVectorMath"); rel_v.operation = "SUBTRACT"
+            L.new(vec_f.outputs["Vector"], rel_v.inputs[0]); L.new(vo.outputs["Position"], rel_v.inputs[1])
+            tilt_v = nt.nodes.new("ShaderNodeVectorMath"); tilt_v.operation = "SUBTRACT"
+            L.new(vo.outputs["Color"], tilt_v.inputs[0]); tilt_v.inputs[1].default_value = (0.5, 0.5, 0.5)
+            dot_v = nt.nodes.new("ShaderNodeVectorMath"); dot_v.operation = "DOT_PRODUCT"
+            L.new(rel_v.outputs["Vector"], dot_v.inputs[0]); L.new(tilt_v.outputs["Vector"], dot_v.inputs[1])
+            b_f = nt.nodes.new("ShaderNodeBump"); b_f.inputs["Distance"].default_value = f_dist / sc_mul
+            L.new(_math("MULTIPLY", side_mask, frac_str * w_mul), b_f.inputs["Strength"])
+            L.new(dot_v.outputs["Value"], b_f.inputs["Height"])
+            L.new(nrm_sock, b_f.inputs["Normal"])
+            nrm_sock = b_f.outputs["Normal"]
+
+    # Optional multi-scale pure-monochrome geological rock & soil micro-relief cascade (`geology_detail`):
+    # Pure domain-warped fractal fBm + ridged multifractal normal relief (ZERO albedo paint, ZERO Voronoi polygon tiling!)
+    # Bridges macro terrain vertices (2-30 m) down to genuine USGS 3DEP bare-earth crags, strata ledges & gravelly washes.
+    g_str = float(spec.get("geology_detail", 0.0))
+    if g_str > 0.0:
+        g_scale = max(float(spec.get("geology_scale", 0.04)), 1e-4)
+        g_relief = float(spec.get("geology_relief", 0.16))
+        g_strata = float(spec.get("geology_strata", 2.0))
+        g_slope_hi = float(spec.get("geology_rock_slope", 0.94))
+        g_slope_lo = max(0.15, g_slope_hi - 0.18)
+        # Slope mask: 1.0 on steep rock walls (> ~38 deg), ramping cleanly across 20-38 deg rocky flanks, 0.0 on valley floors
+        rock_mask = _mr(sepn.outputs["Z"], g_slope_hi, g_slope_lo, 0.0, 1.0)
+        flat_mask = _mr(sepn.outputs["Z"], g_slope_lo, g_slope_hi, 0.0, 1.0)
+
+        # Domain-warp coordinates with smooth low-frequency 3D noise -> organic sinuous bedding, gullies & fractures
+        vec_obj = tc.outputs["Object"]
+        nw_g = nt.nodes.new("ShaderNodeTexNoise")
+        nw_g.inputs["Scale"].default_value = g_scale * 0.85
+        nw_g.inputs["Detail"].default_value = 3.0
+        nw_g.inputs["Roughness"].default_value = 0.55
+        L.new(vec_obj, nw_g.inputs["Vector"])
+        gw_sub = nt.nodes.new("ShaderNodeVectorMath"); gw_sub.operation = "SUBTRACT"
+        L.new(nw_g.outputs["Color"], gw_sub.inputs[0]); gw_sub.inputs[1].default_value = (0.5, 0.5, 0.5)
+        gw_sc = nt.nodes.new("ShaderNodeVectorMath"); gw_sc.operation = "SCALE"
+        L.new(gw_sub.outputs["Vector"], gw_sc.inputs[0]); gw_sc.inputs["Scale"].default_value = 0.42 / g_scale
+        vec_warp = nt.nodes.new("ShaderNodeVectorMath"); vec_warp.operation = "ADD"
+        L.new(vec_obj, vec_warp.inputs[0]); L.new(gw_sc.outputs["Vector"], vec_warp.inputs[1])
+
+        if abs(g_strata - 1.0) > 1e-3:
+            mp_st = nt.nodes.new("ShaderNodeMapping")
+            mp_st.inputs["Scale"].default_value = (1.0, 1.0, g_strata)
+            L.new(vec_warp.outputs["Vector"], mp_st.inputs["Vector"])
+            vec_strata = mp_st.outputs["Vector"]
+        else:
+            vec_strata = vec_warp.outputs["Vector"]
+
+        # 1) Macro erosional ribs & bedrock crag ridges (domain-warped ridged fBm — strong on steep cliffs, faint on flat floors!)
+        n_mac = nt.nodes.new("ShaderNodeTexNoise")
+        n_mac.inputs["Scale"].default_value = g_scale * 1.15
+        n_mac.inputs["Detail"].default_value = 5.0
+        n_mac.inputs["Roughness"].default_value = 0.58
+        L.new(vec_warp.outputs["Vector"], n_mac.inputs["Vector"])
+        ridge_mac = _math("SUBTRACT", 1.0, _math("ABSOLUTE", _math("SUBTRACT", _math("MULTIPLY", n_mac.outputs["Fac"], 2.0), 1.0)))
+        b_mac = nt.nodes.new("ShaderNodeBump")
+        b_mac.inputs["Distance"].default_value = (g_relief * 0.95) / g_scale
+        L.new(_math("MULTIPLY", _math("ADD", _math("MULTIPLY", rock_mask, 0.85), 0.15), g_str * 0.85), b_mac.inputs["Strength"])
+        L.new(ridge_mac, b_mac.inputs["Height"])
+        L.new(nrm_sock, b_mac.inputs["Normal"])
+        nrm_sock = b_mac.outputs["Normal"]
+
+        # 2) Meso stratified cliff ledges & rocky outcrops (Z-stretched ridged multifractal — sharp geological shelves!)
+        s_meso = g_scale * 3.4
+        n_meso = nt.nodes.new("ShaderNodeTexNoise")
+        n_meso.inputs["Scale"].default_value = s_meso
+        n_meso.inputs["Detail"].default_value = 6.0
+        n_meso.inputs["Roughness"].default_value = 0.58
+        L.new(vec_strata, n_meso.inputs["Vector"])
+        ridge_m = _math("SUBTRACT", 1.0, _math("ABSOLUTE", _math("SUBTRACT", _math("MULTIPLY", n_meso.outputs["Fac"], 2.0), 1.0)))
+        b_meso = nt.nodes.new("ShaderNodeBump")
+        b_meso.inputs["Distance"].default_value = (g_relief * 0.78) / s_meso
+        L.new(_math("MULTIPLY", _math("ADD", _math("MULTIPLY", rock_mask, 0.74), 0.26), g_str * 0.82), b_meso.inputs["Strength"])
+        L.new(ridge_m, b_meso.inputs["Height"])
+        L.new(nrm_sock, b_meso.inputs["Normal"])
+        nrm_sock = b_meso.outputs["Normal"]
+
+        # 3) Fine alluvial gravel, scree, and braided wash rill texture (pure high-detail fractal noise — ZERO polygon cells!)
+        s_fine = g_scale * 11.5
+        n_fine = nt.nodes.new("ShaderNodeTexNoise")
+        n_fine.inputs["Scale"].default_value = s_fine
+        n_fine.inputs["Detail"].default_value = 8.0
+        n_fine.inputs["Roughness"].default_value = 0.65
+        L.new(vec_warp.outputs["Vector"], n_fine.inputs["Vector"])
+        b_fine = nt.nodes.new("ShaderNodeBump")
+        b_fine.inputs["Distance"].default_value = (g_relief * 0.58) / s_fine
+        fine_w = _math("ADD", _math("MULTIPLY", flat_mask, 0.52), _math("MULTIPLY", rock_mask, 0.78))
+        L.new(_math("MULTIPLY", fine_w, g_str * 0.80), b_fine.inputs["Strength"])
+        L.new(n_fine.outputs["Fac"], b_fine.inputs["Height"])
+        L.new(nrm_sock, b_fine.inputs["Normal"])
+        nrm_sock = b_fine.outputs["Normal"]
+
+        # 4) Micro mineral stone/sand grain (eliminates glossy plastic sheen on near-camera surfaces)
+        s_mic = g_scale * 36.0
+        n_mic = nt.nodes.new("ShaderNodeTexNoise")
+        n_mic.inputs["Scale"].default_value = s_mic
+        n_mic.inputs["Detail"].default_value = 5.0
+        n_mic.inputs["Roughness"].default_value = 0.62
+        L.new(vec_obj, n_mic.inputs["Vector"])
+        b_mic = nt.nodes.new("ShaderNodeBump")
+        b_mic.inputs["Distance"].default_value = (g_relief * 0.42) / s_mic
+        b_mic.inputs["Strength"].default_value = min(0.85, g_str * 0.55)
+        L.new(n_mic.outputs["Fac"], b_mic.inputs["Height"])
+        L.new(nrm_sock, b_mic.inputs["Normal"])
+        nrm_sock = b_mic.outputs["Normal"]
+
+    # Optional wind-ripple normal relief strictly on gentle aeolian stoss slopes (keeps 33° slip faces glass-smooth!)
+    rip_str = float(spec.get("ripple_strength", 0.0))
+    if rip_str > 0.0:
+        rip_scale = max(float(spec.get("ripple_scale", 0.35)), 1e-3)
+        rip_ang = float(spec.get("ripple_angle", 0.0))
+        rip_dist = float(spec.get("ripple_dist", 0.032 / rip_scale))
+        # Mask: 0.0 on steep 33° slip faces (normal.z <= 0.85), 1.0 on gentle stoss backs (normal.z >= 0.93)
+        stoss_m = _mr(sepn.outputs["Z"], 0.86, 0.94, 0.0, 1.0)
+        mp_r = nt.nodes.new("ShaderNodeMapping")
+        mp_r.inputs["Rotation"].default_value = (0.0, 0.0, rip_ang)
+        L.new(tc.outputs["Object"], mp_r.inputs["Vector"])
+        w_r = nt.nodes.new("ShaderNodeTexWave")
+        w_r.wave_type = "BANDS"
+        w_r.bands_direction = "X"
+        w_r.wave_profile = "SIN"
+        w_r.inputs["Scale"].default_value = rip_scale
+        w_r.inputs["Distortion"].default_value = 2.6
+        w_r.inputs["Detail"].default_value = 2.5
+        w_r.inputs["Detail Scale"].default_value = 1.4
+        L.new(mp_r.outputs["Vector"], w_r.inputs["Vector"])
+        # Organic patchiness so ripples breathe naturally across sand sheets
+        n_rp = nt.nodes.new("ShaderNodeTexNoise")
+        n_rp.inputs["Scale"].default_value = rip_scale * 0.055
+        n_rp.inputs["Detail"].default_value = 2.0
+        L.new(tc.outputs["Object"], n_rp.inputs["Vector"])
+        patch_m = _mr(n_rp.outputs["Fac"], 0.25, 0.75, 0.35, 1.0)
+        b_r = nt.nodes.new("ShaderNodeBump")
+        b_r.inputs["Distance"].default_value = rip_dist
+        L.new(_math("MULTIPLY", _math("MULTIPLY", stoss_m, patch_m), rip_str), b_r.inputs["Strength"])
+        L.new(w_r.outputs["Fac"], b_r.inputs["Height"])
+        L.new(nrm_sock, b_r.inputs["Normal"])
+        nrm_sock = b_r.outputs["Normal"]
+
+    # Optional fine sculpted stone/erosion micro-grain geometric normal detail (eliminates plastic/Play-Doh sheen!)
+    mg_str = float(spec.get("micro_grain", 0.0))
+    if mg_str > 0.0:
+        mg_scale = float(spec.get("micro_scale", 1.8))
+        mg_dist = float(spec.get("micro_dist", 0.06))
+        # Optional anisotropic stretch along horizontal strata `(1, 1, z_stretch)` for bedded stone!
+        z_st = float(spec.get("micro_z_stretch", 1.0))
+        vec_in = tc.outputs["Object"]
+        if abs(z_st - 1.0) > 1e-3:
+            mp = nt.nodes.new("ShaderNodeMapping")
+            mp.inputs["Scale"].default_value = (1.0, 1.0, z_st)
+            L.new(tc.outputs["Object"], mp.inputs["Vector"])
+            vec_in = mp.outputs["Vector"]
+        n1 = nt.nodes.new("ShaderNodeTexNoise")
+        n1.inputs["Scale"].default_value = mg_scale
+        n1.inputs["Detail"].default_value = 10.0; n1.inputs["Roughness"].default_value = 0.65
+        L.new(vec_in, n1.inputs["Vector"])
+        n2 = nt.nodes.new("ShaderNodeTexNoise")
+        n2.inputs["Scale"].default_value = mg_scale * 4.5
+        n2.inputs["Detail"].default_value = 8.0; n2.inputs["Roughness"].default_value = 0.60
+        L.new(vec_in, n2.inputs["Vector"])
+        h_g = _math("ADD", n1.outputs["Fac"], _math("MULTIPLY", n2.outputs["Fac"], 0.42))
+        b_g = nt.nodes.new("ShaderNodeBump")
+        b_g.inputs["Strength"].default_value = mg_str
+        b_g.inputs["Distance"].default_value = mg_dist
+        L.new(h_g, b_g.inputs["Height"])
+        L.new(nrm_sock, b_g.inputs["Normal"])
+        nrm_sock = b_g.outputs["Normal"]
+
+    if nrm_sock is not geo.outputs["Normal"]:
+        L.new(nrm_sock, bsdf.inputs["Normal"])
+
+    if col_sock is not None:
+        L.new(col_sock, bsdf.inputs["Base Color"])
     else:
         bsdf.inputs["Base Color"].default_value = base_col
-    bsdf.inputs["Roughness"].default_value = float(spec.get("roughness", 0.88))
+    bsdf.inputs["Roughness"].default_value = float(spec.get("roughness", 0.86))
     if "Specular IOR Level" in bsdf.inputs:
-        bsdf.inputs["Specular IOR Level"].default_value = float(spec.get("specular", 0.25))
+        bsdf.inputs["Specular IOR Level"].default_value = float(spec.get("specular", 0.24))
+
+    # Optional zero-noise distance aerial perspective (camera-ray only -> zero GI emission leak!)
+    mist_end = float(spec.get("mist_end", 0.0))
+    if mist_end > 0.0:
+        mist_start = float(spec.get("mist_start", mist_end * 0.08))
+        mist_str = float(spec.get("mist_strength", 0.52))
+        mist_col = (*spec.get("mist_color", [0.76, 0.78, 0.80]), 1.0)
+        cd = nt.nodes.new("ShaderNodeCameraData")
+        lp = nt.nodes.new("ShaderNodeLightPath")
+        m_raw = _math("MULTIPLY", _mr(cd.outputs["View Z Depth"], mist_start, mist_end, 0.0, 1.0), mist_str)
+        m_fac = _math("MULTIPLY", m_raw, lp.outputs["Is Camera Ray"])
+        em = nt.nodes.new("ShaderNodeEmission")
+        em.inputs["Color"].default_value = mist_col
+        em.inputs["Strength"].default_value = float(spec.get("mist_emit", 1.05))
+        m_sh = nt.nodes.new("ShaderNodeMixShader")
+        L.new(m_fac, m_sh.inputs["Fac"])
+        L.new(bsdf.outputs["BSDF"], m_sh.inputs[1])
+        L.new(em.outputs["Emission"], m_sh.inputs[2])
+        L.new(m_sh.outputs["Shader"], out.inputs["Surface"])
     return m
 
 
@@ -867,7 +1264,57 @@ def mat_aquifer(spec):
     return m
 
 
+def mat_pure_clay(spec, rock=None, name="pure_clay"):
+    """Geometry-only clay BSDF: single diffuse clay shader with ZERO bump, ZERO AO tint, ZERO mist.
+    When `rock` is supplied (3D rock meshes only), applies pure lithology bed/joint displacement only."""
+    m = bpy.data.materials.new(name); m.use_nodes = True
+    nt = m.node_tree; out = nt.nodes["Material Output"]; L = nt.links
+    for n_ in list(nt.nodes):
+        if n_.type == "BSDF_PRINCIPLED":
+            nt.nodes.remove(n_)
+    diff = nt.nodes.new("ShaderNodeBsdfDiffuse")
+    diff.inputs["Color"].default_value = (*spec.get("color", [0.76, 0.74, 0.70]), 1.0)
+    diff.inputs["Roughness"].default_value = float(spec.get("roughness", 0.85))
+    L.new(diff.outputs["BSDF"], out.inputs["Surface"])
+    if rock is not None:
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        sepn = nt.nodes.new("ShaderNodeSeparateXYZ"); L.new(geo.outputs["Normal"], sepn.inputs[0])
+        mr = nt.nodes.new("ShaderNodeMapRange"); mr.interpolation_type = "SMOOTHSTEP"
+        mr.inputs["From Min"].default_value = 0.62; mr.inputs["From Max"].default_value = 0.88
+        L.new(sepn.outputs["Z"], mr.inputs["Value"])
+        g = G(nt); g._geo_node = geo
+        r_spec = dict(spec)
+        r_spec["pure_lithology"] = True
+        r_spec["floor_rough"] = 0.0
+        relief, _, _, _, _ = rock_relief(g, rock, tc.outputs["Object"], 0.0, 1.0, mr.outputs["Result"], 4.0, spec=r_spec)
+        disp = nt.nodes.new("ShaderNodeDisplacement"); disp.space = "OBJECT"
+        disp.inputs["Midlevel"].default_value = 0.0
+        disp.inputs["Scale"].default_value = float(spec.get("disp_scale", 1.0))
+        L.new(relief, disp.inputs["Height"])
+        L.new(disp.outputs["Displacement"], out.inputs["Displacement"])
+        m.displacement_method = "BOTH"
+        m.max_vertex_displacement = float(spec.get("max_displacement", 0.35))
+    return m
+
+
+def mat_flat_water(spec):
+    """USGS Lidar Base Specification flat hydro-flattened water: smooth flat specular surface, ZERO wave bump, ZERO mist."""
+    m = bpy.data.materials.new("flat_water"); m.use_nodes = True
+    nt = m.node_tree; bsdf = nt.nodes["Principled BSDF"]
+    bsdf.inputs["Base Color"].default_value = (*spec.get("color", [0.025, 0.042, 0.062]), 1.0)
+    bsdf.inputs["Roughness"].default_value = float(spec.get("roughness", 0.02))
+    if "IOR" in bsdf.inputs:
+        bsdf.inputs["IOR"].default_value = 1.333
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.5
+    if "Coat Weight" in bsdf.inputs:
+        bsdf.inputs["Coat Weight"].default_value = 0.0
+    return m
+
+
 MATERIALS = {"vertex": mat_vertex, "limestone": mat_limestone, "terrain": mat_terrain, "clay": mat_clay,
+             "pure_clay": mat_pure_clay, "flat_water": mat_flat_water,
              "aquifer": mat_aquifer, "water": mat_water, "ghost": mat_ghost, "glow": mat_glow, "veil": mat_veil}
 
 
@@ -878,8 +1325,20 @@ def import_ply(spec, mats):
     for o in objs:
         if "offset" in spec:
             o.location = spec["offset"]
-        disp = spec.get("displace") and "limestone_d" in mats
-        o.data.materials.clear(); o.data.materials.append(mats["limestone_d" if disp else spec.get("material", "vertex")])
+        mat_req = spec.get("material", "vertex")
+        if spec.get("displace") and mat_req == "pure_clay" and "pure_clay_d" in mats:
+            disp = True
+            mat_use = mats["pure_clay_d"]
+        elif spec.get("displace") and mat_req == "clay" and "clay_d" in mats:
+            disp = True
+            mat_use = mats["clay_d"]
+        elif spec.get("displace") and "limestone_d" in mats:
+            disp = True
+            mat_use = mats["limestone_d"]
+        else:
+            disp = False
+            mat_use = mats[mat_req]
+        o.data.materials.clear(); o.data.materials.append(mat_use)
         if disp:   # (the relief diced to about a pixel near the camera, coarser away)
             sub = o.modifiers.new("relief", "SUBSURF"); sub.subdivision_type = "CATMULL_CLARK"
             sub.use_adaptive_subdivision = True; sub.adaptive_space = "PIXEL"
@@ -891,31 +1350,134 @@ def import_ply(spec, mats):
             # its arrises as fractures; flat-shaded its facets read as folded paper, smooth-shaded its edges as soap)
             for p in o.data.polygons:
                 p.use_smooth = True
-            o.data.set_sharp_from_angle(angle=math.radians(float(spec["smooth_angle"])))
+            ang_rad = math.radians(float(spec["smooth_angle"]))
+            if hasattr(o.data, "set_sharp_from_angle"):
+                o.data.set_sharp_from_angle(angle=ang_rad)
+            mod_es = o.modifiers.new("RockEdgeSplit", "EDGE_SPLIT")
+            mod_es.use_edge_angle = True
+            mod_es.split_angle = ang_rad
     return objs
 
 
+def _bilinear_sample_grid(H, ox, oy, dx, xs, ys):
+    """Bilinear sample heightfield `H` (row=y, col=x, cell centers at ox+(c+0.5)*dx, oy+(r+0.5)*dx)."""
+    ny, nx = H.shape
+    fc = np.clip((xs - ox) / dx - 0.5, 0.0, nx - 1.0001)
+    fr = np.clip((ys - oy) / dx - 0.5, 0.0, ny - 1.0001)
+    c0 = np.floor(fc).astype(np.int32)
+    r0 = np.floor(fr).astype(np.int32)
+    dc = fc - c0
+    dr = fr - r0
+    return (
+        H[r0, c0] * (1.0 - dc) * (1.0 - dr)
+        + H[r0, c0 + 1] * dc * (1.0 - dr)
+        + H[r0 + 1, c0] * (1.0 - dc) * dr
+        + H[r0 + 1, c0 + 1] * dc * dr
+    )
+
+
 def heightfield(spec, mats):
-    z = np.load(spec["npz"]); H = z[spec.get("key", "H")]; dx = float(spec.get("dx", 7.5))
+    z = np.load(spec["npz"]); H = np.asarray(z[spec.get("key", "H")], dtype=np.float64); dx = float(spec.get("dx", 7.5))
     x0, y0, x1, y1 = spec["region"]
     ox, oy = spec.get("origin", (0.0, 0.0))   # (the grid's corner in the world: a padded grid starts off the site)
-    c0, c1 = max(int((x0 - ox) / dx), 0), int(math.ceil((x1 - ox) / dx)); r0, r1 = max(int((y0 - oy) / dx), 0), int(math.ceil((y1 - oy) / dx))
-    sub = H[r0:r1, c0:c1] + spec.get("z_offset", 0.0)
+    c0, c1 = max(int((x0 - ox) / dx), 0), min(int(math.ceil((x1 - ox) / dx)), H.shape[1])
+    r0, r1 = max(int((y0 - oy) / dx), 0), min(int(math.ceil((y1 - oy) / dx)), H.shape[0])
+    sub = H[r0:r1, c0:c1] + float(spec.get("z_offset", 0.0))
     ny, nx = sub.shape
+    if ny < 2 or nx < 2:
+        return None, 0
     X, Y = np.meshgrid(ox + (np.arange(c0, c0 + nx) + 0.5) * dx, oy + (np.arange(r0, r0 + ny) + 0.5) * dx)
+
+    # Optional Losasso & Hoppe (2004) outer-10% border morph to coarser clipmap level so ring borders coincide seamlessly
+    if "blend_coarse" in spec:
+        bc = spec["blend_coarse"]
+        Hc = np.asarray(np.load(bc["npz"])[bc.get("key", "H")], dtype=np.float64) + float(bc.get("z_offset", 0.0))
+        dxc = float(bc["dx"])
+        oxc, oyc = bc.get("origin", (0.0, 0.0))
+        zc = _bilinear_sample_grid(Hc, oxc, oyc, dxc, X, Y)
+        bf = float(bc.get("band_frac", 0.10))
+        if "box" in bc:
+            bx0, by0, bx1, by1 = [float(v) for v in bc["box"]]
+            bw = max((bx1 - bx0) * bf, 2.0 * dx)
+            bh = max((by1 - by0) * bf, 2.0 * dx)
+            ex = np.minimum(X - bx0, bx1 - X) / bw
+            ey = np.minimum(Y - by0, by1 - Y) / bh
+            alpha = 1.0 - np.clip(np.minimum(ex, ey), 0.0, 1.0)
+        elif "d_max" in bc and "cam_loc" in bc:
+            cx_c, cy_c = float(bc["cam_loc"][0]), float(bc["cam_loc"][1])
+            d_xy = np.hypot(X - cx_c, Y - cy_c)
+            d_hi = float(bc["d_max"])
+            d_lo = d_hi * (1.0 - bf)
+            alpha = np.clip((d_xy - d_lo) / max(d_hi - d_lo, 1e-3), 0.0, 1.0)
+        else:
+            rx_lo = ox + (c0 + 0.5) * dx; rx_hi = ox + (c0 + nx - 0.5) * dx
+            ry_lo = oy + (r0 + 0.5) * dx; ry_hi = oy + (r0 + ny - 0.5) * dx
+            ex = np.minimum(X - rx_lo, rx_hi - X) / max((rx_hi - rx_lo) * bf, 1e-3)
+            ey = np.minimum(Y - ry_lo, ry_hi - Y) / max((ry_hi - ry_lo) * bf, 1e-3)
+            alpha = 1.0 - np.clip(np.minimum(ex, ey), 0.0, 1.0)
+        sub = (1.0 - alpha) * sub + alpha * zc
+
     V = np.stack([X.ravel(), Y.ravel(), sub.ravel()], 1).astype(np.float32)
     r, c = np.meshgrid(np.arange(ny - 1, dtype=np.int32), np.arange(nx - 1, dtype=np.int32), indexing="ij")
     a = (r * nx + c).ravel()
     F = np.stack([a, a + 1, a + nx + 1, a + nx], 1)
-    if "hole" in spec:   # (the carved region's own ground replaces the heightfield there)
-        hx0, hy0, hx1, hy1 = spec["hole"]
+
+    keep = np.ones(len(F), dtype=np.bool_)
+    if "hole" in spec:   # (the inner finer ring or carved region replaces the heightfield inside this exact box)
+        hx0, hy0, hx1, hy1 = [float(v) for v in spec["hole"]]
         cx_f = 0.25 * (V[F[:, 0], 0] + V[F[:, 1], 0] + V[F[:, 2], 0] + V[F[:, 3], 0])
         cy_f = 0.25 * (V[F[:, 0], 1] + V[F[:, 1], 1] + V[F[:, 2], 1] + V[F[:, 3], 1])
-        F = F[~((cx_f > hx0) & (cx_f < hx1) & (cy_f > hy0) & (cy_f < hy1))]
-    me = bpy.data.meshes.new("ground")
+        keep &= ~((cx_f > hx0) & (cx_f < hx1) & (cy_f > hy0) & (cy_f < hy1))
+
+    if "frustum_clip" in spec:
+        fc = spec["frustum_clip"]
+        cam_p = np.asarray(fc["cam_loc"], dtype=np.float64)
+        look_p = np.asarray(fc["look_at"], dtype=np.float64)
+        fwd = look_p - cam_p; fwd /= np.linalg.norm(fwd)
+        fwd_xy = np.array([fwd[0], fwd[1]], dtype=np.float64)
+        fn_xy = np.linalg.norm(fwd_xy)
+        fwd_xy = fwd_xy / fn_xy if fn_xy > 1e-6 else np.array([0.0, 1.0])
+        right_xy = np.array([fwd_xy[1], -fwd_xy[0]], dtype=np.float64)
+        lens_mm = float(fc.get("lens", 28.0))
+        fov_pad = float(fc.get("fov_pad", 1.18))
+        tan_half_h = (18.0 / lens_mm) * fov_pad
+        cx_f = 0.25 * (V[F[:, 0], 0] + V[F[:, 1], 0] + V[F[:, 2], 0] + V[F[:, 3], 0])
+        cy_f = 0.25 * (V[F[:, 0], 1] + V[F[:, 1], 1] + V[F[:, 2], 1] + V[F[:, 3], 1])
+        rx_q = cx_f - cam_p[0]
+        ry_q = cy_f - cam_p[1]
+        z_fwd = rx_q * fwd_xy[0] + ry_q * fwd_xy[1]
+        x_lat = np.abs(rx_q * right_xy[0] + ry_q * right_xy[1])
+        in_cone = (z_fwd > -max(4.0 * dx, 25.0)) & (x_lat <= np.maximum(z_fwd, 0.0) * tan_half_h + max(8.0 * dx, 80.0))
+        if bool(fc.get("invert_cone", False)):
+            # Off-frustum shadow caster ONLY: strictly excludes every visible frustum quad so coarse mesh NEVER self-shadows!
+            keep &= (~in_cone)
+        else:
+            d_xy = np.hypot(rx_q, ry_q)
+            d_min = float(fc.get("d_min", 0.0))
+            d_max = float(fc.get("d_max", 1e9))
+            in_band = (d_xy >= d_min) & (d_xy <= d_max)
+            keep &= (in_cone & in_band)
+
+    if "max_slope_cut_deg" in spec:
+        tan_lim = math.tan(math.radians(float(spec["max_slope_cut_deg"])))
+        gy_s, gx_s = np.gradient(sub, dx)
+        sl_cell = np.hypot(gx_s, gy_s)[:-1, :-1].ravel()
+        keep &= (sl_cell <= tan_lim)
+
+    if not keep.all():
+        F = F[keep]
+        if len(F) == 0:
+            return None, 0
+        # Compact vertex array so culled rings never carry unused vertices in Cycles BVH!
+        used = np.unique(F.ravel())
+        remap = np.full(len(V), -1, dtype=np.int32)
+        remap[used] = np.arange(len(used), dtype=np.int32)
+        V = V[used]
+        F = remap[F]
+
+    me = bpy.data.meshes.new(spec.get("name", "ground"))
     nv = len(V)
     nf = len(F)
-    # Vectorized C-speed foreach_set mesh construction (~40x faster than Python .tolist() on 1M+ vertices!)
     me.vertices.add(nv)
     me.vertices.foreach_set("co", np.ascontiguousarray(V, np.float32).ravel())
     me.loops.add(4 * nf)
@@ -925,22 +1487,25 @@ def heightfield(spec, mats):
     me.polygons.foreach_set("loop_total", np.full(nf, 4, dtype=np.int32))
     me.polygons.foreach_set("use_smooth", np.ones(nf, dtype=bool))
     me.update(calc_edges=True)
-    # Attach exact [0, 1]^2 UV map aligned to sub-grid (cols -> U, rows -> V) for baked high-res PBR terrain maps!
-    uv_layer = me.uv_layers.new(name="UVMap")
-    u_arr = np.linspace(0.0, 1.0, nx, dtype=np.float32)
-    v_arr = np.linspace(0.0, 1.0, ny, dtype=np.float32)
-    UU, VV = np.meshgrid(u_arr, v_arr)
-    uv_v = np.stack([UU.ravel(), VV.ravel()], axis=1)
-    loop_uvs = uv_v[F.ravel()].ravel()
-    uv_layer.data.foreach_set("uv", loop_uvs)
-    o = bpy.data.objects.new("ground", me); bpy.context.scene.collection.objects.link(o)
+    if keep.all():
+        uv_layer = me.uv_layers.new(name="UVMap")
+        u_arr = np.linspace(0.0, 1.0, nx, dtype=np.float32)
+        v_arr = np.linspace(0.0, 1.0, ny, dtype=np.float32)
+        UU, VV = np.meshgrid(u_arr, v_arr)
+        uv_v = np.stack([UU.ravel(), VV.ravel()], axis=1)
+        uv_layer.data.foreach_set("uv", uv_v[F.ravel()].ravel())
+    o = bpy.data.objects.new(spec.get("name", "ground"), me); bpy.context.scene.collection.objects.link(o)
     me.materials.append(mats[spec.get("material", "terrain")])
+    if not bool(spec.get("visible_camera", True)):
+        o.visible_camera = False
+        o.visible_glossy = False
+        o.visible_diffuse = False
+        o.visible_shadow = True
     if spec.get("subdiv", 0) > 0:
-        sub = o.modifiers.new("detail", "SUBSURF"); sub.subdivision_type = "CATMULL_CLARK"
-        sub.render_levels = int(spec["subdiv"]); sub.levels = 1
-    if "skirt_z" in spec:
+        sub_m = o.modifiers.new("detail", "SUBSURF"); sub_m.subdivision_type = "CATMULL_CLARK"
+        sub_m.render_levels = int(spec["subdiv"]); sub_m.levels = 1
+    if "skirt_z" in spec and keep.all():
         z_bot = float(spec["skirt_z"])
-        # Build clean 4-sided translucent geological cutaway block skirt + base slab
         perim = (
             [(0, c) for c in range(nx)]
             + [(r, nx - 1) for r in range(1, ny)]
@@ -952,14 +1517,13 @@ def heightfield(spec, mats):
         bot_v = [[p[0], p[1], z_bot] for p in top_v]
         sv = top_v + bot_v
         sf = [(i, (i + 1) % m_p, m_p + (i + 1) % m_p, m_p + i) for i in range(m_p)]
-        # Add clean base slab at z_bot using the 4 corner vertices
         c_idx = [m_p + 0, m_p + (nx - 1), m_p + (nx - 1) + (ny - 1), m_p + 2 * (nx - 1) + (ny - 1)]
         sf.append((c_idx[0], c_idx[3], c_idx[2], c_idx[1]))
         sme = bpy.data.meshes.new("ground_skirt")
         sme.from_pydata(sv, [], sf)
         so = bpy.data.objects.new("ground_skirt", sme); bpy.context.scene.collection.objects.link(so)
         sme.materials.append(mats[spec.get("skirt_material", spec.get("material", "ghost"))])
-    return o
+    return o, nf
 
 
 def haze(spec):
@@ -998,13 +1562,22 @@ def main():
         if k not in MATERIALS and spec.get("base") in MATERIALS:
             mats[k] = MATERIALS[spec["base"]](spec); mats[k].name = k
     if "rock" in job:
-        mats["limestone_d"] = mat_limestone(job.get("material_params", {}).get("limestone", {}), rock_images(job["rock"]), "limestone_d")
+        r_imgs = rock_images(job["rock"])
+        mats["limestone_d"] = mat_limestone(job.get("material_params", {}).get("limestone", {}), r_imgs, "limestone_d")
+        mats["clay_d"] = mat_clay(job.get("material_params", {}).get("clay", {}), r_imgs, "clay_d")
+        mats["pure_clay_d"] = mat_pure_clay(job.get("material_params", {}).get("pure_clay", {}), r_imgs, "pure_clay_d")
     for m in job.get("meshes", []):
         import_ply(m, mats)
+    total_hf_quads = 0
     if "heightfield" in job:
-        heightfield(job["heightfield"], mats)
+        _, nq = heightfield(job["heightfield"], mats)
+        total_hf_quads += nq
     for hf in job.get("heightfields", []):
-        heightfield(hf, mats)
+        _, nq = heightfield(hf, mats)
+        total_hf_quads += nq
+    max_q = int(job.get("max_heightfield_quads", 1850000))
+    if total_hf_quads > max_q:
+        raise RuntimeError(f"Heightfield quad budget exceeded ({total_hf_quads} > {max_q}); aborting to protect GPU")
     if "haze" in job:
         haze(job["haze"])
     for p in job.get("planes", []):   # water surfaces: (x0, y0, x1, y1, z)
@@ -1013,6 +1586,11 @@ def main():
         me.from_pydata([(x0, y0, zz), (x1, y0, zz), (x1, y1, zz), (x0, y1, zz)], [], [(0, 1, 2, 3)])
         o = bpy.data.objects.new("plane", me); bpy.context.scene.collection.objects.link(o)
         me.materials.append(mats[p.get("material", "water")])
+    for rb in job.get("water_ribbons", []):  # bank-to-bank sloping river strips: verts=[[x,y,z],...], quads=[[i0,i1,i2,i3],...]
+        me = bpy.data.meshes.new(rb.get("name", "river_ribbon"))
+        me.from_pydata(rb["verts"], [], rb["quads"])
+        o = bpy.data.objects.new(rb.get("name", "river_ribbon"), me); bpy.context.scene.collection.objects.link(o)
+        me.materials.append(mats[rb.get("material", "flat_water")])
     bpy.context.scene.render.filepath = job["out"]
     bpy.ops.render.render(write_still=True)
 

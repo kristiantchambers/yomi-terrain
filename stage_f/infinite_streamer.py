@@ -1175,6 +1175,196 @@ class InfiniteTerrainStreamer:
                 wsum[dy0:dy1, dx0:dx1] += ww
         return (acc / np.maximum(wsum, 1e-8)).astype(np.float32)
 
+    # ---- Physics-Coupled Full-Signal Cascade Upsampling (`02_replacements.md` §1) ----
+
+    def upsample_parent_75(
+        self,
+        h30: np.ndarray,
+        ox_m: float,
+        oy_m: float,
+        family: str | None = None,
+        beds_75_fn=None,
+    ) -> np.ndarray:
+        """Run unchanged ANE Core ML `lv75_v5_pure_s1_dyn` at FULL SIGNAL on ANY physically refined `30 m` parent grid.
+
+        Returns `(4*H30, 4*W30)` float32 at `7.5 m` spacing aligned identically to `(ox_m, oy_m)`.
+        """
+        self._ensure_lv75()
+        m = self._lv75_ane.meta
+        hp = np.asarray(h30, dtype=np.float64)
+        Hp, Wp = hp.shape
+        Hf, Wf = Hp * 4, Wp * 4
+        PAD_L, PAD_R = 160, 200
+        p_pad = np.pad(hp, ((PAD_L, PAD_R), (PAD_L, PAD_R)), mode="edge")
+        hp_c = float(m.get("hp_cells", 8.0))
+        bd_c = float(m.get("band_cells", 24.0))
+        sf = float(m.get("s_floor", 0.05))
+        a0, beta, y_scale = float(m["a0"]), float(m["beta"]), float(m["y_scale"])
+        skel_div = float(m.get("skel_div", 200.0))
+        hp_div = float(m.get("hp_div", 20.0))
+        ones = np.ones((TILE, TILE), dtype=np.float32)
+        ix_base = int(round(ox_m / 7.5))
+        iy_base = int(round(oy_m / 7.5))
+
+        def _tile(tx: int, ty: int) -> np.ndarray:
+            r0 = PAD_L + ty * (STRIDE // 4) - 16
+            c0 = PAD_L + tx * (STRIDE // 4) - 16
+            c30 = p_pad[r0 : r0 + 96, c0 : c0 + 96]
+            c_mean = float(c30.mean())
+            cop_pad = LI.up30_pad(c30 - c_mean)
+            hp_pad = cop_pad - ndimage.gaussian_filter(cop_pad, hp_c, mode="mirror")
+            s_pad = np.sqrt(np.maximum(ndimage.gaussian_filter(hp_pad * hp_pad, bd_c, mode="mirror"), sf * sf))
+            sl = slice(64, 320)
+            cop7 = cop_pad[sl, sl]
+            cop0 = np.clip((cop7 - cop7.mean()) / skel_div, -30.0, 30.0)
+            cop_hp = np.clip(hp_pad[sl, sl] / hp_div, -30.0, 30.0)
+            sc = a0 * (s_pad[sl, sl] ** beta)
+            lsc = np.clip(np.log(np.maximum(sc, 1e-6)) / 3.0, -4.0, 4.0)
+            _, acc30 = HH.pf_d8_acc_jit(np.ascontiguousarray(c30, dtype=np.float64))
+            log_a = np.log10(np.maximum(acc30 * 900.0, 900.0))
+            dr = np.clip(ndimage.zoom(log_a[16:80, 16:80], 4.0, order=1) / 10.0, 0.0, 2.0)
+
+            px0_w = ix_base + tx * STRIDE
+            py0_w = iy_base + ty * STRIDE
+            z75 = _world_randn_jit(px0_w, py0_w, TILE, TILE, np.uint64(self.seed * 1000037 + 75))
+            tx_wx = ox_m + tx * STRIDE * 7.5
+            ty_wy = oy_m + ty * STRIDE * 7.5
+            fam = family if family is not None else self.family_at(tx_wx + TILE * 3.75, ty_wy + TILE * 3.75)
+
+            if beds_75_fn is not None:
+                beds75 = np.asarray(beds_75_fn(cop7 + c_mean, tx_wx, ty_wy, 7.5), dtype=np.float32)
+                b_flag = 1.0 if float(beds75.max()) > 0.12 else 0.0
+                beds_told = np.full((TILE, TILE), b_flag, dtype=np.float32)
+                if b_flag == 0.0:
+                    beds75 = np.zeros((TILE, TILE), dtype=np.float32)
+            elif self.use_crust_beds:
+                beds75 = HH.sample_crust_beds(cop7 + c_mean, tx_wx, ty_wy, 7.5, family=fam, seed=self.seed)
+                b_flag = 1.0 if float(beds75.max()) > 0.12 else 0.0
+                beds_told = np.full((TILE, TILE), b_flag, dtype=np.float32)
+                if b_flag == 0.0:
+                    beds75 = np.zeros((TILE, TILE), dtype=np.float32)
+            else:
+                beds75 = np.zeros((TILE, TILE), dtype=np.float32)
+                beds_told = np.zeros((TILE, TILE), dtype=np.float32)
+
+            x_raw = np.stack([
+                z75 * self._lv75_ane.sigma, cop0, cop_hp, lsc, dr, ones, beds75, beds_told,
+            ], axis=0)[None]
+            cv = np.zeros(int(m["cond_dim"]), dtype=np.float32)
+            fam_idx = self._lv75_ane.families.index(fam) if fam in self._lv75_ane.families else -1
+            if fam_idx >= 0:
+                cv[6 + fam_idx] = 1.0
+                cv[25] = 1.0
+            y_pred = self._lv75_ane.predict(x_raw, cv[None])
+            self.stats["ane_75_ms"].append(self._lv75_ane.last_ms)
+            h75 = (cop7 + c_mean + y_pred * (sc * y_scale)).astype(np.float32)
+            return np.where((cop7 + c_mean) <= -1.0, np.minimum(h75, -0.25), h75).astype(np.float32)
+
+        return self._stitch_tiles(_tile, 0, 0, Wf, Hf)
+
+    def upsample_parent_walk(
+        self,
+        h_parent: np.ndarray,
+        dx_fine: float,
+        ox_m: float,
+        oy_m: float,
+        family: str | None = None,
+        amount: float | None = None,
+        beds_fine_fn=None,
+    ) -> np.ndarray:
+        """Run unchanged ANE Core ML `lv_walk_v5_s1_dyn` at FULL SIGNAL on ANY physically refined parent (`7.5->1.875m` or `1.875->0.469m`)."""
+        self._ensure_lv_walk()
+        m = self._lv_walk_ane.meta
+        hp = np.asarray(h_parent, dtype=np.float64)
+        Hp, Wp = hp.shape
+        Hf, Wf = Hp * 4, Wp * 4
+        PAD_L, PAD_R = 160, 200
+        p_pad = np.pad(hp, ((PAD_L, PAD_R), (PAD_L, PAD_R)), mode="edge")
+
+        hp_c = float(m.get("hp_cells", 6.0))
+        bd_c = float(m.get("band_cells", 5.0))
+        sf_sl = float(m.get("s_floor_slope", 0.005))
+        a0, beta = float(m["a0"]), float(m["beta"])
+        alpha_dx = float(m.get("alpha_dx", 0.0))
+        y_scale = float(m["y_scale"])
+        skel_mult = float(m.get("skel_mult", 30.0))
+        hp_mult = float(m.get("hp_mult", 3.0))
+        drain_div = float(m.get("drain_div", 4.0))
+        dx_log = math.log2(dx_fine / float(m.get("ref_dx", 1.875)))
+        ones = np.ones((TILE, TILE), dtype=np.float32)
+        ix_base = int(round(ox_m / dx_fine))
+        iy_base = int(round(oy_m / dx_fine))
+        seed_salt = 1875 if dx_fine > 1.0 else 468
+        p2_amt_max = float(m.get("cascade_pass2_amount", 0.5))
+
+        def _tile(tx: int, ty: int) -> np.ndarray:
+            r0 = PAD_L + ty * (STRIDE // 4) - 16
+            c0 = PAD_L + tx * (STRIDE // 4) - 16
+            c64 = p_pad[r0 : r0 + 96, c0 : c0 + 96]
+            c_mean = float(c64.mean())
+            up4_pad = LWI.up4_np(c64 - c_mean)
+            hp_pad = up4_pad - ndimage.gaussian_filter(up4_pad, hp_c, mode="mirror")
+            s_norm = np.sqrt(np.maximum(ndimage.gaussian_filter((hp_pad / dx_fine) ** 2, bd_c, mode="mirror"), sf_sl * sf_sl))
+            sc_rel_pad = a0 * (2.0 ** (alpha_dx * dx_log)) * (s_norm ** beta)
+            sl = slice(64, 320)
+            up4_w = up4_pad[sl, sl]
+            ch1 = np.clip((up4_w - up4_w.mean()) / (skel_mult * dx_fine), -30.0, 30.0)
+            ch2 = np.clip(hp_pad[sl, sl] / (hp_mult * dx_fine), -30.0, 30.0)
+            sc_rel = sc_rel_pad[sl, sl]
+            ch3 = np.clip(np.log(np.maximum(sc_rel, 1e-6)) / 3.0, -4.0, 4.0)
+            _, acc = HH.pf_d8_acc_jit(np.ascontiguousarray(c64, dtype=np.float64))
+            log_acc = np.log10(np.maximum(acc, 1.0))
+            ch4 = np.clip(ndimage.zoom(log_acc[16:80, 16:80], 4.0, order=1) / drain_div, 0.0, 2.0)
+
+            px0_w = ix_base + tx * STRIDE
+            py0_w = iy_base + ty * STRIDE
+            zw = _world_randn_jit(px0_w, py0_w, TILE, TILE, np.uint64(self.seed * 1000039 + seed_salt))
+            tx_wx = ox_m + tx * STRIDE * dx_fine
+            ty_wy = oy_m + ty * STRIDE * dx_fine
+            fam = family if family is not None else self.family_at(tx_wx + TILE * 0.5 * dx_fine, ty_wy + TILE * 0.5 * dx_fine)
+            fam_idx = self._lv_walk_ane.families.index(fam) if fam in self._lv_walk_ane.families else -1
+
+            amt_use = amount
+            if amt_use is None and dx_fine < 1.0:
+                gy2, gx2 = np.gradient(c64[16:80, 16:80], 4.0 * dx_fine)
+                p90_sl = float(np.percentile(np.degrees(np.arctan(np.hypot(gx2, gy2))), 90))
+                amt_eff = p2_amt_max * float(np.clip((p90_sl - 10.0) / 22.0, 0.0, 1.0))
+                amt_use = amt_eff if amt_eff > 0.02 else None
+
+            cv = LWI.build_cond_vec_np(
+                dx=dx_fine,
+                amount=(0.0 if amt_use is None else float(amt_use)),
+                amount_told=(amt_use is not None),
+                fam_idx=fam_idx,
+                family_keep=(fam_idx >= 0),
+            )
+            if beds_fine_fn is not None:
+                beds_w = np.asarray(beds_fine_fn(up4_w + c_mean, tx_wx, ty_wy, dx_fine), dtype=np.float32)
+                b_flag = 1.0 if float(beds_w.max()) > 0.12 else 0.0
+                beds_told = np.full((TILE, TILE), b_flag, dtype=np.float32)
+                if b_flag == 0.0:
+                    beds_w = np.zeros((TILE, TILE), dtype=np.float32)
+            elif self.use_crust_beds:
+                beds_w = HH.sample_crust_beds(up4_w + c_mean, tx_wx, ty_wy, dx_fine, family=fam, seed=self.seed)
+                b_flag = 1.0 if float(beds_w.max()) > 0.12 else 0.0
+                beds_told = np.full((TILE, TILE), b_flag, dtype=np.float32)
+                if b_flag == 0.0:
+                    beds_w = np.zeros((TILE, TILE), dtype=np.float32)
+            else:
+                beds_w = np.zeros((TILE, TILE), dtype=np.float32)
+                beds_told = np.zeros((TILE, TILE), dtype=np.float32)
+
+            x_raw = np.stack([
+                zw * self._lv_walk_ane.sigma, ch1, ch2, ch3, ch4, ones, beds_w, beds_told,
+            ], axis=0)[None]
+            y_pred = self._lv_walk_ane.predict(x_raw, cv[None])
+            stat_key = "ane_walk2_ms" if dx_fine > 1.0 else "ane_walk05_ms"
+            self.stats[stat_key].append(self._lv_walk_ane.last_ms)
+            h_fine = (up4_w + c_mean + y_pred * (dx_fine * sc_rel * y_scale)).astype(np.float32)
+            return np.where((up4_w + c_mean) <= -0.5, np.minimum(h_fine, -0.1), h_fine).astype(np.float32)
+
+        return self._stitch_tiles(_tile, 0, 0, Wf, Hf)
+
     # ---- Unified World-Meter Query API ----
 
     def query_region(self, scale_m: float, x0_m: float, y0_m: float, width_px: int, height_px: int) -> np.ndarray:

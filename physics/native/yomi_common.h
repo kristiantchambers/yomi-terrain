@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <thread>
@@ -121,10 +122,16 @@ inline double fbm3(double x, double y, double z, double wl, int octaves, uint64_
     return acc / std::max(norm * 0.40, 1e-6);
 }
 
-// Fast portable parallel_for using std::thread (uses up to all 18 cores on M5 Max)
+// Fast portable parallel_for using std::thread — strictly capped at <= 6 cores (half the machine by default,
+// or YOMI_MAX_THREADS clamped to [1, 6]) so macOS WindowServer/Metal stays cool & responsive.
 inline int default_threads() {
+    if (const char* env = std::getenv("YOMI_MAX_THREADS")) {
+        int v = std::atoi(env);
+        if (v >= 1) return std::min(6, v);
+    }
     unsigned n = std::thread::hardware_concurrency();
-    return n > 0 ? int(std::min(n, 24u)) : 4;
+    if (n == 0) return 4;
+    return int(std::min(6u, std::max(1u, n / 2u)));
 }
 
 template <typename Fn>
