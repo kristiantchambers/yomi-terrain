@@ -240,6 +240,7 @@ def _run(zb, hd, hr, off, contacts, uk, urdot, urstar, urf, uthick, dk, drdot, d
     inv_dx2 = inv_dx * inv_dx
     cell = dx * dx
     nb = _neighbours(H, W, shift)
+    # kernel: Ward et al. (2011) appendix, sources fail one by one at random
     np.random.seed(seed)
     # kernel: Ward et al. (2011) Table II, DepoAngleCutoff, the half-angle of the debris wedge
     cos_cut = math.cos(depo_ang * math.pi / 180.0)
@@ -268,8 +269,12 @@ def _run(zb, hd, hr, off, contacts, uk, urdot, urstar, urf, uthick, dk, drdot, d
     # Ledger, in m3: 0 rock removed, 1 suspended out, 2 bedload out, 3 debris out, 4 uplift in, 5 fixed-cell change,
     # 6 failures, 7 failures cancelled for want of a place to put debris, 8 failed volume, 9 event-loop overflows
     led = np.zeros(10)
+    # Failures in each thousand steps: how many, and the most in any one step.
+    fail_count = np.zeros(n_steps // 1000 + 1)
+    fail_peak = np.zeros(n_steps // 1000 + 1)
 
     for step in range(n_steps):
+        in_step = 0.0
         # Surface, and its cells in falling order (few change places from one step to the next).
         for i in range(N):
             z[i] = zb[i] + hd[i] + hr[i]
@@ -393,6 +398,7 @@ def _run(zb, hd, hr, off, contacts, uk, urdot, urstar, urf, uthick, dk, drdot, d
                 if events > 20 * N:
                     led[9] += 1.0
                     break
+                # kernel: Ward et al. (2011) appendix, sources fail one by one at random
                 pick = int(np.random.random() * nc)
                 if pick >= nc:
                     pick = nc - 1
@@ -424,6 +430,7 @@ def _run(zb, hd, hr, off, contacts, uk, urdot, urstar, urf, uthick, dk, drdot, d
                 led[3] += out * cell
                 led[6] += 1.0
                 led[8] += fall * cell
+                in_step += 1.0
                 for k8 in range(8):
                     j = nb[i, k8]
                     if j >= 0 and not fixed[j]:
@@ -487,6 +494,7 @@ def _run(zb, hd, hr, off, contacts, uk, urdot, urstar, urf, uthick, dk, drdot, d
                 led[3] += out * cell
                 led[6] += 1.0
                 led[8] += col * cell
+                in_step += 1.0
 
         # New debris joins the regolith where it is the thinner of the two; otherwise the regolith joins the debris.
         for i in range(N):
@@ -506,6 +514,10 @@ def _run(zb, hd, hr, off, contacts, uk, urdot, urstar, urf, uthick, dk, drdot, d
                 zb[i] += uplift * dt
                 led[4] += uplift * dt * cell
 
+        fail_count[step // 1000] += in_step
+        if in_step > fail_peak[step // 1000]:
+            fail_peak[step // 1000] = in_step
+
         if n_snap < snap_steps.shape[0] and step + 1 == snap_steps[n_snap]:
             for i in range(N):
                 snaps[n_snap, i] = zb[i] + hd[i] + hr[i]
@@ -518,7 +530,7 @@ def _run(zb, hd, hr, off, contacts, uk, urdot, urstar, urf, uthick, dk, drdot, d
         else:
             s, a1, a2, q, _dx, _dy = _dinf(i, z, nb, inv_dx)
             slope[i] = s
-    return area, slope, snaps, led
+    return area, slope, snaps, led, fail_count, fail_peak
 
 
 def run_retreat(
@@ -555,7 +567,7 @@ def run_retreat(
     packed = (p.dt_yr, p.stream_width_coeff, p.kappa_m_yr, p.kt, p.mobile_h_m, p.susp_area_m2, p.susp_slope,
               p.source_curv, p.depo_angle_deg, p.depo_dist_star_m, p.depo_curv_star, p.depo_slope_max,
               p.depo_slope_floor, p.depo_reach_m, p.um_rate, p.um_undercut_m, p.um_buttress_m)
-    area, slope, snaps, led = _run(
+    area, slope, snaps, led, fail_count, fail_peak = _run(
         zb, hd, hr, np.ascontiguousarray(strat_offset_m, np.float64).ravel(),
         np.ascontiguousarray(contacts_m, np.float64),
         np.array([c.k_fluvial for c in unit_classes]), np.array([c.regolith_rate_m_yr for c in unit_classes]),
@@ -580,5 +592,6 @@ def run_retreat(
             "stored_regolith_and_debris": stored, "exported": exported, "fall_in_total_volume": fall,
             "failed_volume": float(led[8]),
         },
+        "failures_per_kyr": fail_count, "failures_peak_in_one_step_per_kyr": fail_peak,
         "failures": int(led[6]), "failures_cancelled": int(led[7]), "event_loop_overflows": int(led[9]),
     }
