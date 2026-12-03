@@ -1428,7 +1428,7 @@ def heightfield(spec, mats):
         up3 = np.cross(right3, fwd)
         lens_mm = float(fc.get("lens", 28.0))
         res_x, res_y = fc.get("res", (960, 680))
-        pad = 1.0 + float(fc.get("frame_pad", 0.06))
+        pad = 1.0 + float(fc.get("frame_pad", 0.03))
         half_x = (18.0 / lens_mm) * pad
         half_y = (18.0 / lens_mm) * (float(res_y) / float(res_x)) * pad
         rel = 0.25 * (V[F[:, 0]] + V[F[:, 1]] + V[F[:, 2]] + V[F[:, 3]]).astype(np.float64) - cam_p
@@ -1555,6 +1555,7 @@ def main():
         _, nq = heightfield(hf, mats)
         total_hf_quads += nq
     max_q = int(job.get("max_heightfield_quads", 1850000))
+    print(f"heightfield quads: {total_hf_quads}", flush=True)
     if total_hf_quads > max_q:
         raise RuntimeError(f"Heightfield quad budget exceeded ({total_hf_quads} > {max_q}); aborting to protect GPU")
     if "haze" in job:
