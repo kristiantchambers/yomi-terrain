@@ -1,0 +1,23 @@
+{
+ "grid": [
+  192,
+  192
+ ],
+ "cell_m": 100.0,
+ "U_m_yr": 0.001,
+ "K": 2.6e-05,
+ "m": 0.5,
+ "dt_yr": 2500.0,
+ "model_years_to_steady": 26000000.0,
+ "last_chunk_max_change_m": 9.516639920548187e-09,
+ "ratio_median": 0.999999999999998,
+ "share_within_5pct": 1.0,
+ "ratio_p05_p95": [
+  0.9999999983219655,
+  1.0000000000000109
+ ],
+ "uplifted_m3": 361000000000.0,
+ "stored_change_m3": 0.0,
+ "budget": 0.0,
+ "relief_m": 319.9489306007709
+}
