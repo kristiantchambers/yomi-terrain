@@ -4,9 +4,9 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**2.A** of milestone M2 (measure what stands on Pilgrim's canonical world): what runs, read from Pilgrim's code. Opened 3 Dec, 10:28, on the owner's choice. Milestone M1 stays suspended.
+**Milestone M2 is at its end, waiting for the owner's judgment** (3 Dec, 10:55). Steps 2.A to 2.C are done; 2.D is done for the surface (karst kind, water lines) and **not done for the cave network**, which can only be drawn inside the game (Godot), and M2 may not run it; 2.E, the gap list, is `docs/evidence/2026-12-03-atlas-m2/README.md`. Milestone M1 stays suspended.
 
-M2 changes nothing in Pilgrim and no ground anywhere. Its steps: 2.A what runs; 2.B where to measure; 2.C ground against lidar; 2.D hollow ground and water; 2.E the gap list, for the owner's judgment.
+M2 changed nothing in Pilgrim and no ground anywhere.
 
 ## Closed steps
 
@@ -27,6 +27,11 @@ M2 changes nothing in Pilgrim and no ground anywhere. Its steps: 2.A what runs; 
 | 1.2 | 2 Dec 21:15 | Table and measurements in `docs/evidence/2026-12-02-atlas-m1-1.2/`. Fixes in `stage_f/infinite_streamer.py` behind `as_trained_inputs` (off by default); refined levels stored by world position with `set_refined`; `physics/nested_state.py` deleted. |
 | 1.3 | 3 Dec 09:31 | Offline cliff solvers deleted (`physics/cliff_retreat.py`, the cliff runs of `stage_f/atlas_canonical.py`, `physics/native/yomi_cliff_bench.h` with its bindings), one commit per file. `stage_f/atlas_timing.py`; timing table frozen in contract appendix B; order test exactly zero at the 2A pin. Evidence: `docs/evidence/2026-12-03-atlas-m1-1.3/`. |
 | 1.4 | 3 Dec 10:14, by the change of milestone | Exam of the trained nets as far as it could be run: the 7.5 m rung on 17 held-out plateau windows (beds dropped, beds from the truth), a probe of the beds channel on the 7.5 m and walk models, one chained test from Copernicus at 240 m on the Grand Canyon tile. Not run: the column arm, the 30 m and walk rungs against a truth independent of their input, anything at 1 m. Found: the beds channel is not a lever (all-one beds lifts ground over 50 degrees at the 2A pin from 3.3 % to 4.4 % at 7.5 m; real ground has 10 to 13 %); cliffs at 7.5 m and finer follow the 30 m parent; given real coarse ground the nets draw about the right amount of steep ground. Evidence: `docs/evidence/2026-12-03-atlas-m1-1.4/`. |
+| 2.A | 3 Dec 10:28 | What Pilgrim's stack runs, read from its code at commit `6a2994e5b`: `docs/pilgrim_stack_today.md`. Near the eye the default path is three trained models with almost no physics; the 7.5 m erosion windows are off; rock reaches fine ground only through the 7.5 m model's beds input; caves read the surface, the surface does not read the caves. |
+| 2.B | 3 Dec 10:33 | The nine lidar folders of `build/test_3dep_1m/` located in the world (`stage_f/atlas_pilgrim.py places`). All lie on real Earth cells; Puerto Rico's karst and Wax Lake are under the world's sea, seven are land. Rule for places and windows written in the run log first. |
+| 2.C | 3 Dec 10:50 | The game's ground beside lidar at 30 m (five places), and at 7.5 m, 1.875 m and 0.47 m (seven places). The benches of this build draw only the 30 m ground, so the finer levels were called in Pilgrim's runtime library with the game's arguments; the game's own steps after the models (fade, river carve, talus maps, overhangs) are not in the pictures. Found: cliffs, rims and benches are lost at 30 m and no finer level brings them back; flat ground gets invented channels; the walking levels add one texture everywhere. Evidence: `docs/evidence/2026-12-03-atlas-m2/`. |
+| 2.D | 3 Dec 10:53, surface half only | Karst kind: the game's ground told "tower karst" at the caves page's checked site has 0.65 % of its ground in closed hollows at 7.5 m against 21.6 % in Puerto Rico's lidar (another place). Water lines by one routine on both grounds: followed where real valleys exist (about 78 %), not on flat ground. **Not done: the cave network, its openings, where water sinks and returns.** That needs the game. |
+| 2.E | 3 Dec 10:55 | Gap list by landform kind, layers, limits and a proposal for the next milestone: the README of the evidence folder. Posted for the owner's judgment. |
 
 The status file was not updated at the exits of steps 0.3, 0.4 and 0.5 as the goal requires. Their rows were added at the exit of 0.6.
 
@@ -77,7 +82,7 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Open questions for the owner
 
-0. Where new physics is to be written: in Pilgrim's runtime, which the game runs on the canonical world, or here, to be ported. And whether I may run Pilgrim's offline tools while another agent works there. Questions 1 to 5 below were written for the suspended milestone.
+0. After M2: (a) which landform kind the next milestone takes first (my proposal: cliffs at Dead Horse Point, then karst with its caves); (b) where new physics is written (my proposal: here, tested on lidar, behind the call shape of Pilgrim's levels, then moved into `runtime/tdrt`; another agent is rewriting that folder today); (c) leave to run Pilgrim's headless cave check under Godot, or to add a small offline cave bench there, so the cave network can be measured; (d) the true rock and landform of real cells: the world tells Dead Horse Point it is shale badlands and Death Valley that it has 641 mm of rain. Questions 1 to 5 below were written for the suspended milestone.
 1. The world's canyon at the 2A pin is deeper than the reference (1,290 m of relief in the 10 km square against about 710 m at Dead Horse Point). Accept a deeper canyon judged for its forms, approve another pin, or let step 1.6 rebuild the province far enough to change it?
 2. The budgets of rule R13 are my proposal: 30 s for the world build; a block with its local pass at most twice the frozen block time; the volume budget measured when the first volume exists. The owner can set other numbers.
 3. Training is not approved. The beds input is dead in the exported models, so rock reaches the nets only through their parent ground. Stage B of rule R7 (a rock input the nets respond to) remains the owner's call.
@@ -109,11 +114,12 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Next action
 
-Step 2.A: read `runtime/tdrt/src` and `runtime/yomi/native` in Pilgrim and write `docs/pilgrim_stack_today.md`.
+Wait for the owner's ruling on the gap list (`docs/evidence/2026-12-03-atlas-m2/README.md`) and on open question 0.
 
-Facts gathered on 3 Dec for that step:
+Facts for whoever continues:
 
-- The world: 2,812 by 4,084 cells of 7.68 km; files `coarse.npy` (height, depth, climate), `real30.npy`, `real-cells.npz` (how real each cell is), `geology.npz` and `geology-strata.npy` (7 rock kinds, 21 landforms, strata), `sea-level.npy`, `rivers-240.bin`, `skeleton240/`.
-- Pilgrim's maps of its own stack: `docs/systems/terrain.md`, `terrain-model.md`, `caves.md`, `water.md`, `voxel-runtime.md`. Its offline ground tool, per `terrain.md`: `game/tools/terrain_diffusion/erosion/ground_preview.py X Z --r 700 --dx 1.875 --out STEM`, run from `game/`.
-- Lidar at 1 m on disk here: `build/test_3dep_1m/` (arches, crater_lake, dead_horse_point, death_valley, devils_postpile, great_sand_dunes, pr_karst, wax_lake, yosemite). Which of these lie in the world's real cells is not yet checked.
+- The world: 2,812 by 4,084 cells of 7.68 km; files `coarse.npy` (height, depth, climate), `real30.npy` (for each cell the latitude and longitude of its source place, their change along rows and columns, the piece's lift, the weight of real ground: a table of places, not ground), `real-cells.npz`, `geology.npz` with `geology-cells.npy` and `geology-strata.npy` (7 rock kinds, 21 landforms, strata), `sea-level.npy`, `rivers-240.bin`, `skeleton240/` (the real ground the game draws from, at 240 m).
+- Tools: `stage_f/atlas_pilgrim.py` (`places`, `level30`, `near`, `water`, `karst`). It needs the copy of Pilgrim's build of 3 Dec 09:59 in `build/atlas/m2/bin` (scratch, not in git; hashes in the evidence folder) and the launch settings frozen in `build/atlas/m2/run/env_frozen.json` (a copy is in the evidence folder). Pilgrim's launch file dropped eight settings at 10:30 that this build still needs; they are in the frozen copy.
+- Pilgrim moved on during the morning (`496b29758`, "real30 retirement"); a newer build may not accept this harness.
+- Lidar at 1 m on disk: `build/test_3dep_1m/` (nine folders). No karst and no coast among them is land in the world.
 - This repository's cave code (`volumetric/caves/native/`) is a copy of Pilgrim's that has drifted: of `yomi_caves.cpp`, `yomi_cave_grower.h`, `yomi_cave_halls.h`, `yomi_cave_kinds.h`, only the third is identical.
