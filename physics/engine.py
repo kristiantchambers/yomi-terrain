@@ -148,15 +148,6 @@ def load_lib(force_rebuild: bool = False) -> ctypes.CDLL:
         ctypes.c_double, ctypes.c_double, ctypes.c_double,
         _DP, ctypes.c_uint64,
     ]
-    lib.yomi_cliff_bench_run.argtypes = [
-        _DP, _DP, _DP,
-        _DP, _DP, _DP,
-        _DP, _DP,
-        ctypes.c_int, ctypes.c_int,
-        ctypes.c_double, ctypes.c_double, ctypes.c_double,
-        _DP, ctypes.c_int,
-        _DP, ctypes.c_uint64,
-    ]
 
     _LIB = lib
     return lib
@@ -472,93 +463,6 @@ def run_stream_power_uplift(
     ], dtype=np.float64)
     lib.yomi_spl_run(_c_dp(hb), _c_dp(hs), _c_dp(up), _c_dp(hd), _c_dp(pr), _c_dp(area), H, W, float(dx_m), _c_dp(p))
     return {"h_bed": hb, "h_sed": hs, "h_total": hb + hs, "area_m2": area}
-
-
-# ---- Unified Stratigraphic Column + Cliff-and-Bench Evolution (Howard-Selby / Roering / Glade / Yuan 2019) ----
-
-@dataclass
-class StratUnitSpec:
-    name: str
-    z_bot_m: float
-    z_top_m: float
-    log10_k: float
-    is_cliff: bool = False
-    w0_m_yr: float = 0.002
-    joint_spacing_m: float = 20.0
-    parting_m: float = 1.5
-    solubility: float = 0.0
-    boulder_frac: float = 0.55
-
-
-@dataclass
-class CliffBenchConfig:
-    steps: int = 80
-    dt_yr: float = 2500.0
-    m_area: float = 0.50
-    g_dep: float = 0.85
-    k_sed_mult: float = 4.0
-    h_star_m: float = 0.85
-    w_boulder_rate: float = 2.0e-5
-    d_creep: float = 0.012
-    sc_debris: float = 0.675
-    sc_boulder: float = 0.700
-    undercut_thresh_m: float = 2.0
-    debris_buttress_m: float = 4.0
-    cliff_retreat_k: float = 0.00045
-    joint_erode_boost: float = 1.6
-    sea_level: float = float("nan")
-    dip_x: float = 0.012
-    dip_y: float = -0.008
-    fold_amp_m: float = 24.0
-    fold_wl_m: float = 5200.0
-    fold_az_rad: float = 0.35
-    joint_az_rad: float = 0.42
-    creep_substeps: int = 8
-    fix_border: bool = True
-    seed: int = 42
-
-
-def run_cliff_bench(
-    h_bed: np.ndarray,
-    dx_m: float,
-    units: list[StratUnitSpec],
-    cfg: CliffBenchConfig = CliffBenchConfig(),
-    ox_m: float = 0.0,
-    oy_m: float = 0.0,
-    h_deb: np.ndarray | None = None,
-    h_blk: np.ndarray | None = None,
-    uplift: np.ndarray | None = None,
-    inflow_area: np.ndarray | None = None,
-    precip: np.ndarray | None = None,
-) -> dict[str, np.ndarray]:
-    """Run unified stratigraphic cliff-and-bench evolution (Yuan 2019 SPL-Dep + Heimsath + Howard-Selby + Roering)."""
-    lib = load_lib()
-    hb = np.ascontiguousarray(h_bed, dtype=np.float64).copy()
-    H, W = hb.shape
-    hd = np.zeros((H, W), dtype=np.float64) if h_deb is None else np.ascontiguousarray(h_deb, dtype=np.float64).copy()
-    hk = np.zeros((H, W), dtype=np.float64) if h_blk is None else np.ascontiguousarray(h_blk, dtype=np.float64).copy()
-    up = None if uplift is None else np.ascontiguousarray(uplift, dtype=np.float64)
-    ia = None if inflow_area is None else np.ascontiguousarray(inflow_area, dtype=np.float64)
-    pr = None if precip is None else np.ascontiguousarray(precip, dtype=np.float64)
-    area = np.zeros((H, W), dtype=np.float64)
-    uid = np.zeros((H, W), dtype=np.float64)
-    u_arr = np.array(
-        [[u.z_bot_m, u.z_top_m, u.log10_k, 1.0 if u.is_cliff else 0.0, u.w0_m_yr, u.joint_spacing_m, u.parting_m, u.solubility, u.boulder_frac] for u in units],
-        dtype=np.float64,
-    )
-    u_flat = np.ascontiguousarray(u_arr.ravel(), dtype=np.float64)
-    p = np.array([
-        cfg.steps, cfg.dt_yr, cfg.m_area, cfg.g_dep, cfg.k_sed_mult, cfg.h_star_m, cfg.w_boulder_rate,
-        cfg.d_creep, cfg.sc_debris, cfg.sc_boulder, cfg.undercut_thresh_m, cfg.debris_buttress_m,
-        cfg.cliff_retreat_k, cfg.joint_erode_boost, cfg.sea_level,
-        cfg.dip_x, cfg.dip_y, cfg.fold_amp_m, cfg.fold_wl_m, cfg.fold_az_rad, cfg.joint_az_rad,
-        cfg.creep_substeps, 1.0 if cfg.fix_border else 0.0,
-    ], dtype=np.float64)
-    lib.yomi_cliff_bench_run(
-        _c_dp(hb), _c_dp(hd), _c_dp(hk), _c_dp(up), _c_dp(ia), _c_dp(pr), _c_dp(area), _c_dp(uid),
-        H, W, float(ox_m), float(oy_m), float(dx_m), _c_dp(u_flat), len(units), _c_dp(p), int(cfg.seed),
-    )
-    return {"h_bed": hb, "h_deb": hd, "h_blk": hk, "h_total": hb + hd + hk, "area_m2": area, "unit_id": uid.astype(np.int32)}
 
 
 # ---- Pillar 4: Glacial & Periglacial Ice Dynamics ----
@@ -957,26 +861,6 @@ def selftest() -> None:
     spl_h4 = run_stream_power_uplift(h_spl0, dx_m=30.0, cfg=SPLConfig(steps=20, dt_yr=3000.0, k_erode=3.2e-5, uplift_rate=0.0022), hardness=np.full_like(h_spl0, 4.0))
     assert float(spl_h4["h_total"].mean()) > float(spl_h1["h_total"].mean()) + 1.0, "Hardness > 1.0 was silently clamped!"
     print(f"  OK Pillar 2B (Braun-Willett SPL + Conserved Talus): relief={spl_res['h_total'].max()-spl_res['h_total'].min():.1f}m, max_A={spl_res['area_m2'].max()/1e6:.2f}km2, talus_mass_err={mass_err:.2e} ({time.perf_counter()-t0:.3f}s)")
-
-    # 2C) Unified Stratigraphic Cliff-and-Bench Evolution (Yuan 2019 + Heimsath + Howard-Selby + Roering)
-    t0 = time.perf_counter()
-    cb_units = [
-        StratUnitSpec("Shale",   -200.0, 200.0, log10_k=-20.0, is_cliff=False, w0_m_yr=0.004, joint_spacing_m=2.0, boulder_frac=0.1),
-        StratUnitSpec("Wingate",  200.0, 310.0, log10_k=-20.0, is_cliff=True,  w0_m_yr=0.0,   joint_spacing_m=80.0, boulder_frac=0.7),
-    ]
-    h_cb0 = np.where((X > 1800.0) & (X < 4200.0) & (Y > 1800.0) & (Y < 4200.0), 305.0, 170.0)
-    cb_res = run_cliff_bench(
-        h_cb0, dx_m=30.0, units=cb_units,
-        cfg=CliffBenchConfig(steps=12, dt_yr=2000.0, dip_x=0.0, dip_y=0.0, fold_amp_m=0.0, fix_border=False, cliff_retreat_k=0.002),
-    )
-    cb_mass_err = abs(float(cb_res["h_total"].sum() - h_cb0.sum()))
-    gy_cb, gx_cb = np.gradient(cb_res["h_total"], 30.0)
-    max_sl_cb = float(np.degrees(np.arctan(np.hypot(gx_cb, gy_cb).max())))
-    assert np.isfinite(cb_res["h_total"]).all() and cb_mass_err < 1e-6, f"Cliff-bench mass err: {cb_mass_err}"
-    assert cb_res["h_blk"].max() > 1.0 and cb_res["h_deb"].max() > 1.0 and max_sl_cb > 60.0, (
-        f"Expected boulder talus + sheer >60 deg cliff, got blk={cb_res['h_blk'].max():.1f}, deb={cb_res['h_deb'].max():.1f}, max_sl={max_sl_cb:.1f}"
-    )
-    print(f"  OK Pillar 2C (Cliff-Bench Undermining + Roering): max_blk={cb_res['h_blk'].max():.1f}m, max_sl={max_sl_cb:.1f}deg, mass_err={cb_mass_err:.2e} ({time.perf_counter()-t0:.3f}s)")
 
     # 4) Pillar 4: Glacial Glen's Flow Law SIA + Cirques + Moraines  # numeric: test fixture, an analytic surface for the selftest; not production ground
     t0 = time.perf_counter()
