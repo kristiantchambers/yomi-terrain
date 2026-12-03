@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Unified Pure-Clay Full-Stack 7-Plate Atlas Orchestrator for `yomi_prime` (`stage_f/yomi_prime_atlas.py`).
+"""The yomi_prime atlas: seven plates of two panels from one 153.6 km world, in plain clay.
 
-Implements `01_diagnosis.md`, `02_replacements.md`, and `03_recovered_scouts.md` end-to-end across ONE 153.6 km world:
-  - Pure geometry only: single `pure_clay` Diffuse BSDF, real 0.53 deg sun + sky fill, `flat_water` plane.
-  - TRUE CONTINUOUS WORLD EMBEDDING: ALL 14 panels (`0A..6B`) sit inside `yomi_prime`'s continuous `240m -> 30m -> 7.5m
-    -> 1.875m -> 0.469m` clipmap at true world coordinates — zero isolated ramps, tabletops, or vacuum props!
-  - All Round-1 Pro Visual Critic defects resolved across every single solver and camera sightline.
+State on 2 Dec 2026, after the constructed landforms were deleted (docs/atlas_contract.md, step 0.6):
+
+    1A karst, 3A caldera    the world as the cascade gives it, framed by stage_f/atlas_frame. No panel physics.
+    1B, 2B, 3B, 4B, 6A      not built. Their builders made rock from formulas and are gone.
+    2A canyon rim           the nested refinement found at the handover. Milestone M1 replaces it.
+    4A, 5A, 5B, 6B          as found at the handover, apart from captions and the 4A water level. Each still
+                            holds hand-placed cameras and constructed ground (5B coast and mountains, 6B apron).
+                            They are listed debt until their milestones.
+
+Captions name what a panel is. They carry no measurements and no claims.
 """
 from __future__ import annotations
 
@@ -14,26 +19,21 @@ import json
 from pathlib import Path
 
 import numpy as np
+from PIL import Image, ImageDraw
 from scipy import ndimage
 
-from physics.arch_martel import evolve_martel_stress_arch
 from physics.basalt_columns import build_columnar_basalt_cliff_mesh
-from physics.caldera_lava import refine_caldera_full_stack
 from physics.fan_delta import build_coupled_fan_delta
 from physics.glacial_fjord import refine_fjord_full_stack
-from physics.karst_surface import refine_karst_full_stack
 from physics.ksh_dunes import KSHDuneConfig, run_ksh_dunes
 from physics.nested_state import refine_canyon_nested
-from physics.seacave_robocop import evolve_robocop_sea_cave
 from stage_f import pure_renderer as PR
-from stage_f.atlas_frame import PINS
-from stage_f.yomi_prime_caverns import (
-    build_karst_resurgence_panel,
-    build_lava_tube_panel,
-    build_utah_alcove_panel,
-)
-from stage_f.yomi_prime_map import compose_2panel_plate, render_continent_map_plate
+from stage_f.atlas_frame import PINS, RESOLUTION
+from stage_f.atlas_sheet import render_world_views
+from stage_f.yomi_prime_map import compose_2panel_plate, load_font, render_continent_map_plate
 from volumetric.caves.dual_contour import write_ply_binary
+
+SEA_LEVEL_M = 0.0
 
 # Pins live in one table, stage_f/atlas_frame.py (docs/atlas_contract.md, rule R3).
 PIN_KARST = PINS["1A"]
@@ -55,6 +55,15 @@ def _down2(H: np.ndarray, dx: float, ox: float, oy: float) -> dict:
         "ox": ox,
         "oy": oy,
     }
+
+
+def _not_built_panel(path: Path) -> Path:
+    """A blank panel that says so."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    im = Image.new("RGB", RESOLUTION, (30, 32, 36))
+    ImageDraw.Draw(im).text((RESOLUTION[0] // 2 - 70, RESOLUTION[1] // 2 - 14), "not built", fill=(150, 154, 162), font=load_font(30))
+    im.save(path)
+    return path
 
 
 def _build_full_rings(h05, h18, h75, h30, h240, ox240: float, oy240: float) -> list[dict]:
@@ -84,46 +93,20 @@ def _render_plate_1(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     report["pin1_karst"] = att_k.summary()
     if not do_render:
         return
-    print("=== [yomi_prime Plate 1/6] Pin [1] NE Karst (Seam-Free Spaced Mogotes + World-Embedded Cavern) ===", flush=True)
+    print("=== [yomi_prime plate 1/6] karst pin: world as it is; cave not built ===", flush=True)
     p1_dir = out_dir / "pin1_karst"
     p1_dir.mkdir(parents=True, exist_ok=True)
-    res_k = refine_karst_full_stack(uw, PIN_KARST[0], PIN_KARST[1], seed=seed)
-    H240_k, ox240_k, oy240_k = uw.query_centered(240.0, PIN_KARST[0], PIN_KARST[1], 256, 256)
-    H240_k = H240_k.astype(np.float64)
-    z_wt = float(res_k["z_wt"])
-    xs240 = ox240_k + (np.arange(256) + 0.5) * 240.0
-    ys240 = oy240_k + (np.arange(256) + 0.5) * 240.0
-    XX240, YY240 = np.meshgrid(xs240, ys240)
-    r240 = np.hypot(XX240 - PIN_KARST[0], YY240 - PIN_KARST[1])
-    # Exact match to `h30_sync` outer border (`z_wt`, diff=0.000 m!) -> ZERO horizontal clipmap step seam!
-    t_out = np.clip((r240 - 7800.0) / 6000.0, 0.0, 1.0)
-    w_outer = t_out * t_out * (3.0 - 2.0 * t_out)
-    H240_k = (1.0 - w_outer) * z_wt + w_outer * H240_k
-
-    rings_1a = _build_full_rings(res_k["0.46875"], res_k["1.875"], res_k["7.5"], res_k["30"], H240_k, ox240_k, oy240_k)
-    h18_k = res_k["1.875"][0]
-    z_k_hi, z_k_lo = float(np.percentile(h18_k, 92)), float(np.percentile(h18_k, 12))
-    p1_left = p1_dir / "p1_a_karst_mogotes.png"
-    job1a = PR.build_clipmap_job(
-        rings_1a, p1_left, p1_dir / "work_1a",
-        cam_loc=[PIN_KARST[0] - 1050.0, PIN_KARST[1] - 1050.0, z_k_hi + 215.0],
-        look_at=[PIN_KARST[0] + 650.0, PIN_KARST[1] + 650.0, z_k_lo + 0.40 * (z_k_hi - z_k_lo)],
-        lens_mm=30.0, samples=56, sun_az_deg=295.0, sun_el_deg=23.0, sun_energy=4.2, gi_strength=0.56, exposure=-0.75,
-    )
-    PR.render_job_sequential(job1a, p1_dir / "work_1a" / "job.json")
-    st_1a = PR.slope_band_stats(res_k["7.5"][0], 7.5)
-    p1_right, cav_tris = build_karst_resurgence_panel(p1_dir, res_k, H240_k, ox240_k, oy240_k, PIN_KARST, seed=seed)
+    (_, p1_left), = render_world_views(uw, PIN_KARST, p1_dir, "p1_a_world")
     compose_2panel_plate(
-        f"YOMI PRIME [PIN 1] NE LIMESTONE KARST ({PIN_KARST[0]/1000:.1f}km, {PIN_KARST[1]/1000:.1f}km) — MOGOTES & CAVERN",
-        f"A. Full-Stack MFD Spaced Mogotes & Flat Polje Plain (med={st_1a['median']:.1f}deg, sinks={res_k['n_sinks']})", p1_left,
-        f"B. Pure-Clay Bedded Resurgence Cathedral Embedded in PIN_KARST World ({cav_tris//1000}K tris)", p1_right,
+        f"Yomi Prime pin 1, karst ({PIN_KARST[0]/1000:.1f} km, {PIN_KARST[1]/1000:.1f} km)",
+        "A. World at the pin, no panel physics", p1_left,
+        "B. Cave: not built", _not_built_panel(p1_dir / "p1_b_not_built.png"),
         out_dir / "yomi_prime_1_chinese_karst.png", copy_to_brain=copy_to_brain,
     )
-    report["pin1_karst"].update({"sinks_mfd": int(res_k["n_sinks"]), "med_slope_1a": round(st_1a["median"], 1), "cavern_tris": cav_tris})
 
 
 def _render_plate_2(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: dict, utah_nests: dict) -> None:
-    print("=== [yomi_prime Plate 2/6] Pin [2] SE Utah Sandstone (Exposed Sandstone Ribs + Crisp Navajo Alcove) ===", flush=True)
+    print("=== [yomi_prime plate 2/6] canyon pin: handover nested refinement; alcove not built ===", flush=True)
     p2_dir = out_dir / "pin2_utah"
     p2_dir.mkdir(parents=True, exist_ok=True)
     st30, st75, st18, st05 = utah_nests[30.0], utah_nests[7.5], utah_nests[1.875], utah_nests[0.46875]
@@ -154,15 +137,12 @@ def _render_plate_2(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
         lens_mm=28.0, samples=56, sun_az_deg=215.0, sun_el_deg=25.0, sun_energy=4.2, gi_strength=0.56, exposure=-0.75,
     )
     PR.render_job_sequential(job2a, p2_dir / "work_2a" / "job.json")
-    st_2a = PR.slope_band_stats(st75.h_total, 7.5)
-    p2_right, alc_tris = build_utah_alcove_panel(p2_dir, st75, st30, H240_u, ox240_u, oy240_u, PIN_UTAH, seed=seed)
     compose_2panel_plate(
-        f"YOMI PRIME [PIN 2] SE UTAH SANDSTONE ({PIN_UTAH[0]/1000:.1f}km, {PIN_UTAH[1]/1000:.1f}km) — CLIFF-BENCH CANYON & ALCOVE",
-        f"A. Full 6-Level Stack + Wingate/MossBack/WhiteRim Cliff-Bench (med={st_2a['median']:.1f}deg, <10={st_2a['lt10']:.0f}%)", p2_left,
-        f"B. Crisp Stratified Navajo Sandstone Seepage Alcove Embedded in PIN_UTAH World ({alc_tris//1000}K tris)", p2_right,
+        f"Yomi Prime pin 2, canyon rim ({PIN_UTAH[0]/1000:.1f} km, {PIN_UTAH[1]/1000:.1f} km)",
+        "A. Canyon rim: nested refinement as found at the handover", p2_left,
+        "B. Alcove: not built", _not_built_panel(p2_dir / "p2_b_not_built.png"),
         out_dir / "yomi_prime_2_utah_canyon.png", copy_to_brain=copy_to_brain,
     )
-    report["pin2_utah"].update({"slope_2a": st_2a, "alcove_tris": alc_tris})
 
 
 def _render_plate_3(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: dict, do_render: bool) -> None:
@@ -170,32 +150,16 @@ def _render_plate_3(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     report["pin3_volcanic"] = att_v.summary()
     if not do_render:
         return
-    print("=== [yomi_prime Plate 3/6] Pin [3] SW Volcanic Arc (Spike-Free Scalloped Caldera + Solid-Bridge Lava Tube) ===", flush=True)
+    print("=== [yomi_prime plate 3/6] volcano pin: world as it is; lava tube not built ===", flush=True)
     p3_dir = out_dir / "pin3_volcanic"
     p3_dir.mkdir(parents=True, exist_ok=True)
-    res_v = refine_caldera_full_stack(uw, PIN_VOLC_SUMMIT[0], PIN_VOLC_SUMMIT[1], seed=seed)
-    H240_v, ox240_v, oy240_v = uw.query_centered(240.0, PIN_VOLC_SUMMIT[0], PIN_VOLC_SUMMIT[1], 256, 256)
-    rings_3a = _build_full_rings(None, res_v["1.875"], res_v["7.5"], res_v["30"], H240_v.astype(np.float64), ox240_v, oy240_v)
-    z_lake, z_rim = float(res_v["z_lake"]), float(res_v["z_rim"])
-    vcx, vcy = res_v["center_xy"]
-    p3_left = p3_dir / "p3_a_caldera.png"
-    # Higher & wider overlook framing BOTH the scalloped caldera + cratered resurgent lava island AND outer Hulme flank flows!
-    job3a = PR.build_clipmap_job(
-        rings_3a, p3_left, p3_dir / "work_3a",
-        cam_loc=[vcx - 1100.0, vcy - 4450.0, z_rim + 490.0],
-        look_at=[vcx + 120.0, vcy + 450.0, z_lake + 70.0],
-        lens_mm=26.0, samples=56, sun_az_deg=290.0, sun_el_deg=22.0, sun_energy=4.4, gi_strength=0.56, exposure=-0.75,
-        water_z=z_lake,
-    )
-    PR.render_job_sequential(job3a, p3_dir / "work_3a" / "job.json")
-    p3_right, lt_tris = build_lava_tube_panel(p3_dir, uw, PIN_VOLC_FLANK, seed=seed)
+    (_, p3_left), = render_world_views(uw, PIN_VOLC_SUMMIT, p3_dir, "p3_a_world")
     compose_2panel_plate(
-        f"YOMI PRIME [PIN 3] SW VOLCANIC ARC ({PIN_VOLC_SUMMIT[0]/1000:.1f}km, {PIN_VOLC_SUMMIT[1]/1000:.1f}km) — HULME CALDERA & LAVA TUBE",
-        f"A. Full-Stack Hulme Lava + Scalloped 5-Inc Lipman Collapse & Cratered Lava Island (wall={z_rim-z_lake:.0f}m)", p3_left,
-        f"B. Solid-Bridge Basalt Lava Tube & Cooling Curbs Embedded in PIN_VOLC_FLANK ({lt_tris//1000}K tris)", p3_right,
+        f"Yomi Prime pin 3, volcano ({PIN_VOLC_SUMMIT[0]/1000:.1f} km, {PIN_VOLC_SUMMIT[1]/1000:.1f} km)",
+        "A. World at the pin, no panel physics", p3_left,
+        "B. Lava tube: not built", _not_built_panel(p3_dir / "p3_b_not_built.png"),
         out_dir / "yomi_prime_3_volcanism.png", copy_to_brain=copy_to_brain,
     )
-    report["pin3_volcanic"].update({"caldera_wall_m": round(z_rim - z_lake, 1), "lava_tube_tris": lt_tris})
 
 
 def _render_plate_4(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: dict, do_render: bool) -> None:
@@ -203,74 +167,30 @@ def _render_plate_4(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     report["pin4_fjord"] = att_f.summary()
     if not do_render:
         return
-    print("=== [yomi_prime Plate 4/6] Pin [4] NW Glaciated Fjord (U-exp=1.94 Alpine Trough + Sheer Promontory Sea Cave) ===", flush=True)
+    print("=== [yomi_prime plate 4/6] fjord pin: handover glacial refinement; sea cave not built ===", flush=True)
     p4_dir = out_dir / "pin4_fjord"
     p4_dir.mkdir(parents=True, exist_ok=True)
-    # Run Higher-Order Lateral-Drag Glacial Fjord at the verified deep alpine U-trough (`U-exp=1.94`, `846 m` relief, valley-confined `837 m` ice!)
-    fjord = refine_fjord_full_stack(uw, PIN_FJORD[0], PIN_FJORD[1], sea_level=0.0, seed=seed)
+    fjord = refine_fjord_full_stack(uw, PIN_FJORD[0], PIN_FJORD[1], sea_level=SEA_LEVEL_M, seed=seed)
     H240_f, ox240_f, oy240_f = uw.query_centered(240.0, PIN_FJORD[0], PIN_FJORD[1], 256, 256)
     H240_f = H240_f.astype(np.float64)
     rings_4a = _build_full_rings(fjord["0.46875"], fjord["1.875"], fjord["7.5"], fjord["30"], H240_f, ox240_f, oy240_f)
 
-    # Frame from the fjord lake straight UP into the clean glacially-scoured U-trough massif (`U-exp~1.9`, ZERO 30m spikes!)
-    h75_f, ox75_f, oy75_f = fjord["7.5"]
-    z_fw = 0.0 if float(np.percentile(h75_f, 5)) < -2.0 else (float(np.percentile(h75_f, 8)) + 22.0)
-
     p4_left = p4_dir / "p4_a_fjord.png"
     job4a = PR.build_clipmap_job(
         rings_4a, p4_left, p4_dir / "work_4a",
-        cam_loc=[63400.0, 62800.0, z_fw + 195.0],
-        look_at=[61250.0, 66700.0, z_fw + 310.0],
+        cam_loc=[63400.0, 62800.0, SEA_LEVEL_M + 195.0],
+        look_at=[61250.0, 66700.0, SEA_LEVEL_M + 310.0],
         lens_mm=30.0, samples=56, sun_az_deg=235.0, sun_el_deg=23.0, sun_energy=4.4, gi_strength=0.56, exposure=-0.75,
-        water_z=z_fw,
+        water_z=SEA_LEVEL_M,
     )
     PR.render_job_sequential(job4a, p4_dir / "work_4a" / "job.json")
-
-    # Panel 4B: Sheer RoBoCoP Coastal Promontory Sea Cave + Fractured Surf Boulders welded DIRECTLY into genuine rugged
-    # `1.875m -> 30m -> 240m` ANE fjord coast (ZERO artificial smooth mathematical ramp!)
-    res_4b = evolve_robocop_sea_cave(nx=128, ny=96, nz=84, step_m=0.65, sea_level=0.0, seed=seed)
-    ply_4b = p4_dir / "robocop_seacave_4b.ply"
-    write_ply_binary(ply_4b, res_4b["verts"], res_4b["faces"])
-    shore_x, shore_y = PIN_FJORD_COAST
-    H18_c, ox18_c, oy18_c = uw.query_centered(1.875, shore_x, shore_y, 512, 512)
-    H30_c, ox30_c, oy30_c = uw.query_centered(30.0, shore_x, shore_y, 256, 256)
-    H240_c, ox240_c, oy240_c = uw.query_centered(240.0, shore_x, shore_y, 256, 256)
-    H18_c = H18_c.astype(np.float64)
-    H30_c = H30_c.astype(np.float64)
-    H240_c = H240_c.astype(np.float64)
-    xs18 = (ox18_c - shore_x) + (np.arange(512) + 0.5) * 1.875
-    ys18 = (oy18_c - shore_y) + (np.arange(512) + 0.5) * 1.875
-    XX18, YY18 = np.meshgrid(xs18, ys18)
-    # Keep sea open immediately in front of the cave mouth (`y < 22 m`), weld directly into genuine undulating ANE `H18_c`!
-    w_sea = np.clip((YY18 - 20.0) / 18.0, 0.0, 1.0)
-    w_side = np.clip((np.abs(XX18) - 42.0) / 28.0, 0.0, 1.0)
-    w_cl = np.maximum(w_sea, w_side)
-    # Lift ONLY where real `H18_c` sits underwater directly behind the headland (`y > 26 m`) while keeping 100% of ANE rock texture!
-    h18_hf = H18_c - ndimage.gaussian_filter(H18_c, sigma=8.0)
-    h18_coast_nat = np.maximum(H18_c, np.where(YY18 > 24.0, 16.0 + 0.25 * (YY18 - 24.0) + 2.4 * h18_hf, H18_c))
-    h18_4b = (1.0 - w_cl) * (-5.5) + w_cl * h18_coast_nat
-    rings_4b = [
-        {"dx": 1.875, "H": h18_4b, "ox": ox18_c - shore_x, "oy": oy18_c - shore_y},
-        _down2(h18_4b, 1.875, ox18_c - shore_x, oy18_c - shore_y),
-        {"dx": 30.0, "H": H30_c, "ox": ox30_c - shore_x, "oy": oy30_c - shore_y},
-        {"dx": 240.0, "H": H240_c, "ox": ox240_c - shore_x, "oy": oy240_c - shore_y},
-    ]
-    p4_right = p4_dir / "p4_b_robocop_seacave.png"
-    job4b = PR.build_clipmap_job(
-        rings_4b, p4_right, p4_dir / "work_4b",
-        cam_loc=[-28.0, -52.0, 11.5], look_at=[2.0, 6.0, 12.0],
-        lens_mm=28.0, samples=64, sun_az_deg=235.0, sun_el_deg=25.0, sun_energy=4.2, gi_strength=0.58, exposure=-0.75,
-        water_z=0.0,
-        meshes=[{"path": str(ply_4b), "name": "robocop_sea_cave", "material": "pure_clay", "smooth_angle": 28.0}],
-    )
-    PR.render_job_sequential(job4b, p4_dir / "work_4b" / "job.json")
     compose_2panel_plate(
-        f"YOMI PRIME [PIN 4] NW GLACIATED FJORD ({PIN_FJORD[0]/1000:.1f}km, {PIN_FJORD[1]/1000:.1f}km) — U-TROUGH & COASTAL SEA CAVE",
-        f"A. Higher-Order Valley-Confined Ice U-Trough (U-exp={fjord['u_exp_med']:.2f}, ice={fjord['ice_max_m']:.0f}m)", p4_left,
-        f"B. RoBoCoP Tidal-Notch + Kogure Sea Cave Welded Into Real 1.875m Fjord Coast (lc={res_4b['kogure_lc_m']:.1f}m)", p4_right,
+        f"Yomi Prime pin 4, fjord ({PIN_FJORD[0]/1000:.1f} km, {PIN_FJORD[1]/1000:.1f} km)",
+        "A. Fjord: glacial refinement as found at the handover", p4_left,
+        "B. Sea cave: not built", _not_built_panel(p4_dir / "p4_b_not_built.png"),
         out_dir / "yomi_prime_4_fjord_seacave.png", copy_to_brain=copy_to_brain,
     )
-    report["pin4_fjord"].update({"u_exp_med": round(fjord["u_exp_med"], 2), "ice_max_m": round(fjord["ice_max_m"], 1), "kogure_lc_m": round(res_4b["kogure_lc_m"], 2), "surf_blocks": int(res_4b["n_blocks"])})
+    report["pin4_fjord"].update({"u_exp_med": round(fjord["u_exp_med"], 2), "ice_max_m": round(fjord["ice_max_m"], 1)})
 
 
 def _render_plate_5(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: dict, do_render: bool) -> None:
@@ -279,12 +199,12 @@ def _render_plate_5(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     report["pin6_delta"] = {"center_m": list(PIN_DELTA), "sediment_m": round(w9.sample_field_world_m("sediment_960", *PIN_DELTA), 1)}
     if not do_render:
         return
-    print("=== [yomi_prime Plate 5/6] Pin [5] Cross-Lit KSH Erg + Pin [6] Coupled Murray-Paola Fan & DeltaRCM ===", flush=True)
+    print("=== [yomi_prime plate 5/6] dune and delta pins: as found at the handover ===", flush=True)
     p5_dir = out_dir / "pin5_erg_delta"
     p5_dir.mkdir(parents=True, exist_ok=True)
     rng_e = np.random.default_rng(seed)
 
-    # Panel 5A: Cross-Lit Two-Pass KSH (2002) / Parteli (2014) Dunes (med ~ 15-17 deg + 150-step Pass-2 superimposed dunes!)
+    # Panel 5A: dune model in two passes, 15 m cells then 1.875 m cells (as found at the handover).
     h30_erg, ox30_e, oy30_e = uw.query_centered(30.0, PIN_ERG[0], PIN_ERG[1], 256, 256)
     h240_erg, ox240_e, oy240_e = uw.query_centered(240.0, PIN_ERG[0], PIN_ERG[1], 256, 256)
     h30_erg = h30_erg.astype(np.float64)
@@ -292,7 +212,7 @@ def _render_plate_5(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     h30_c = h30_erg[64:192, 64:192]
     hb1 = ndimage.zoom(ndimage.gaussian_filter(h30_c, sigma=2.0), 2.0, order=3)
     hb1_rel = 0.10 * (hb1 - float(hb1.min()))
-    # Wider wavelength (`lowpass_wl_m=215 m`) & realistic sand supply (`24 m`) -> Great Sand Dunes slope band (`med ~ 15-17 deg`)!
+    # Starting sand: 24 m plus smoothed noise (constructed; listed debt).
     hs1_0 = 24.0 + 3.0 * ndimage.gaussian_filter(rng_e.standard_normal((256, 256)), sigma=4.5)
     res1 = run_ksh_dunes(
         hb1_rel, hs1_0, dx_m=15.0,
@@ -307,7 +227,7 @@ def _render_plate_5(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     hb2_rel = ndimage.zoom(hb1_rel[c0 : c0 + n_crop, c0 : c0 + n_crop], 8.0, order=3)
     hs2_0 = np.maximum(ndimage.zoom(hs1[c0 : c0 + n_crop, c0 : c0 + n_crop], 8.0, order=3), 0.0)
     hs2_0 += np.where(hs2_0 > 0.5, 0.22 * ndimage.gaussian_filter(rng_e.standard_normal((768, 768)), sigma=1.6), 0.0)
-    # 150 steps at `1.875 m` (`L_sat = 0.880 m`) -> crisp 15-25 m superimposed secondary dunes visibly ripple across stoss flanks!
+    # Second pass: 150 steps at 1.875 m cells.
     res2 = run_ksh_dunes(
         hb2_rel, hs2_0, dx_m=1.875,
         cfg=KSHDuneConfig(
@@ -336,7 +256,7 @@ def _render_plate_5(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     z_erg_cam = float(h_erg_world[int(0.78 * n2), int(0.76 * n2)]) + 110.0
     z_erg_lk = float(np.median(h_erg_world)) + 26.0
     p5_left = p5_dir / "p5_a_ksh_dunes.png"
-    # TRUE CROSS-LIGHTING (`sun_az_deg=292.0, sun_el_deg=21.0`, perpendicular to SE->NW sightline -> ZERO backlit grey mud!)
+    # Hand-placed camera and sun (listed debt).
     job5a = PR.build_clipmap_job(
         rings_5a, p5_left, p5_dir / "work_5a",
         cam_loc=[PIN_ERG[0] + 460.0, PIN_ERG[1] + 500.0, z_erg_cam],
@@ -345,14 +265,14 @@ def _render_plate_5(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     )
     PR.render_job_sequential(job5a, p5_dir / "work_5a" / "job.json")
 
-    # Panel 5B: Full-Arc 7-Epoch Avulsing 6.25 m Murray-Paola Braided Fan + Crisp 10 m Native 4-Phase DeltaRCM
-    # embedded directly against REAL `7.5 m ANE -> 30 m -> 240 m` `yomi_prime` Dissected Mountains (ZERO clipmap seam!)
+    # Panel 5B: fan and delta model at 5 m cells (as found at the handover),
+    # set against mountains taken from near the fjord pin and reshaped by _coast_mtn_field (constructed; listed debt).
     fd = build_coupled_fan_delta(dx_m=5.0, seed=seed)
     H_fd = fd["H_5m"]            # 640x640 @ 5.0 m = 3.2 km (row 0 = fan apex, row 320 = coast, row 639 = deep bay)
     sub_pct = float(fd["subaerial_pct"])
     H_fd_n = H_fd[::-1, :].copy()
 
-    # Query REAL fluvially dissected `yomi_prime` mountain front at `7.5 m ANE` (7.68 km!), `30 m` (15.36 km), and `240 m`!
+    # World ground near the fjord pin at 7.5, 30 and 240 m cells.
     mtn_cx, mtn_cy = PIN_FJORD[0] + 1200.0, PIN_FJORD[1] + 2200.0
     h75_mtn, _, _ = uw.query_centered(7.5, mtn_cx, mtn_cy, 1024, 1024)
     h30_mtn, _, _ = uw.query_centered(30.0, mtn_cx, mtn_cy, 512, 512)
@@ -364,8 +284,7 @@ def _render_plate_5(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
         xs_c = (np.arange(nw) - 0.5 * nw + 0.5) * dx_c
         ys_c = (np.arange(nh) - 0.5 * nh + 0.5) * dx_c
         XXc, YYc = np.meshgrid(xs_c, ys_c)
-        # Coastal mountain embayment curves organically cleanly right behind the fan apex (`y_sh ~ 980..1150 m`
-        # — NEVER retreating behind `y = 1600 m` where `w_edge` would carve an underwater box trench!).
+        # Shoreline from a sine and a parabola, gorge from a Gaussian (constructed; listed debt).
         y_sh = 1040.0 + 130.0 * np.sin(XXc / 1500.0) + 0.00004 * (XXc ** 2)
         gorge_v = 1.0 - 0.88 * np.exp(-((XXc / 240.0) ** 2))
         t_in = np.clip((YYc - y_sh) / 960.0, 0.0, 1.0)
@@ -383,13 +302,12 @@ def _render_plate_5(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     ys5 = (np.arange(640) - 320.0) * 5.0
     XX5, YY5 = np.meshgrid(xs5, ys5)
     H75_on_5 = ndimage.map_coordinates(H75_coast, [(YY5 / 7.5) + 512.0, (XX5 / 7.5) + 512.0], order=3, mode="nearest")
-    # Smooth-max mountain-to-fan join across the entire domain + radial outer feathering (ZERO straight box trench!)
+    # Smooth maximum of fan and mountains, blended by distance (constructed; listed debt).
     k_sm = 9.0
     h_smax = np.maximum(H_fd_n, H75_on_5) + k_sm * np.log1p(np.exp(-np.abs(H_fd_n - H75_on_5) / k_sm)) - k_sm * 0.693147
     w_mtn = np.clip((YY5 - 760.0) / 420.0, 0.0, 1.0)
     w_mtn = w_mtn * w_mtn * (3.0 - 2.0 * w_mtn)
     h_merged_5 = (1.0 - w_mtn) * H_fd_n + w_mtn * h_smax
-    # At `YY5 = 1400..1600 m`, `H75_on_5` is already solidly above sea level rising up the mountain flank -> ZERO water trench!
     w_edge = np.clip((1.0 - np.maximum(np.abs(XX5), np.abs(YY5)) / 1600.0) / 0.14, 0.0, 1.0)
     w_edge = w_edge * w_edge * (3.0 - 2.0 * w_edge)
     H_5b = w_edge * h_merged_5 + (1.0 - w_edge) * H75_on_5
@@ -410,54 +328,22 @@ def _render_plate_5(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     )
     PR.render_job_sequential(job5b, p5_dir / "work_5b" / "job.json")
     compose_2panel_plate(
-        f"YOMI PRIME [PINS 5 & 6] RAIN-SHADOW ERG ({PIN_ERG[0]/1000:.1f}km) & FAN-DELTA ({PIN_DELTA[0]/1000:.1f}km)",
-        f"A. Cross-Lit Two-Pass KSH Dunes in Real PIN_ERG Basin (med={st_5a['median']:.1f}deg, 150-step Pass-2)", p5_left,
-        f"B. Full-Arc 6.25m Murray-Paola Braided Fan + 10m Native DeltaRCM (subaerial={sub_pct:.0f}%)", p5_right,
+f"Yomi Prime pins 5 and 6, dunes ({PIN_ERG[0]/1000:.1f} km) and fan delta ({PIN_DELTA[0]/1000:.1f} km)",
+        "A. Dunes: dune model on a world basin, as found at the handover", p5_left,
+        "B. Fan and delta: as found at the handover; the coast and mountains are constructed", p5_right,
         out_dir / "yomi_prime_5_erg_dunes_sgt_delta.png", copy_to_brain=copy_to_brain,
     )
     report["pin5_erg"].update({"dune_relief_m": round(float(sand_2.max()), 1), "med_slope_5a": round(st_5a["median"], 1)})
     report["pin6_delta"].update({"subaerial_pct": round(sub_pct, 1), "fan_max_m": round(float(fd["fan_max_m"]), 1)})
 
 
-def _render_plate_6(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: dict, utah_nests: dict | None) -> None:
-    print("=== [yomi_prime Plate 6/6] Embedded Martel/FEM Arch (Pin 2) + Embedded Jagla-Rojo Columnar Basalt (Pin 3) ===", flush=True)
+def _render_plate_6(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: dict) -> None:
+    print("=== [yomi_prime plate 6/6] arch not built; columnar basalt as found at the handover ===", flush=True)
     p6_dir = out_dir / "pin6_3d_rock"
     p6_dir.mkdir(parents=True, exist_ok=True)
-    res_6a = evolve_martel_stress_arch(nx=128, ny=64, nz=84, step_m=0.55, seed=seed)
-    ply_6a = p6_dir / "martel_stress_arch_6a.ply"
-    write_ply_binary(ply_6a, res_6a["verts"], res_6a["faces"])
-    if utah_nests is not None:
-        st75, st30 = utah_nests[7.5], utah_nests[30.0]
-        H240_u, ox240_u, oy240_u = uw.query_centered(240.0, PIN_UTAH[0], PIN_UTAH[1], 256, 256)
-        H240_u = H240_u.astype(np.float64)
-        z_u_med = float(np.percentile(st75.h_total, 76))
-        # Natural gently arched slickrock rim (`3.8 + 0.04*y - 0.0004*x^2`) seamlessly blending to real Utah canyon (NO flat tabletop!)
-        h75_6a = (st75.h_total - z_u_med) + 3.8
-        xs_b = (st75.ox_m - PIN_UTAH[0]) + (np.arange(h75_6a.shape[1]) + 0.5) * 7.5
-        ys_b = (st75.oy_m - PIN_UTAH[1]) + (np.arange(h75_6a.shape[0]) + 0.5) * 7.5
-        XXb, YYb = np.meshgrid(xs_b, ys_b)
-        z_slick = 3.8 + 0.04 * YYb - 0.0004 * (XXb ** 2)
-        w_rim = np.clip((68.0 - np.hypot(XXb, YYb)) / 36.0, 0.0, 1.0)
-        w_rim = w_rim * w_rim * (3.0 - 2.0 * w_rim)
-        h75_6a = (1.0 - w_rim) * h75_6a + w_rim * z_slick
-        rings_6a = [
-            {"dx": 7.5, "H": h75_6a, "ox": st75.ox_m - PIN_UTAH[0], "oy": st75.oy_m - PIN_UTAH[1]},
-            {"dx": 30.0, "H": (st30.h_total - z_u_med) + 3.8, "ox": st30.ox_m - PIN_UTAH[0], "oy": st30.oy_m - PIN_UTAH[1]},
-            {"dx": 240.0, "H": (H240_u - z_u_med) + 3.8, "ox": ox240_u - PIN_UTAH[0], "oy": oy240_u - PIN_UTAH[1]},
-        ]
-    else:
-        rings_6a = [{"dx": 2.0, "H": np.full((128, 128), 3.8, dtype=np.float64), "ox": -128.0, "oy": -128.0}]
-    p6_left = p6_dir / "p6_a_martel_arch.png"
-    job6a = PR.build_clipmap_job(
-        rings_6a, p6_left, p6_dir / "work_6a",
-        cam_loc=[-24.0, -56.0, 15.2], look_at=[1.0, 0.0, 16.5],
-        lens_mm=32.0, samples=64, sun_az_deg=245.0, sun_el_deg=26.0, sun_energy=4.2, gi_strength=0.58, exposure=-0.75,
-        meshes=[{"path": str(ply_6a), "name": "martel_arch", "material": "pure_clay", "smooth_angle": 28.0}],
-    )
-    PR.render_job_sequential(job6a, p6_dir / "work_6a" / "job.json")
 
-    # Panel 6B: Jagla & Rojo (2002) Disordered Basalt with 122 real ~11-14 cm sawtooth striae bands
-    # embedded directly on `yomi_prime`'s REAL `PIN_VOLC_FLANK` `1.875m -> 30m -> 240m` volcanic coast/cliff!
+    # Panel 6B: columnar basalt mesh (as found at the handover)
+    # placed on world ground at the volcano flank pin.
     V_b, F_b, info_b = build_columnar_basalt_cliff_mesh(
         span_x_m=38.0, span_y_m=18.0, colonnade_h_m=15.0, entablature_h_m=7.5, col_dia_m=0.85, seed=seed,
     )
@@ -473,7 +359,7 @@ def _render_plate_6(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     xs18 = (ox18_v - PIN_VOLC_FLANK[0]) + (np.arange(256) + 0.5) * 1.875
     ys18 = (oy18_v - PIN_VOLC_FLANK[1]) + (np.arange(256) + 0.5) * 1.875
     XX18, YY18 = np.meshgrid(xs18, ys18)
-    # Seat basalt colonnade & broken drum talus apron seamlessly into real sloping volcanic flank terrain!
+    # Apron under the columns from a formula (constructed; listed debt).
     z_apron_b = np.clip(0.28 * (YY18 + 6.5), -0.8, 1.8) + np.where(YY18 > 4.0, 16.0 * np.clip((YY18 - 4.0) / 10.0, 0.0, 1.0), 0.0)
     w_col = np.clip((38.0 - np.hypot(XX18, YY18 + 4.0)) / 18.0, 0.0, 1.0)
     h18_6b = (1.0 - w_col) * ((H18_v - z_vr) + 1.0) + w_col * z_apron_b
@@ -492,12 +378,12 @@ def _render_plate_6(uw, out_dir: Path, seed: int, copy_to_brain: bool, report: d
     PR.render_job_sequential(job6b, p6_dir / "work_6b" / "job.json")
     stb = info_b["colonnade"]
     compose_2panel_plate(
-        "YOMI PRIME [PINS 2 & 3] 3D ROCK MECHANICS — MARTEL/FEM STRESS ARCH & JAGLA-ROJO COLUMNAR BASALT",
-        f"A. Two-Rate FEM + Martel Sheeting Slabs Embedded on PIN_UTAH (Moore={res_6a['moore_ratio']:.2f}, slabs={res_6a['n_debris_slabs']})", p6_left,
-        f"B. Jagla-Rojo Basalt Embedded on PIN_VOLC_FLANK ({stb['pct_6']:.0f}% 6-gon, 122 striae, 11-14cm bands)", p6_right,
+        "Yomi Prime pins 2 and 3, rock volumes",
+        "A. Arch: not built", _not_built_panel(p6_dir / "p6_a_not_built.png"),
+        "B. Columnar basalt: mesh as found at the handover, on a constructed apron", p6_right,
         out_dir / "yomi_prime_6_fem_arch_hex_basalt.png", copy_to_brain=copy_to_brain,
     )
-    report["plate6_3d_rock"] = {"arch": {"moore": round(res_6a["moore_ratio"], 2), "slabs": res_6a["n_debris_slabs"]}, "basalt": stb}
+    report["plate6_3d_rock"] = {"basalt": stb}
 
 
 def build_yomi_prime_atlas(
@@ -506,31 +392,29 @@ def build_yomi_prime_atlas(
     copy_to_brain: bool = True,
     plates: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6),
 ) -> dict:
-    """Render the complete 7-plate PURE-GEOMETRY CLAY 10-pillar atlas from ONE cohesive `yomi_prime` world."""
+    """Render the chosen plates from the one yomi_prime world. The module docstring says what each panel is."""
     from stage_f.unified_world import UnifiedWorld
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    report: dict = {"world": "yomi_prime", "size": 160, "span_km": 153.6, "seed": int(seed), "renderer": "pure_clay_geometry_only"}
-    utah_cached = None
+    report: dict = {"world": "yomi_prime", "size": 160, "span_km": 153.6, "seed": int(seed), "renderer": "stage_f/pure_renderer.py"}
 
-    print("=== Loading ONE cohesive 10-pillar world: yomi_prime (153.6 km x 153.6 km, seed=42) ===", flush=True)
+    print(f"=== loading the yomi_prime world (153.6 km, seed {seed}) ===", flush=True)
     with UnifiedWorld.from_preset("yomi_prime", size=160, seed=seed, mode_30m="unified_ane", g2_mode="ane") as uw:
         if 0 in plates:
-            print("=== [yomi_prime Plate 0] 2D Stage-2 Map + REAL 3D Pure-Clay Aerial Continent Proof ===", flush=True)
+            print("=== [yomi_prime plate 0] map and aerial view of the continent ===", flush=True)
             pins_xy = {"karst": PIN_KARST, "utah": PIN_UTAH, "volc": PIN_VOLC_SUMMIT, "fjord": PIN_FJORD, "erg": PIN_ERG, "delta": PIN_DELTA}
             render_continent_map_plate(uw, pins_xy, out_dir / "yomi_prime_0_continent_map.png", copy_to_brain=copy_to_brain)
             gc.collect()
         if 1 in plates or 0 in plates:
             _render_plate_1(uw, out_dir, seed, copy_to_brain, report, do_render=(1 in plates))
             gc.collect()
-        if 2 in plates or 6 in plates or 0 in plates:
+        if 2 in plates or 0 in plates:
             att_u = uw.attach_volumetric_features(PIN_UTAH[0], PIN_UTAH[1], span_m=1920.0, dx_m=7.5, max_alcoves=4, seed=505)
             report["pin2_utah"] = att_u.summary()
-            if 2 in plates or 6 in plates:
-                utah_cached = refine_canyon_nested(uw, PIN_UTAH[0], PIN_UTAH[1], seed=seed, cam_near_xy=(PIN_UTAH[0] - 1250.0, PIN_UTAH[1] + 220.0))
             if 2 in plates:
-                _render_plate_2(uw, out_dir, seed, copy_to_brain, report, utah_cached)
+                utah_nests = refine_canyon_nested(uw, PIN_UTAH[0], PIN_UTAH[1], seed=seed, cam_near_xy=(PIN_UTAH[0] - 1250.0, PIN_UTAH[1] + 220.0))
+                _render_plate_2(uw, out_dir, seed, copy_to_brain, report, utah_nests)
                 gc.collect()
         if 3 in plates or 0 in plates:
             _render_plate_3(uw, out_dir, seed, copy_to_brain, report, do_render=(3 in plates))
@@ -542,9 +426,9 @@ def build_yomi_prime_atlas(
             _render_plate_5(uw, out_dir, seed, copy_to_brain, report, do_render=(5 in plates))
             gc.collect()
         if 6 in plates:
-            _render_plate_6(uw, out_dir, seed, copy_to_brain, report, utah_cached)
+            _render_plate_6(uw, out_dir, seed, copy_to_brain, report)
             gc.collect()
 
     (out_dir / "yomi_prime_atlas_report.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(f"YOMI PRIME PURE-GEOMETRY 10-PILLAR ATLAS COMPLETE -> {out_dir}", flush=True)
+    print(f"yomi_prime atlas plates written to {out_dir}", flush=True)
     return report
