@@ -302,7 +302,7 @@ The owner said none of the 30 m pictures above look close to lidar. They do not,
 | dead_horse_point | 0.926 / 0.756 / 0.732 / 0.621 | 0.906 / 1.033 / 0.984 / 0.715 | 25.8 / 24.1 / 24.2 / 23.8 / 15.9 |
 | yosemite | 0.914 / 0.713 / 0.681 / 0.642 | 0.925 / 1.138 / 1.032 / 0.749 | 10.4 / 10.2 / 11.3 / 11.0 / 8.2 |
 | crater_lake | 0.916 / 0.801 / 0.778 / 0.707 | 0.960 / 1.046 / 1.024 / 0.765 | 7.4 / 7.0 / 6.9 / 6.9 / 5.3 |
-| devils_postpile | 0.976 / 0.673 / 0.673 / 0.649 | 0.983 / 0.983 / 0.958 / 0.736 | 8.9 / 8.1 / 8.4 / 7.8 / 4.2 |
+| devils_postpile | 0.976 / 0.673 / 0.673 / 0.649 | 0.960 / 0.983 / 0.958 / 0.736 | 8.9 / 8.1 / 8.4 / 7.8 / 4.2 |
 
 - Looked at: both Dead Horse Point sheets and Yosemite's first. At Dead Horse Point the model from lidar means and from Copernicus means both read as the real place at this size, with the mesa rims and alcoves in place; from the world's 240 m the same mesas are there with soft rims and smoothed alcoves. v5 from lidar means draws harder dark rim lines than lidar has.
 - Copernicus means do nearly as well as lidar means, so the rebake can use the 30 m tiles.
