@@ -4,7 +4,7 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**1.1** One unit column in the world lithology (milestone M1). M0 is closed.
+**1.2** Cascade call check (milestone M1). M0 and step 1.1 are closed.
 
 ## Closed steps
 
@@ -21,6 +21,7 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 | 0.5 | 2 Dec 20:25 | `stage_f/atlas_frame.py`, commit `aa3a2b3`. One pins table; two views on the real tile, both looking east. |
 | 0.6 | 2 Dec 20:40 | Deletions in commits `4c50a15` (karst), `0cddb9d` (caldera), `a63cf7f` (sea cave), `0920a40` (arch), `c39a080` (caverns file), `c6a740b` (atlas script); supporting changes `7f17bf8`, `fc4b76e`, `604cd1c`, `4078eff`. Lint debt: 1,268 untagged of 1,487 before, 999 of 1,223 after. |
 | 0.7 | 2 Dec 20:50 | Baseline sheet and level ladder in `docs/evidence/2026-12-02-atlas-baseline/` (commit `9991e03`), made by `python stage_f/atlas_sheet.py baseline2a` at `5f32f5e`. At 240 m the world is a plateau at about 2,300 m cut by one canyon about 1,700 m deep with unstepped walls; benches, cliff lines and tributary canyons are missing there. (The first write-up misread the hillshade as a plain with a ridge; corrected at step 1.1.) |
+| 1.1 | 2 Dec 21:15 | Column, datum and unit lookup in commits `cf6414f` (engine), `ac316cd` (world settings), `c1ddda6` and `35d5c51` (old columns and their users removed), `3da6698` (native function tagged). Evidence in `docs/evidence/2026-12-02-atlas-m1-1.1/` (commit `3e4287c`), made by `python stage_f/atlas_geology.py sections2a`. Lint: 0 untagged in `yomi_lithology.h`, `engine.py` and `atlas_geology.py`. The 960 m heights are unchanged. |
 
 The status file was not updated at the exits of steps 0.3, 0.4 and 0.5 as the goal requires. Their rows were added at the exit of 0.6.
 
@@ -35,6 +36,7 @@ None yet.
 - Ring rule: `stage_f/atlas_sheet.py` (world cells of 0.94, 1.875, 3.75, 7.5, 15, 30 m and real cells of 1, 2, 4, 8, 16, 32 m; each ring ends where one cell spans one pixel; off-frame margin 3 %; shadows from outside the frame from one 60 m grid, 7.68 km either side of the camera). Set at step 0.7 before any picture existed, to fit the 1.8 M quad guard.
 - 2A baseline views: `docs/evidence/2026-12-02-atlas-baseline/baseline_2a_log.json`.
 - Pins: `stage_f/atlas_frame.py`, as found at the handover.
+- Rock column and datum: `PLATEAU_COLUMN` in `physics/engine.py`; datum (108960, 127200, 2310) on the top of the Kayenta Formation, set in `stage_g/world_builder.py`. Choices that depart from the sources: `docs/atlas_deviations.md`.
 
 ## Readings of the contract made so far (the owner can overrule any of them)
 
@@ -44,6 +46,9 @@ None yet.
 4. Alarms: the window is a fixed 3.84 km square (contract Changes, step 0.4).
 5. Step 0.6: where a file had no separable solver, only its short rules were kept (contract Changes, step 0.6).
 6. Quad limit: the Blender script refuses a job whose heightfields total more than 1.8 M quads. That is stricter than "1.8 M per heightfield" and is kept.
+7. Step 1.1: erodibility and the cliff flag are carried by two rock classes (Ward, Berlin & Anderson 2011, Table III), not by a number per unit. Joint spacing and parting are unset because no source has been read. This is a gap against the step as written.
+8. Step 1.1: the datum is the top of the Kayenta Formation at the highest 960 m cell within five cells of the 2A pin. It uses the pin to choose a world point, and nothing else of the panel.
+9. Step 1.1: plate 2A of the atlas script is a placeholder until step 1.5, and the handover's proof driver is deleted. `refine_canyon_nested` is kept but nothing calls it.
 
 ## Known debt outside 2A (not touched until its milestone)
 
@@ -71,6 +76,13 @@ None.
 - Scratch and outputs: `build/atlas/`. Run log: `build/atlas/run_log.md`.
 - Disk is under the owner's 1 TB line (400 GiB free). No downloads.
 
+## Findings that later steps must face
+
+- The plateau top is level at about 2,300 m while the beds dip at 1.75 degrees, so it cuts across about 415 m of section in 13 km east of the pin. 45 % of the ground above 2,200 m in the 30.7 km square lies on slope-class units. The 960 m state that holds it there is frozen. Step 1.4 has to say what a process model does with that.
+- The canyon at the pin exposes about 1,000 m of section, down into the upper Hermosa. The real square has 710 m of relief.
+- A fault with 190 m of throw passes about 250 m from the pin and is drawn by the lithology function as a bend about a kilometre wide.
+- `yomi_cliff_bench.h` computes bed heights from its own dip and fold. Whatever solver stays after step 1.3 must take bed heights from the lithology function.
+
 ## Next action
 
-Step 1.1: read how the world's lithology is configured (`stage_g/world_builder.py:2252`, `physics/engine.py:193`), choose a published stratigraphic section for the Utah province and cite it, put one unit column in the world lithology, delete `utah_pin_column` and `colorado_plateau_column`, and show the column table with sources and two cross-sections.
+Step 1.2: for each net used below 30 m, list the inputs `docs/training_recipe.md` section 10 requires against what `stage_f/infinite_streamer.py` passes. Compute the trained `beds` statistic (`beds()` in `stage_f/level_inputs.py`) on the real tile and compare it with what `make_strat_beds_fn` in `physics/nested_state.py` produces. Fix each mismatch to the recipe, or stop.
