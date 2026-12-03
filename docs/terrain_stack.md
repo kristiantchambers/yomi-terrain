@@ -28,7 +28,7 @@ What follows from that:
 
 | Field | Grid | Written by | Read by | Today, in Pilgrim's world |
 |---|---|---|---|---|
-| Real ground | 30 m (Earth), coarser elsewhere | the bake | every level, as the form to keep | `real30.npy` and the 240 m skeleton store |
+| Real ground | 30 m (Earth), coarser elsewhere | the bake | every level, as the form to keep | The 240 m skeleton store (the game draws real ground from it; Copernicus at 30 m is on disk but not shown). `real30.npy` is the table of which real place each cell shows |
 | Structure: rock units, dips, folds, faults, joints, as a function of (x, y, z) | none, a function | world layer (tectonics, geology) | every solver; caves; 3D rock | A rock kind per district and one strata table. In this repository a structure function exists (`eval_lithology_volume`), with a sourced column for one plateau only |
 | Uplift rate | world cells | world layer | river, ice and coast solvers | Not a stored field in either repository |
 | Climate: temperature, rain, their spread | 7.68 km | the bake | rivers (discharge), ice, dunes, weathering, caves | In the bake |
