@@ -7,6 +7,7 @@
     python stage_f/atlas_pilgrim.py karst   [--out-dir build/atlas/m2/karst]
     python stage_f/atlas_pilgrim.py parent30 [--out-dir build/atlas/m2/parent30]
     python stage_f/atlas_pilgrim.py bakeoff  [--out-dir build/atlas/m2/bakeoff]
+    python stage_f/atlas_pilgrim.py chain240 [--out-dir build/atlas/m2/chain240]
 
 `places`: for every folder of build/test_3dep_1m/, where the centre of its lidar tile lies in Pilgrim's world. The world's
 table of real places (world-r77-real/real30.npy, written by Pilgrim's world_real_cells.py) gives each 7.68 km cell the
@@ -812,6 +813,103 @@ TRUE_FAMILY = {"arches": "canyon", "dead_horse_point": "canyon", "crater_lake": 
                "devils_postpile": "glacial", "yosemite": "glacial"}
 
 
+COP240 = Path("/Users/krisalberic/Code/Pilgrim/build/td-train/cop240_global.tif")   # the source of the world's real 240 m store
+
+
+def chain240(out_dir: Path) -> dict:
+    """The stack as designed, with this repository's v5 exports: the world's real 240 m ground is the only real input,
+    the 30 m model draws 30 m from it, the 7.5 m and walking models draw the rest. Beside it: the same finer models fed
+    Copernicus 30 m (from `bakeoff`), the game as drawn today (from `near`), and lidar. The 240 m ground is read here
+    from the file the world's 240 m store was baked from, bilinear at cell centres (the bake averages 16 points a
+    cell), with the piece's lift."""
+    import sys
+    import rasterio
+    from PIL import Image, ImageDraw
+    from scipy import ndimage
+    sys.path.insert(0, str(ROOT))
+    from stage_f import atlas_exam as AE
+    from stage_f import hybrid_hydro as HH
+    from stage_f.infinite_streamer import InfiniteTerrainStreamer
+    t, origin = world_table()
+    P = json.loads((ROOT / "build" / "atlas" / "m2" / "places.json").read_text())
+    near_dir = ROOT / "build" / "atlas" / "m2" / "near"
+    bake_dir = ROOT / "build" / "atlas" / "m2" / "bakeoff"
+    NR = json.loads((near_dir / "near.json").read_text())
+    out_dir.mkdir(parents=True, exist_ok=True)
+    res, S, C = {}, 512, 9600.0                                   # C: the centre of 30 m tile (1, 1) in the streamer's metres
+    with rasterio.open(COP240) as d:
+        for name, rec in NR.items():
+            if not isinstance(rec, dict) or "window_corner_world_m" not in rec or "skipped" in rec.get("7.5", {}):
+                continue
+            wx0, wz0 = rec["window_corner_world_m"]
+            cx, cz = wx0 + 1920.0, wz0 + 1920.0
+            X, Z = np.meshgrid(cx - C + (np.arange(80) + 0.5) * 240.0, cz - C + (np.arange(80) + 0.5) * 240.0)
+            la, lo = latlon(t, origin, X, Z)
+            col, row = ~d.transform * (lo.ravel(), la.ravel())
+            r0, c0 = int(np.floor(row.min())) - 2, int(np.floor(col.min())) - 2
+            win = rasterio.windows.Window(c0, r0, int(np.ceil(col.max())) + 3 - c0, int(np.ceil(row.max())) + 3 - r0)
+            arr = d.read(1, window=win).astype(np.float64)
+            h240 = ndimage.map_coordinates(arr, [row - 0.5 - r0, col - 0.5 - c0], order=1, mode="nearest").reshape(X.shape) + P[name]["lift_m"]
+            fam = TRUE_FAMILY[name]
+            src = AE.RealGround(np.zeros((8, 8)), fam)
+            src.h240 = h240.astype(np.float32)
+            st = InfiniteTerrainStreamer(earth_source=src, seed=42, mode_30m="unified_ane", g2_mode="ane", as_trained_inputs=True)
+            tile30 = np.asarray(st._get_30_tile(1, 1), dtype=np.float64)       # 7.68 km about the window's centre
+            _, acc = HH.pf_d8_acc_jit(np.ascontiguousarray(tile30))
+            st.set_refined(30.0, tile30, 192 * 30.0, 192 * 30.0, log10_area_m2=np.log10(np.maximum(acc * 900.0, 900.0)))
+            h7 = st.query_region(7.5, C - 1920.0, C - 1920.0, 512, 512).astype(np.float64)
+            h2 = st.query_region(1.875, C - 960.0, C - 960.0, 1024, 1024).astype(np.float64)
+            # the same 3.84 km at 30 m: lidar, Copernicus, the v5 30 m model from 240 m, the game's 30 m level
+            real7 = np.load(near_dir / name / "real_7.5.npy").astype(np.float64)
+            X3, Z3 = np.meshgrid(wx0 + (np.arange(128) + 0.5) * 30.0, wz0 + (np.arange(128) + 0.5) * 30.0)
+            la3, lo3 = latlon(t, origin, X3, Z3)
+            b4 = lambda a: a.reshape(128, 4, 128, 4).mean(axis=(1, 3))
+            at30 = {"lidar": b4(real7), "copernicus_30m": copernicus(la3, lo3) + P[name]["lift_m"],
+                    "v5_30m_model_from_240m": tile30[64:192, 64:192], "game_today": b4(np.load(near_dir / name / "game_7.5.npy").astype(np.float64))}
+            dif = lambda a, b: round(float(((a - a.mean()) - (b - b.mean())).std()), 1)
+            r = {"family_told": fam, "30": {k: {**near_measures(v, 30.0), "height_diff_rms_m": dif(v, at30["lidar"]),
+                                                "mean_minus_lidar_m": round(float(v.mean() - at30["lidar"].mean()), 1)} for k, v in at30.items()}}
+            for key, cell, mine in (("7.5", 7.5, h7), ("1.875", 1.875, h2)):
+                real = np.load(near_dir / name / f"real_{key}.npy").astype(np.float64)
+                arms = (("v5_from_real_240m", mine), ("v5_on_copernicus_30m", np.load(bake_dir / f"{name}_v5_ours_{key}.npy").astype(np.float64)),
+                        ("game_today", np.load(near_dir / name / f"game_{key}.npy").astype(np.float64)))
+                hp = lambda a: (a - ndimage.gaussian_filter(a, 8.0))[16:-16, 16:-16].ravel()
+                row_ = {"real": near_measures(real, cell)}
+                for tag, a in arms:
+                    row_[tag] = {**near_measures(a, cell), "height_diff_rms_m": dif(a, real),
+                                 "corr_fine_relief": round(float(np.corrcoef(hp(real), hp(a))[0, 1]), 3)}
+                np.save(out_dir / f"{name}_v5_from240_{key}.npy", mine.astype(np.float32))
+                r[key] = row_
+                m = 0 if key == "7.5" else 256
+                sheet = Image.new("RGB", (2 * S + 30, 2 * (S + 30) + 20), (24, 24, 24))
+                dr = ImageDraw.Draw(sheet)
+                tiles = (("REAL lidar", real), ("v5: real 240 m -> 30 m model -> finer models", mine),
+                         ("v5 finer models on Copernicus 30 m", arms[1][1]), ("GAME as drawn today (v2 from 240 m)", arms[2][1]))
+                for i, (lab, a) in enumerate(tiles):
+                    x, y = 10 + (i % 2) * (S + 10), 30 + (i // 2) * (S + 30)
+                    sheet.paste(Image.fromarray(hillshade(a[m:m + 512, m:m + 512], cell)), (x, y))
+                    dr.text((x + 4, y - 16), f"{name}  {lab}, {key} m, {512 * cell / 1000:.2f} km, 1 px = 1 cell", fill=(235, 235, 235))
+                sheet.save(out_dir / f"chain240_{name}_{key}.jpg", quality=90)
+            res[name] = r
+            (out_dir / "chain240.json").write_text(json.dumps(res, indent=1))
+            print(name, "done", flush=True)
+    print("| place | at 30 m, over 30 deg: lidar / Copernicus / v5 30 m from 240 m / game (%) | height diff from lidar RMS: Copernicus / v5 from 240 / game (m) |")
+    print("|---|---|---|")
+    for name, r in res.items():
+        a = r["30"]
+        print(f"| {name} | {a['lidar']['pct_over_30deg']} / {a['copernicus_30m']['pct_over_30deg']} / {a['v5_30m_model_from_240m']['pct_over_30deg']} / {a['game_today']['pct_over_30deg']} | "
+              f"{a['copernicus_30m']['height_diff_rms_m']} / {a['v5_30m_model_from_240m']['height_diff_rms_m']} / {a['game_today']['height_diff_rms_m']} |")
+    print("| place | level | over 30 deg: lidar / v5 from 240 m / v5 on Copernicus 30 / game (%) | over 45 deg (%) | over 60 deg (%) | relief under 8 cells RMS (m) | height diff from lidar RMS (m) | fine relief corr with lidar |")
+    print("|---|---|---|---|---|---|---|---|")
+    for name, r in res.items():
+        for key in ("7.5", "1.875"):
+            q = r[key]; tags = ("v5_from_real_240m", "v5_on_copernicus_30m", "game_today")
+            f = lambda k: " / ".join(str(q[x][k]) for x in ("real",) + tags)
+            g = lambda k: " / ".join(str(q[x][k]) for x in tags)
+            print(f"| {name} | {key} m | {f('pct_over_30deg')} | {f('pct_over_45deg')} | {f('pct_over_60deg')} | {f('rms_under_8_cells_m')} | {g('height_diff_rms_m')} | {g('corr_fine_relief')} |")
+    return res
+
+
 def bakeoff(out_dir: Path) -> dict:
     import sys
     from PIL import Image, ImageDraw
@@ -893,14 +991,14 @@ def bakeoff(out_dir: Path) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["places", "level30", "near", "water", "karst", "parent30", "bakeoff"])
+    ap.add_argument("what", choices=["places", "level30", "near", "water", "karst", "parent30", "bakeoff", "chain240"])
     ap.add_argument("--out")
     ap.add_argument("--out-dir")
     args = ap.parse_args()
     if args.what == "places":
         places(Path(args.out) if args.out else ROOT / "build" / "atlas" / "m2" / "places.json")
-    elif args.what in ("near", "water", "karst", "parent30", "bakeoff"):
-        {"near": near, "water": water, "karst": karst, "parent30": parent30, "bakeoff": bakeoff}[args.what](
+    elif args.what in ("near", "water", "karst", "parent30", "bakeoff", "chain240"):
+        {"near": near, "water": water, "karst": karst, "parent30": parent30, "bakeoff": bakeoff, "chain240": chain240}[args.what](
             Path(args.out_dir) if args.out_dir else ROOT / "build" / "atlas" / "m2" / args.what)
     else:
         level30(Path(args.out_dir) if args.out_dir else ROOT / "build" / "atlas" / "m2" / "level30")
