@@ -204,3 +204,18 @@ At 30 m itself, on the squares of the 30 m table above: ground over 45 degrees a
 - A curved dark scar at the lower right of the game's 1.875 m panel in `near_devils_postpile.jpg` is not in my list.
 - The voxel rock, overhangs and stream cuts the game adds within about 2 m are not in any picture here; the 0.47 m sheets cannot stand for what the game shows on steep rock.
 - Puerto Rico's closed-hollow share is not a target for tower karst.
+
+## Two model sets on the same real 30 m ground (3 Dec, 11:53)
+
+Made by `python stage_f/atlas_pilgrim.py bakeoff`. Both sets were given Copernicus 30 m ground at the seven windows and one landform name per place. Sheets `bakeoff_<place>_<level>.jpg` show lidar, Pilgrim's v2 models (`lv75-v2-karst`, `lv-walk-v2`) and this repository's v5 exports (`lv75_v5_pure_s1_dyn`, `lv_walk_v5_s1_dyn`); numbers in `bakeoff.json`.
+
+**Not a fair race yet.** v2 ran through Pilgrim's library (seed 1, climate told, beds from the world's strata); v5 ran through this repository's streamer (seed 42, no climate, beds dropped). A difference between the two can come from the runtime as much as from the weights.
+
+What I see (all seven 1.875 m sheets not yet looked at; these are from Dead Horse Point at both levels, Arches, Devils Postpile and Yosemite at 1.875 m, Crater Lake at 7.5 m):
+
+- At 7.5 m both sets follow the real ground closely. v5 draws gullies on the slopes more sharply at Dead Horse Point; v2 is softer. Neither draws the thin dark cliff bands as sharply as lidar.
+- At 1.875 m neither set draws the caprock rim, the ledges below it, or the broken top of the butte at Dead Horse Point. Both give smooth rounded slopes.
+- Both sets lay a grain over flat ground that lidar does not have (Arches' sand flat, Yosemite's slabs): worm-like in v2, pebbly in v5.
+- v5 draws straight parallel streaks on the left slope at Dead Horse Point at 1.875 m that are not in lidar.
+- At Devils Postpile both sets draw ridges across a valley floor that is flat in lidar. The place is forest, and Copernicus is a surface model, so the 30 m input likely carries the canopy. Real 30 m input must be bare ground, which Copernicus is not under trees.
+- The two sets differ from each other less than either differs from lidar.
