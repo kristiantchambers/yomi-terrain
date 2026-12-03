@@ -1396,25 +1396,12 @@ def heightfield(spec, mats):
         oxc, oyc = bc.get("origin", (0.0, 0.0))
         zc = _bilinear_sample_grid(Hc, oxc, oyc, dxc, X, Y)
         bf = float(bc.get("band_frac", 0.10))
-        if "box" in bc:
-            bx0, by0, bx1, by1 = [float(v) for v in bc["box"]]
-            bw = max((bx1 - bx0) * bf, 2.0 * dx)
-            bh = max((by1 - by0) * bf, 2.0 * dx)
-            ex = np.minimum(X - bx0, bx1 - X) / bw
-            ey = np.minimum(Y - by0, by1 - Y) / bh
-            alpha = 1.0 - np.clip(np.minimum(ex, ey), 0.0, 1.0)
-        elif "d_max" in bc and "cam_loc" in bc:
-            cx_c, cy_c = float(bc["cam_loc"][0]), float(bc["cam_loc"][1])
-            d_xy = np.hypot(X - cx_c, Y - cy_c)
-            d_hi = float(bc["d_max"])
-            d_lo = d_hi * (1.0 - bf)
-            alpha = np.clip((d_xy - d_lo) / max(d_hi - d_lo, 1e-3), 0.0, 1.0)
-        else:
-            rx_lo = ox + (c0 + 0.5) * dx; rx_hi = ox + (c0 + nx - 0.5) * dx
-            ry_lo = oy + (r0 + 0.5) * dx; ry_hi = oy + (r0 + ny - 0.5) * dx
-            ex = np.minimum(X - rx_lo, rx_hi - X) / max((rx_hi - rx_lo) * bf, 1e-3)
-            ey = np.minimum(Y - ry_lo, ry_hi - Y) / max((ry_hi - ry_lo) * bf, 1e-3)
-            alpha = 1.0 - np.clip(np.minimum(ex, ey), 0.0, 1.0)
+        bx0, by0, bx1, by1 = [float(v) for v in bc["box"]]
+        bw = max((bx1 - bx0) * bf, 2.0 * dx)
+        bh = max((by1 - by0) * bf, 2.0 * dx)
+        ex = np.minimum(X - bx0, bx1 - X) / bw
+        ey = np.minimum(Y - by0, by1 - Y) / bh
+        alpha = 1.0 - np.clip(np.minimum(ex, ey), 0.0, 1.0)
         sub = (1.0 - alpha) * sub + alpha * zc
 
     V = np.stack([X.ravel(), Y.ravel(), sub.ravel()], 1).astype(np.float32)
@@ -1430,33 +1417,25 @@ def heightfield(spec, mats):
         keep &= ~((cx_f > hx0) & (cx_f < hx1) & (cy_f > hy0) & (cy_f < hy1))
 
     if "frustum_clip" in spec:
+        # A quad's centre is projected through the camera. The quad is in the frame when its centre lands inside
+        # the picture widened by frame_pad on every side. Visible rings keep the quads in the frame; a shadow
+        # caster (invert_cone) keeps the rest, so the two never overlap.
         fc = spec["frustum_clip"]
         cam_p = np.asarray(fc["cam_loc"], dtype=np.float64)
         look_p = np.asarray(fc["look_at"], dtype=np.float64)
         fwd = look_p - cam_p; fwd /= np.linalg.norm(fwd)
-        fwd_xy = np.array([fwd[0], fwd[1]], dtype=np.float64)
-        fn_xy = np.linalg.norm(fwd_xy)
-        fwd_xy = fwd_xy / fn_xy if fn_xy > 1e-6 else np.array([0.0, 1.0])
-        right_xy = np.array([fwd_xy[1], -fwd_xy[0]], dtype=np.float64)
+        right3 = np.cross(fwd, np.array([0.0, 0.0, 1.0])); right3 /= np.linalg.norm(right3)
+        up3 = np.cross(right3, fwd)
         lens_mm = float(fc.get("lens", 28.0))
-        fov_pad = float(fc.get("fov_pad", 1.18))
-        tan_half_h = (18.0 / lens_mm) * fov_pad
-        cx_f = 0.25 * (V[F[:, 0], 0] + V[F[:, 1], 0] + V[F[:, 2], 0] + V[F[:, 3], 0])
-        cy_f = 0.25 * (V[F[:, 0], 1] + V[F[:, 1], 1] + V[F[:, 2], 1] + V[F[:, 3], 1])
-        rx_q = cx_f - cam_p[0]
-        ry_q = cy_f - cam_p[1]
-        z_fwd = rx_q * fwd_xy[0] + ry_q * fwd_xy[1]
-        x_lat = np.abs(rx_q * right_xy[0] + ry_q * right_xy[1])
-        in_cone = (z_fwd > -max(4.0 * dx, 25.0)) & (x_lat <= np.maximum(z_fwd, 0.0) * tan_half_h + max(8.0 * dx, 80.0))
-        if bool(fc.get("invert_cone", False)):
-            # Off-frustum shadow caster ONLY: strictly excludes every visible frustum quad so coarse mesh NEVER self-shadows!
-            keep &= (~in_cone)
-        else:
-            d_xy = np.hypot(rx_q, ry_q)
-            d_min = float(fc.get("d_min", 0.0))
-            d_max = float(fc.get("d_max", 1e9))
-            in_band = (d_xy >= d_min) & (d_xy <= d_max)
-            keep &= (in_cone & in_band)
+        res_x, res_y = fc.get("res", (960, 680))
+        pad = 1.0 + float(fc.get("frame_pad", 0.06))
+        half_x = (18.0 / lens_mm) * pad
+        half_y = (18.0 / lens_mm) * (float(res_y) / float(res_x)) * pad
+        rel = 0.25 * (V[F[:, 0]] + V[F[:, 1]] + V[F[:, 2]] + V[F[:, 3]]).astype(np.float64) - cam_p
+        depth = rel @ fwd
+        safe = np.maximum(depth, 1e-6)
+        in_frame = (depth > 0.0) & (np.abs(rel @ right3) <= half_x * safe) & (np.abs(rel @ up3) <= half_y * safe)
+        keep &= (~in_frame) if bool(fc.get("invert_cone", False)) else in_frame
 
     if "max_slope_cut_deg" in spec:
         tan_lim = math.tan(math.radians(float(spec["max_slope_cut_deg"])))
