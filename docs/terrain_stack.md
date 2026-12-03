@@ -1,3 +1,6 @@
+> [!WARNING]
+> **PARTIALLY SUPERSEDED (3 Dec 2026).** Sections claiming the 30 m model cannot recover cliffs from 240 m were based on Pilgrim's softened `cop240_global.tif` store and a now-deleted post-pass. See [docs/atlas_status.md](atlas_status.md) for the active plan.
+
 # The unified terrain stack
 
 Written 3 Dec 2026 by Claude at the owner's direction. It says what the terrain stack is meant to be: physics and trained models working together at every level of detail, on one world, in real time. `docs/atlas_contract.md` governs how the work is done and checked; this page says what is being built. The "today" columns are what I found, not a plan. Changed the same day at the owner's word: the world it is proved on is Pilgrim's canonical world (section 2), and water, karst and caves are part of the stack at every level (section 5). What is said here of Pilgrim comes from its documents and its world files, read on 3 Dec; I have not read its code.
