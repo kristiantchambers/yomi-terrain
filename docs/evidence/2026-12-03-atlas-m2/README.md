@@ -220,7 +220,7 @@ What I see (all seven 1.875 m sheets not yet looked at; these are from Dead Hors
 - At Devils Postpile both sets draw ridges across a valley floor that is flat in lidar. The place is forest, and Copernicus is a surface model, so the 30 m input likely carries the canopy. Real 30 m input must be bare ground, which Copernicus is not under trees.
 - The two sets differ from each other less than either differs from lidar.
 
-## The stack as designed, with the v5 exports: real 240 m ground in, the 30 m model draws 30 m (3 Dec, 12:05)
+## The stack as designed, with the v5 exports: real 240 m ground in, the 30 m model draws 30 m (3 Dec, 12:12)
 
 Made by `python stage_f/atlas_pilgrim.py chain240`. The owner's recollection, checked: the world's real data is 240 m only (`skeleton240/index.json`: Earth from `cop240_global.tif`, Mars from a 200 m map; Venus, Pluto and the Moon from the 240 m model), and the 30 m model draws 30 m from it. Here the 240 m ground is read from that same source file at the seven windows and run through this repository's v5 exports (30 m, 7.5 m, walking). Sheets `chain240_<place>_<level>.jpg`: lidar, v5 from 240 m, v5's finer models on Copernicus 30 m, the game today. Numbers in `chain240.json`.
 
