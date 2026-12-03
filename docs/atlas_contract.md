@@ -1,6 +1,6 @@
 # Atlas takeover contract
 
-Written 2 Dec 2026 by Claude for the owner. It governs the takeover of the pure-clay `yomi_prime` atlas from the Antigravity agent. It takes effect when the owner starts the goal run. The owner's newest message outranks it. Only the owner can relax a term; every change is recorded at the bottom.
+Written 2 Dec 2026 by Claude for the owner. It governs the takeover of the pure-clay `yomi_prime` atlas from the Antigravity agent. It takes effect when the owner starts the goal run. The owner's newest message outranks it. Only the owner can relax a term; every change is recorded at the bottom. **Rewritten on 2 Dec 2026 around real-time generation, at the owner's choice** (Changes, last entry): rule R13 is new, rules R2, R3, R4 and R7 are changed, and milestone M1 is replaced from step 1.3 on.
 
 Background, not repeated here: `docs/reviews/2026-12-02-atlas/01_diagnosis.md` (what is wrong), `docs/reviews/2026-12-02-atlas/02_replacements.md` (the plan and its sources, called "the plan" below) and the audit of 2 Dec (what the previous agent built). Cached source papers are in `build/review_2026-12-02/sources/`. This contract says what the work must be, in what order, and how each step is shown to be done.
 
@@ -14,7 +14,9 @@ The audit found three failures. This contract is built against each of them:
 2. Numbers were steered until they matched the real tile while the pictures did not.
 3. The first gate was skipped, nine more panels were rendered, and results were claimed that nobody had judged.
 
-**What is binding now: milestones M0 and M1 only.** M1 is one panel, the canyon rim (2A). It comes first because it tests the shared pipeline most panels rest on, and it contains the plan's largest unproven step. Every other panel is locked until the owner has judged M1.
+**The product is a generator, not a set of pictures.** The world must be made on request, in real time: a short build for the whole world, then ground drawn block by block as it is asked for. A panel is a view of what that generator returns at a pin. Ground that needed its own long solver run does not count, however good it looks, because the game can never have it. The first version of this contract missed this: it put solver runs of tens of minutes on one panel's path. The owner asked what they were for, and chose the rewrite.
+
+**What is binding now: milestones M0 and M1 only.** M1 is one panel, the canyon rim (2A). It comes first because it tests the shared pipeline most panels rest on: the rock column, the coarse world state, and whether the trained nets can draw cliffs where the rock says they belong. Every other panel is locked until the owner has judged M1.
 
 "Done" never means that I think it looks good. A milestone is done when its evidence has been delivered and the owner has ruled on it.
 
@@ -22,7 +24,9 @@ The audit found three failures. This contract is built against each of them:
 
 - **Panel**: one picture in the atlas. Plate 0 is the continent map. 1A karst, 1B cave; 2A canyon rim, 2B alcove; 3A caldera, 3B lava tube; 4A fjord, 4B sea cave; 5A erg, 5B fan and delta; 6A arch, 6B columnar basalt.
 - **Level**: the world on one grid of the cascade's lattice: 960, 240, 30, 7.5, 1.875 or 0.47 m cells.
-- **Pin**: the world coordinate a panel is cut at. **Nest**: a finer level covering a window around a pin.
+- **Pin**: the world coordinate a panel is cut at.
+- **World build**: everything computed once for a world seed before any ground is requested. It works on whole-world grids only.
+- **Request path**: everything computed when the streamer is asked for a block of ground.
 - **Production path**: all code that runs between the world seed and a rendered panel.
 - **Stamp**: geometry written by a formula of position instead of produced by a process.
 - **Alarm**: a number measured on a height field. It can show that a panel is not ready. It cannot show that it is.
@@ -54,26 +58,33 @@ Each rule ends with how it is checked.
 
 **R1. Geometry only.** One diffuse clay material on every surface and flat water planes at the solved level. No bump, no displacement, no ambient-occlusion multiply, no mist, no decals, no second material. *Check: the lint scans the render job; the job file is in the evidence pack.*
 
-**R2. Landforms are outputs, never inputs.** The position, outline and profile of every landform must come from a process model. A process model may take exactly four kinds of input: the world state at the pin; the one lithology function (units, dips, folds and joints in world coordinates); forcings in physical units (uplift, sea level, climate, wind, eruption volume, ice mass balance); and numerical kernels inside a solver. Forbidden anywhere on the production path:
+**R2. Landforms are outputs, never inputs.** The position, outline and profile of every landform must come from one of two places: a process model run at world build (R13), or the trained cascade drawing from world state on the request path (R7). A process model may take exactly four kinds of input: the world state at the pin; the one lithology function (units, dips, folds and joints in world coordinates); forcings in physical units (uplift, sea level, climate, wind, eruption volume, ice mass balance); and numerical kernels inside a solver. Forbidden anywhere on the production path:
 
 - a function of panel, pin or camera coordinates that writes or masks height or rock;
 - features placed one by one: seeded hills, embayments, meanders, ledges, single joint planes, debris blocks;
 - noise added to height;
 - a level, water line or datum set from a percentile of the panel's own heights;
 - high-pass detail lifted from one surface and added to another;
-- reshaping a coarser level so that a nest fits it.
+- reshaping a coarser level so that a finer one fits it;
+- a private patch of refined ground around a pin.
 
 *Checks: (a) `stage_f/atlas_lint.py` lists every shaping call on the production path (trigonometric, hyperbolic, exponential, Gaussian, noise, random, percentile, tile, zoom, blur). Each must carry a tag naming which allowed input it is (`kernel:`, `lithology:`, `boundary:`, `numeric:`, `render:`) with its equation or source. An untagged call fails the lint in files on the current panel's path and is counted as debt elsewhere. (b) The shift test at every gate: rebuild with the pin moved by (+1,680 m, +2,640 m), a multiple of 240 m but not of 960 m. Landforms in the overlap must stay at the same world coordinates. Anything that moves with the pin is a stamp.*
 
-**R3. One world.** For M1 the world seed, the 960 m state and the province layout are frozen. A refined level is world state: stored by world coordinates and shared by every panel, never a panel's private copy. A nest takes its edge elevations and incoming discharge and sediment from its parent. A coarser level is updated only by averaging the finer solution over the same ground. One lithology function serves the world: no per-panel unit columns. Pins and cameras live in one table and change only with the owner's approval. No shopping for seeds, pins or cameras: every run made for a gate is logged, and the sheet shown comes from the last logged run. *Check: the pins table, the run log, the shift test.*
+**R3. One world.** For M1 the world seed, the 960 m state and the province layout are frozen. Stored world state exists only at whole-world levels (960 m and 240 m) and is written only at world build. Everything finer is drawn on the request path and must not depend on what was asked for before: the same world coordinates give the same ground whichever block is asked for first. A coarser level is updated only by averaging the finer whole-world solution over the same ground. One lithology function serves the world: no per-panel unit columns. Pins and cameras live in one table and change only with the owner's approval. No shopping for seeds, pins or cameras: every run made for a gate is logged, and the sheet shown comes from the last logged run. *Check: the pins table, the run log, the shift test.*
 
-**R4. Published physics, declared deviations.** Each solver term comes from a source named in `02_replacements.md`. Constants are taken from the paper's text when the code is written, not from memory. The constant, its published range and the model time are written in the run log before the run. A value inside the published range is allowed and logged. Everything else is a deviation and goes in the deviations table with its reason and a before-and-after image: a value outside the range, a multiplier, a clamp, a smoothing pass, an accelerated clock, a shortened run, a term with no source. A parameter is never changed in order to move an alarm. Each solver passes the canonical test of its own source paper before it touches the world. *Check: run log, deviations table, test report.*
+**R4. Published physics, declared deviations.** Each solver term comes from a source named in `02_replacements.md`. Constants are taken from the paper's text when the code is written, not from memory. The constant, its published range and the model time are written in the run log before the run. A value inside the published range is allowed and logged. Everything else is a deviation and goes in the deviations table with its reason and a before-and-after image: a value outside the range, a multiplier, a clamp, a smoothing pass, an accelerated clock, a shortened run, a term with no source. A parameter is never changed in order to move an alarm. Each solver passes the canonical test of its own source paper before it touches the world. A solver runs only at world build, on a whole-world grid (R13). *Check: run log, deviations table, test report.*
 
 **R5. Alarms are not scores.** Alarm numbers are measured once on the real tile, frozen at M0, and reported at each gate as real against panel. They are never printed on an image, never cited as proof and never used as a tuning target. *Check: the alarm table; captions carry only "real" or "synthetic".*
 
 **R6. Same job, framed by rule.** The real 1 m tile and the panel go through the same render job: same material, sun, lens, ring layout and finest cell size (about 1 m for both on a comparison sheet). The camera comes from one written function that takes a height field and returns a camera and sun. It is run on both; neither camera is placed by hand. Nothing is framed closer than the finest simulated cell allows (350 m at 28 mm for 1 m cells). Where the fine level does not cover the frame, the camera moves back; coarse ground is never upsampled to fill it. At most four terrains per image. Every sheet is sent inline as a JPEG under 2 MB. *Check: the function, the job files, the sheets.*
 
-**R7. The cascade is used as trained.** No training, no weight change, no new conditioning signal. Each net gets the inputs `docs/training_recipe.md` section 10 lists. The `beds` channel must be the statistic the nets were trained on (the share of ground steeper than 50 degrees in each 15 m elevation bin, `beds()` in `stage_f/level_inputs.py`); where the lithology cannot supply it in that form, the channel is dropped the way training dropped it, and I report that. Anything beyond this needs the recipe's Gemini gate, so it is a stop. *Check: a table of required against passed inputs for every net call.*
+**R7. The cascade: used as trained now; retrained only on the owner's word.**
+
+*Stage A (binding now).* No training, no weight change, no new input channel. Each net gets the inputs `docs/training_recipe.md` section 10 lists, and the exported models the streamer loads are the ones examined. The `beds` channel is the statistic the nets were trained on (twice the share of ground steeper than 50 degrees in each 15 m elevation bin, read at the parent's elevation; `beds()` in `stage_f/level_inputs.py`). It may be filled from the lithology function, in that form, only by the supply that step 1.4 examined on real ground; otherwise it is dropped the way training dropped it. The constants of that supply are measured on real tiles and written down before the first picture is made.
+
+*Stage B (locked).* If step 1.4 shows that the nets as trained cannot draw cliff bands where they are told to, the remedy is a rock input the lithology function can compute on the request path, added by warm-start channel expansion from the current teachers (the route of recipe section 4.3b), never a restart from step 0. That is training, so it needs all of: a one-page addendum from me (the input, how it is made from real tiles for training and from the lithology at run time, the data, the exam, the cost in compute units, the distillation and export that must follow); the owner's written go-ahead naming the compute units; the recipe's Gemini Pro pre-flight audit; and the recipe's cloud rules. Until then I launch nothing on Colab and change no weight.
+
+*Check: a table of required against passed inputs for every net call; for stage B, the addendum and the owner's message.*
 
 **R8. One path per job.** A replacement deletes what it replaces. No dead code, no leftover switches, no second copy of a unit column or solver. Scratch and outputs go in `build/atlas/` (ignored).
 
@@ -84,6 +95,13 @@ Each rule ends with how it is checked.
 **R11. Commits.** By file, my own work only, on `atlas/takeover`, ending with the session's attribution line, pushed after each batch. Never to main. No merge, force-push or history rewrite.
 
 **R12. Order and the stop rule.** Steps run in the order of section 6. A step is closed only when its exit evidence has been posted in the conversation. If a step's exit check still fails after three attempts, each of which changed the mechanism or the scenario (a nudged constant is not a new attempt), I stop and write the stop report. I do not lower the check, hide the defect, or move to another step or panel to keep busy.
+
+**R13. Real time.** Two budgets, on this machine at 6 threads. The owner can change either number.
+
+- *World build:* at most 30 s from the seed to a world that can answer requests, all whole-world passes included. Measured on 2 Dec: 2.7 s to build and load, 5.8 s to read the whole world at 240 m, 5 to 6 s for 250 kyr of the implicit river solver on that grid.
+- *Request path:* the time for one 256 x 256 block at each level is measured at step 1.3 by one script and frozen in appendix B. No change made under this contract may raise it by more than 10 %. Measured on 2 Dec, before freezing: 0.65 s at 7.5 m from cold, 0.37 s at 1.875 m with its parents warm.
+
+On the request path only two things run: the nets, and closed-form reads of world state (the lithology function at a point, a stored whole-world grid). Nothing there steps through time, and nothing there needs ground beyond the block and the halo its net was trained with. A river or slope solver needs its whole drainage basin, so it can only run at world build. No panel, pin or window gets a pass of its own. *Check: `stage_f/atlas_timing.py` at every gate; the order test (a block drawn from cold against the same block drawn after its neighbours); the shift test.*
 
 ## 6. Milestones
 
@@ -107,29 +125,35 @@ Reference: Dead Horse Point. 1 m tile `build/test_3dep_1m/dead_horse_point/USGS_
 |---|---|---|
 | 1.1 | **One unit column in the world lithology.** The plateau province's layered column (order, thickness, erodibility, cliff-former flag, joint spacing, parting) becomes part of the single lithology function. Order and thickness come from a published section for the reference area, cited when coded. The column is tied to the world by one datum for the province (one named unit top at one world point, plus regional dip), never to a panel's heights. `utah_pin_column` and `colorado_plateau_column` are deleted. | Column table with sources; two cross-sections through the pin showing the units against the world surface; lint clean on the lithology files |
 | 1.2 | **Cascade call check (R7).** For each net used below 30 m: the inputs the recipe requires against what the streamer passes. The `beds` statistic from the lithology against the trained definition computed on the real tile. | The table; each mismatch fixed to the recipe, or a stop |
-| 1.3 | **Cliff solver on canonical tests, before the world.** The tests and tolerances are fixed in the list below. The slope-threshold rule (Ward, Berlin & Anderson 2011) and the present undermining rule both run T1 to T4. The one that passes stays; the other is deleted. | Test report: hillshade and profile per test, pass or fail against the list |
-| 1.4 | **Cliff lines placed at 240 m and 30 m.** Lithology-aware incision and scarp retreat across the plateau province at 240 m, then 30 m, starting from the world's current state at each level and bounded by the frozen 960 m world, with the solver that passed 1.3 and the river and deposition laws of the plan. Model time and constants are written before the run from published incision and retreat rates. The result is stored as world state. | Top-down hillshade pairs at 240 m and 30 m against real ground at the same cell size and extent; unit outcrop lines over the hillshade; mass budget; a hillshade across the window edge; my defect list |
-| 1.5 | **Hand-down to 7.5, 1.875 and 0.47 m.** The 0.47 m level is shown averaged to 0.94 m against the 1 m tile. Each net takes the refined parent. A short physics pass after each net restores cliff bands on their units, debris at repose and channel continuity. No high-pass grafts. | Hillshade pairs at 7.5 m and 1 m against the real tile; level agreement table (difference between each level and the average of the next finer one); my defect list |
-| 1.6 | **Gate G1.** Rule checks, shift test, evidence pack (section 8). I post "G1 READY FOR JUDGMENT" and stop. | The owner's ruling |
+| 1.3 | **Close the offline branch and freeze the budgets.** Attempt 1 of the first version's step 1.3 failed and was stopped (evidence in `docs/evidence/2026-12-02-atlas-m1-1.3/`, which stays). Deleted now, because nothing on a real-time path can call them: `physics/cliff_retreat.py`; the cliff runs of `stage_f/atlas_canonical.py` (its river test T0 stays); the native cliff-and-bench solver `physics/native/yomi_cliff_bench.h` with its bindings and self-test. Deviations D5 to D15 are marked as belonging to deleted code. `stage_f/atlas_timing.py` measures the two budgets of R13. | Deletion commits; lint ledger; the timing table, frozen into appendix B |
+| 1.4 | **Ladder exam: what the trained nets draw on real plateau ground.** On the held-out plateau and canyon windows of the recipe's exam fixtures (real coarse input, lidar as truth, nothing averaged down from the truth), the exported 30 m, 7.5 m and walk models are run as the streamer runs them. The 7.5 m and walk models run in three arms: `beds` dropped; `beds` from the truth as in training (a ceiling probe, shown as such, never a result); `beds` from a rock column and one published contact elevation for that place (the supply the world would use). The chained path from the real 30 m input down to 1 m runs in the same three arms. The arm rule below decides what happens next. | Sheets per level and arm, at most four terrains each; cliff alarms per window and arm; the input table; my defect list; the arm taken |
+| 1.5 | **Coarse state at the plateau, at world build.** At 240 m the world is a level plateau cut by one canyon with unstepped walls and no tributary canyons. One whole-world pass at world build may change that: rivers cutting through the rock the lithology function returns (implicit stream power, erodibility by rock class), starting from the 240 m state the cascade already makes, behind the same switch as step 1.2 so that no other panel's ground changes before G1. It passes tests T0 to T3 below first. Model time and constants are written before the run from published incision rates. The result is stored as whole-world state and the 960 m level is updated by averaging. If the pass cannot be shown to help within three attempts, the coarse state stays as it is and G1 says so. | Hillshade pairs at 240 m and at 30 m against real ground at the same cell size and extent; unit outcrop lines over the hillshade; mass budget; build time against R13; my defect list |
+| 1.6 | **Rock on the request path; the panel.** The `beds` supply that step 1.4 allowed is wired into the streamer as a closed-form read of the lithology function at the parent's elevation. Panel 2A is then drawn by the ordinary request path at the pin: no stored window, no pass after a net, no graft. | Hillshade pairs at 7.5 m and 1 m against the real tile; level agreement table (each level against the average of the next finer one); block times against R13; the order test; my defect list |
+| 1.7 | **Gate G1.** Rule checks, shift test, evidence pack (section 8). I post "G1 READY FOR JUDGMENT" and stop. | The owner's ruling |
 
-Canonical tests for step 1.3. The tolerances are this contract's choice, fixed now so they cannot drift.
+**Arm rule for step 1.4.** A cliff alarm is raised for a window when the drawn ground's area over 60 degrees, its cliff line length per km2, or its largest steep share in a 15 m height bin lies outside 0.67 to 1.5 times the value of the real ground of the same window, at 7.5 m cells or at 1 m cells. The tolerance is this contract's choice, fixed now. Alarms only say "not ready"; the sheets are posted whichever arm is taken and the owner can overrule it.
 
-- **T0 rivers.** Under uniform uplift `U` the river solver reaches the steady slope `S = U / (K * A^m)` (for n = 1) within 5%, and its mass budget closes within 0.1%.
-- **T1 single cliff.** The published setup: 10 m cells, caprock over shale, erodibility 1e-7 against 5e-6, 400 kyr. Expected: one cliff above a debris-covered slope near 34 degrees. The control run with the caprock given the shale's properties must produce no cliff.
-- **T2 mass.** Rock removed equals debris stored plus sediment exported, within 0.1%.
-- **T3 resolution.** 5, 10 and 20 m cells give the same cliff height and lower-slope angle within 15%.
-- **T4 direction.** The same test with the structure turned 30 degrees to the grid gives the same result, and the cliff line shows no grid-aligned comb.
-- **T5 staircase.** Two caprocks and a channel cutting down at a published incision rate. Two cliffs separated by a bench must form. No published model has shown this, so T5 is where the stop rule is most likely to apply. T0 to T4 must pass first.
+- Column arm raises no alarm on at least two thirds of the windows: step 1.6 uses that supply.
+- Column arm raises alarms on more than a third of the windows and the truth arm does not: the supply is at fault. The next attempt changes how the column is turned into the channel (three attempts, R12).
+- Truth arm raises alarms on more than a third of the windows: the nets as trained cannot draw the cliffs even when told where they are. I stop and post the stage B addendum (R7).
+- Dropped arm raises no more alarms than the truth arm: the channel is not needed and stays dropped.
+
+Canonical tests for step 1.5. The tolerances are this contract's choice, fixed now so they cannot drift.
+
+- **T0 rivers.** Under uniform uplift `U` the river solver reaches the steady slope `S = U / (K * A^m)` (for n = 1) within 5 %, and its mass budget closes within 0.1 %. Passed on 2 Dec (`docs/evidence/2026-12-02-atlas-m1-1.3/t0.json`); its hillshade is striped along the grid, which T2 has to face. Run again if the solver changes.
+- **T1 layered channel.** One channel cutting through flat-lying layers of two erodibilities, set up as in Perne, Covington, Thaler & Myre 2017 (Earth Surf. Dynam. 5, 85-100), with the values of the paper's own run. For n = 1, which the present solver uses, the paper states that a reach retreats horizontally at a rate that does not depend on its slope: the measured retreat rate of the steep reach in each rock must equal `K * A^m` within 10 %. If the solver is given n other than 1, the slopes of the two rocks must instead meet the paper's continuity relation for flat-lying layers within 10 %.
+- **T2 direction.** A layered block drained to one edge, run once square to the grid and once with the edge and the layers turned by atan(4/7), must give the same relief and the same drainage density within 15 %, and the turned run's valleys must not line up with the grid.
+- **T3 time and mass on the world.** The whole-world pass fits the build budget of R13 and its mass budget closes within 0.1 %.
 
 If the owner fails G1, the owner's defect list is the next attempt's target. Three failed judgments end in a stop report.
 
 ### Later milestones (locked)
 
-Default order from the plan: 4A fjord; 3A caldera; 1A karst, after the owner chooses cockpit or tower karst; 5A dunes; 5B fan and delta; then true 3D rock (distance field, sparse storage, dual contouring) for 2A's near wall, 2B, 4B, 6A, 6B, 1B and 3B; then Plate 0. A milestone starts only after the owner has passed the previous gate and approved a one-page addendum: reference tile, framing, alarms, mechanism with sources, canonical tests, known gaps. Reference tiles not on disk (Lake Chelan, Glacier NP, White Sands, Devils Tower, Shiprock) need the owner's go-ahead to download.
+Default order from the plan: 4A fjord; 3A caldera; 1A karst, after the owner chooses cockpit or tower karst; 5A dunes; 5B fan and delta; then true 3D rock (distance field, sparse storage, dual contouring) for 2A's near wall, 2B, 4B, 6A, 6B, 1B and 3B; then Plate 0. R13 binds every one of them: each addendum must say what runs at world build, what runs on the request path, and what both cost. A milestone starts only after the owner has passed the previous gate and approved a one-page addendum: reference tile, framing, alarms, mechanism with sources, canonical tests, known gaps. Reference tiles not on disk (Lake Chelan, Glacier NP, White Sands, Devils Tower, Shiprock) need the owner's go-ahead to download.
 
 ## 7. Not in this contract
 
-Training, distillation, export and Colab. Any change to the cascade's weights or conditioning. Downloads. The 960 m world builder's province layout, which is still constructed and is recorded as lint debt. Every panel other than 2A. The near-wall 3D mesh for 2A, because a 1 m airborne tile cannot judge it. Scores.
+Training, distillation, export and Colab, until the owner unlocks stage B of R7. Any process solver on the request path, and any solver run for one panel or window. Downloads. The 960 m world builder's province layout, which is still constructed and is recorded as lint debt. Every panel other than 2A. The near-wall 3D mesh for 2A, because a 1 m airborne tile cannot judge it. Scores.
 
 ## 8. Evidence pack at a gate
 
@@ -142,8 +166,9 @@ All of it is posted in the conversation and committed under `docs/evidence/<date
 5. **Lint ledger.** Zero untagged calls on the panel's path; debt count elsewhere.
 6. **Shift test.** The two hillshades of the overlap and the height difference by level.
 7. **Run log and deviations table.** Levels, cells, model years, steps, constants with sources, wall time, peak memory, threads.
-8. **Canonical test report.** T0 to T5.
+8. **Test and exam reports.** T0 to T3, and the ladder exam of step 1.4 with the arm taken.
 9. **Cascade input table.** Required against passed, for every net call.
+9a. **Timing table.** World build and block times against the budgets of R13, and the order test.
 10. **Commits.** Hashes on `atlas/takeover`, pushed.
 11. **Defects.** What still looks wrong to me, most serious first. No score.
 
@@ -155,18 +180,23 @@ I post one when a precondition fails, a step fails three attempts, something nee
 
 `docs/atlas_status.md` holds: the current step; closed steps with links to their evidence; attempts used per step; frozen values; open questions for the owner; the next action. It is updated and committed at every step exit. The run log (`build/atlas/run_log.md`, copied into each gate's evidence) records every run made for a gate, including the failed ones. Every session starts by reading this contract and the status file and running `git status`.
 
-## 11. Risks known at signing
+## 11. Risks known at the rewrite
 
-- **The staircase.** No published model produces stacked cliffs and benches (T5).
-- **The nets may soften cliff lines** that the physics placed, and the restore pass may not recover them.
-- **The refined window meets the unrefined world** at its edge; a step or groove there would show on Plate 0.
-- **Cost.** Long runs at 6 threads on this machine have not been timed.
-- **World consistency.** If the nets do not return the same ground for the same world coordinates, the shift test will show it, and that is a cascade issue outside this contract.
+- **The nets may not draw cliffs on request.** If the truth arm of step 1.4 fails, nothing in stage A can fix panel 2A, and the next move is training (stage B), which also means distilling and exporting again. That is the owner's decision and costs compute units.
+- **The beds channel is coarse.** It says which elevations are steep, not where a cliff line runs. With dipping beds the lithology gives a different answer across one block, which the nets saw only as one profile per tile.
+- **The world's canyon is not the reference's.** At the pin the world's canyon exposes about 1,000 m of section and the 10 km square has 1,290 m of relief; Dead Horse Point has about 710 m. A river pass cannot make a canyon shallower. Either the owner accepts a deeper canyon judged for its forms, or approves another pin.
+- **The plateau top is level while the beds dip,** so it cuts across about 415 m of section in 13 km. The 960 m state that holds it there is frozen.
+- **A whole-world river pass touches every province,** and outside the plateau the lithology function still returns invented repeating beds. The pass stays behind its switch until the owner has judged G1.
+- **D8 routing** stripes a plane (seen in T0). On the cascade's 240 m ground it may show as valleys along the grid; T2 is there to catch it.
+- **Cliffs as stream-power steps at 240 m** are at most one cell wide. The pass can place benches and tributary canyons; cliff faces themselves have to come from the nets.
+- **World consistency.** If the nets do not return the same ground for the same world coordinates, the order and shift tests will show it, and that is a cascade issue.
 - **Pace.** I am slower than the previous agent and have hit a usage limit once. The status file is what makes a pause resumable.
 
 ## Appendix A. Keep and delete at M0
 
 Line numbers are as read on 2 Dec at about 19:30 and will have moved.
+
+(Since changed: `physics/nested_state.py` was deleted at step 1.2 and `yomi_cliff_bench.h` goes at step 1.3 of the rewrite.)
 
 **Keep:** `stage_f/pure_renderer.py`; `stage_f/download_3dep_1m.py` and the nine tiles; the native solvers and the 6-thread caps (`yomi_cliff_bench.h`, `yomi_glacial.h`, `yomi_aeolian.h`, `yomi_sgt.h`, `yomi_common.h`); `refine_canyon_nested` in `physics/nested_state.py`, without its unit column and with its constants treated as untested; `physics/ksh_dunes.py`; the solvers in `physics/fan_delta.py`; `run_bingham_lava_flows`; `physics/basalt_columns.py`; `volumetric/caves/dual_contour.py`.
 
@@ -185,7 +215,7 @@ Line numbers are as read on 2 Dec at about 19:30 and will have moved.
 
 Completed at M0 steps 0.4 and 0.5.
 
-- **Utah pin candidates on disk:** (104600, 127000) in `stage_f/yomi_prime_atlas.py` and (100290, 123862) in `stage_f/pure_renderer.py`. M0 keeps the first as the centre of the plateau window. The viewpoint inside it is chosen by the framing function at step 1.4 and then frozen.
+- **Utah pin candidates on disk:** (104600, 127000) in `stage_f/yomi_prime_atlas.py` and (100290, 123862) in `stage_f/pure_renderer.py`. M0 keeps the first as the centre of the plateau window. The viewpoint inside it is chosen by the framing function at step 1.6 and then frozen.
 - **2A alarms measured on Dead Horse Point at 10 m on 2 Dec:** 34 to 38% of area under 10 degrees; 24 to 28% between 25 and 40; 4 to 5% over 60; median slope 18 to 20 degrees; 610 to 640 m of relief in 3.84 km. From the literature: debris slopes under cliffs at 34 to 38 degrees.
 - **Frozen at step 0.4 (2 Dec), measured by `stage_f/atlas_alarms.py real2a`:** the Dead Horse Point 1 m tile, four non-overlapping 3.84 km windows on a centred 2 x 2 grid, at 1 m cells and averaged to 10 m cells. Each cell of the table is the lowest to the highest of the four windows. A panel is measured on one 3.84 km window centred on its viewpoint. Steep means 50 degrees or more; a cliff piece is a connected area of 60 degrees or more.
 
@@ -219,3 +249,4 @@ Completed at M0 steps 0.4 and 0.5.
 - 2 Dec 2026, step 0.6: the appendix A deletions are done, one commit per file. Three things were read more widely than the appendix lists, each in the direction of deleting more: (1) in `physics/seacave_robocop.py` and `physics/arch_martel.py` no separable solver existed, because the cave vault and the arch opening were themselves cut from formulas; what stays is two short rules in each file, with constants as found and not yet checked against their papers; (2) the hand-placed cameras and percentile heights of panels 1A and 3A went with their builders, and both panels now use the framing rule; (3) `stage_f/atlas_sheet.py` was started here instead of at step 0.7, because 1A and 3A need the same framed world view that the 2A sheets use. More constructed ground was found in the atlas script than appendix A lists. It is not deleted now and joins the "listed, untouched" set: the 5B coast and mountains (`_coast_mtn_field`: a sine shoreline, a Gaussian gorge, mountains taken from near the fjord pin and scaled by 0.72), the 6B apron under the basalt columns, the starting sand of 5A, and the shelf taper of plate 0 (`_taper_continent_organic_shelf` in `stage_f/yomi_prime_map.py`). Every plate other than 1A and 3A still has a hand-placed camera. The renderer's horizontal cone test was replaced by a projected frame test, and ground outside the frame now casts shadows from one explicit coarser grid. No term relaxed.
 - 2 Dec 2026, step 1.1: the rock column is in the world's lithology settings with one datum, and both old columns are deleted. Three points fall short of, or go beyond, the step as written. (1) Erodibility, the cliff flag and the weathering rates are carried by two rock classes taken from Table III of Ward, Berlin & Anderson 2011, not by a number per unit; joint spacing and parting are fields of each unit and are unset, because no source for them has been read. (2) Plate 2A of the atlas script is now a placeholder, and the hand-camera proof driver in `physics/nested_state.py` is deleted, because both depended on the deleted column and its percentile anchor; step 1.5 rebuilds 2A from world state. (3) The repeating invented beds in `physics/native/yomi_lithology.h` stay, tagged as invented, because the frozen 960 m world was built with their hardness. A deviations table was started at `docs/atlas_deviations.md`. No term relaxed.
 - 2 Dec 2026, step 1.2: the cascade call check found mismatches in the beds channel, the drainage plane, two clamps, the second-pass amount, the family told to the nets and the tiling of the parent-fed calls. They are fixed behind one streamer switch, `as_trained_inputs`, which the 2A path turns on and which is off by default so that no other panel's ground changes before the owner has judged G1. Reversal of appendix A: `physics/nested_state.py` (`refine_canyon_nested`) is deleted instead of kept, because its tiling, its beds callback, its forced family and its edge blending could not meet R3 and R7; refined levels are now stored by world position (`set_refined`) and finer levels come from the ordinary tile path. `upsample_parent_75` and `upsample_parent_walk` stay for panel 4A only. No term relaxed.
+- 2 Dec 2026, rewrite around real-time generation. At 22:22, during attempt 1 of the first version's step 1.3, the owner asked "So what's the point of long bakes if we need to be able to generate in real time". I stopped and offered three options; the owner answered "1": rewrite the contract around real-time generation. What changed: section 1 now says the product is a generator; R13 (real time) is new, with a world-build budget and a request-path budget; R2 names the two places a landform may come from; R3 allows stored state only at whole-world levels; R4 confines solvers to world build; R7 has a stage A (as trained, with the beds channel filled from the lithology only if an exam on real ground allows it) and a locked stage B (retraining by warm-start expansion, which needs the owner's written go-ahead); M1 is replaced from step 1.3 on and now ends at step 1.7. Dropped: the explicit cliff solver and its tests T1 to T5 (attempt 1: T0 passed, T1 failed for both failure rules, four of eleven runs stopped unfinished, cause not diagnosed), the 30 m solver pass, the stored 30 m window, and the physics pass after each net. This relaxes one term of the first version (R7's "no new conditioning signal" becomes "none without the owner's go-ahead") and tightens the rest. The owner's "1" approved the rewrite. It did not approve any training.
