@@ -187,9 +187,32 @@ Completed at M0 steps 0.4 and 0.5.
 
 - **Utah pin candidates on disk:** (104600, 127000) in `stage_f/yomi_prime_atlas.py` and (100290, 123862) in `stage_f/pure_renderer.py`. M0 keeps the first as the centre of the plateau window. The viewpoint inside it is chosen by the framing function at step 1.4 and then frozen.
 - **2A alarms measured on Dead Horse Point at 10 m on 2 Dec:** 34 to 38% of area under 10 degrees; 24 to 28% between 25 and 40; 4 to 5% over 60; median slope 18 to 20 degrees; 610 to 640 m of relief in 3.84 km. From the literature: debris slopes under cliffs at 34 to 38 degrees.
-- **Added at M0 at 1 m inside the framed window:** the same bands; cliff-band length and height; mean slope by height above the canyon floor; the height spectrum from 2 to 200 m wavelength.
+- **Frozen at step 0.4 (2 Dec), measured by `stage_f/atlas_alarms.py real2a`:** the Dead Horse Point 1 m tile, four non-overlapping 3.84 km windows on a centred 2 x 2 grid, at 1 m cells and averaged to 10 m cells. Each cell of the table is the lowest to the highest of the four windows. A panel is measured on one 3.84 km window centred on its viewpoint. Steep means 50 degrees or more; a cliff piece is a connected area of 60 degrees or more.
+
+| Alarm | 1 m cells | 10 m cells |
+|---|---:|---:|
+| Relief (m) | 527 to 667 | 526 to 667 |
+| Median slope (deg) | 10.5 to 18.4 | 8.6 to 19.9 |
+| Area under 10 deg (%) | 34.5 to 48.8 | 34.0 to 52.9 |
+| Area 10 to 25 deg (%) | 21.0 to 29.6 | 16.3 to 27.6 |
+| Area 25 to 40 deg (%) | 19.5 to 23.8 | 18.7 to 26.0 |
+| Area 40 to 60 deg (%) | 6.5 to 8.7 | 6.7 to 11.5 |
+| Area over 60 deg (%) | 4.0 to 6.1 | 2.3 to 4.3 |
+| Cliff line (km per km2) | 13.1 to 27.1 | 1.8 to 3.1 |
+| Cliff piece height, area median (m) | 52 to 179 | 167 to 197 |
+| Cliff piece height, area 90th percentile (m) | 196 to 217 | 196 to 234 |
+| Largest steep share in a 15 m height bin | 0.31 to 0.55 | 0.42 to 0.72 |
+| Separate steep height bands | 1 to 5 | 1 to 3 |
+| RMS height, wavelengths 2-4 m (m) | 0.32 to 0.42 | n/a |
+| RMS height, wavelengths 4-8 m (m) | 0.63 to 0.80 | n/a |
+| RMS height, wavelengths 8-16 m (m) | 1.13 to 1.38 | n/a |
+| RMS height, wavelengths 16-32 m (m) | 1.99 to 2.27 | n/a |
+| RMS height, wavelengths 32-64 m (m) | 3.41 to 3.93 | 3.17 to 3.64 |
+| RMS height, wavelengths 64-128 m (m) | 5.83 to 6.98 | 5.72 to 6.85 |
+| RMS height, wavelengths 128-256 m (m) | 9.39 to 11.92 | 9.33 to 11.86 |
 
 ## Changes
 
 - 2 Dec 2026: first version.
 - 2 Dec 2026, step 0.2: moved from `build/review_2026-12-02/04_takeover_contract.md` to `docs/atlas_contract.md`; background paths updated. P2 was met by the owner choosing "Snapshot approved" in a question dialog; the snapshot is commit `12d7406`. No term changed.
+- 2 Dec 2026, step 0.4: appendix B alarm table frozen. The window is a fixed 3.84 km square, not the camera's footprint as first written, so that real and synthetic are measured over the same shape of ground. No term relaxed.
