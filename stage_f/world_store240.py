@@ -17,11 +17,13 @@ along x); a header, a byte a tile saying it is there, then a tile's float32 base
 and longitude and their change along the cell's rows and columns. Sea (a point that reads exactly 0) stays 0; land is
 lifted by its piece's lift. Both as Pilgrim's Earth bake does.
 
-`bake` writes a new layer beside the old one (real_exact/), only the tiles the old layer holds for Earth; a tile whose
-new mean is more than 200 m from the old tile's is another body's and is kept as it was. Where the old tile read the
-mosaic's no-data value (open sea beyond the 30 m tiles: stored near -32,768 m plus the lift) the new tile is written:
-sea there is 0, as it is inside the tiles. `swap` clones every block the
-bake did not touch, moves the old layer away and the new one into its place. `check` draws the 30 m level from the old
+`bake` writes a new layer beside the old one (real_exact/), only the tiles the old layer holds for Earth where bare-earth
+30 m tiles exist; a tile whose new mean is more than 200 m from a valid old tile is another body's and is kept as it was.
+Where the old tile read the mosaic's no-data value (stored near -32,768 m plus lift: both uncovered continents and open
+sea beyond the 30 m tiles) and no 30 m tile covers it, the tile is omitted from the real layer so `swap` zeroes its
+`weight.u8` (with 3 x 3 inner erosion, preserving Mars weights from `soft_dem.u8`) and the runtime falls back cleanly to
+the model/plan layer instead of -33 km voids or drowned 0 m land. `swap` clones every block the bake did not touch,
+rebuilds `weight.u8`, moves the old layer away and the new one into its place. `check` draws the 30 m level from the old
 and the new layer at lidar places beside the lidar.
 """
 from __future__ import annotations
@@ -124,7 +126,8 @@ def tile30(a: int, b: int):
                 g = EARTH30 / "drain" / name
                 if g.exists():
                     with rasterio.open(g) as ds:
-                        arr = arr + ds.read(1).astype(np.float32) * float(ds.scales[0] or 1.0) + float(ds.offsets[0] or 0.0)
+                        # drain_tiles.py / yomi_real_ground.h: positive = cut to subtract, negative = fill
+                        arr = arr - (ds.read(1).astype(np.float32) * float(ds.scales[0] or 1.0) + float(ds.offsets[0] or 0.0))
                 arr[bad] = 0.0
                 # pixel (0, 0)'s centre is at (a + 1, b): rows run south, columns east
                 assert abs(s.transform.f - (a + 1) - 0.5 * abs(s.transform.e)) < 1e-9 and abs(s.transform.c - b + 0.5 * s.transform.a) < 1e-9, name
@@ -136,9 +139,10 @@ def tile30(a: int, b: int):
     return val
 
 
-def ground30(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
-    """Bare-earth Copernicus heights (metres) at (lat, lon), bilinear inside each tile; 0 where there is no tile."""
+def ground30(lat: np.ndarray, lon: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Bare-earth Copernicus heights (metres) and coverage mask at (lat, lon), bilinear inside each tile; 0/False where no tile."""
     out = np.zeros(lat.shape, np.float32)
+    cov = np.zeros(lat.shape, bool)
     fa, fb = np.floor(lat).astype(np.int32), np.floor(lon).astype(np.int32)
     code = fa.astype(np.int64) * 1000 + fb
     for cd in np.unique(code):
@@ -153,49 +157,59 @@ def ground30(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
         r0 = np.minimum(r.astype(np.int32), arr.shape[0] - 2); c0 = np.minimum(c.astype(np.int32), arr.shape[1] - 2)
         fr, fc = (r - r0).astype(np.float32), (c - c0).astype(np.float32)
         out[m] = ((1 - fr) * ((1 - fc) * arr[r0, c0] + fc * arr[r0, c0 + 1]) + fr * ((1 - fc) * arr[r0 + 1, c0] + fc * arr[r0 + 1, c0 + 1]))
-    return out
+        cov[m] = True
+    return out, cov
 
 
-def exact_tiles(ent: np.ndarray) -> np.ndarray:
-    """(N, 32, 32) heights of N world cells from their table rows (lat, lon, dlat/drow, dlon/drow, dlat/dcol,
-    dlon/dcol, lift): each 240 m cell the mean of its 8 x 8 points of 30 m; sea 0, land lifted."""
+def exact_tiles(ent: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(N, 32, 32) heights and (N,) earth30 coverage fractions of N world cells from their table rows (lat, lon,
+    dlat/drow, dlon/drow, dlat/dcol, dlon/dcol, lift): each 240 m cell the mean of its 8 x 8 points of 30 m; sea 0, land lifted."""
     n = C * SUB
     s = (np.arange(n, dtype=np.float64) + 0.5) / n - 0.5
     fu, fv = s[None, :, None], s[None, None, :]
     e = ent[:, :, None, None]
     lat = e[:, 0] + fu * e[:, 2] + fv * e[:, 4]
     lon = (e[:, 1] + fu * e[:, 3] + fv * e[:, 5] + 180.0) % 360.0 - 180.0
-    h = ground30(lat, lon)
+    h, cov = ground30(lat, lon)
     h = np.where(h != 0.0, h + e[:, 6].astype(np.float32), 0.0)
-    return h.reshape(len(ent), C, SUB, C, SUB).mean(axis=(2, 4), dtype=np.float64).astype(np.float32)
+    tiles = h.reshape(len(ent), C, SUB, C, SUB).mean(axis=(2, 4), dtype=np.float64).astype(np.float32)
+    cov_frac = cov.reshape(len(ent), -1).mean(axis=1).astype(np.float32)
+    return tiles, cov_frac
 
 
 def _bake_block(job):
-    bz, bx, keys, ent = job
+    bz, bx, keys, ent, c0_sub = job
     old = read_block(STORE / "real" / f"b_{bz}_{bx}.bin")
     tiles = dict(old)
-    done = kept = void = 0
+    done = kept = dropped = 0
     for i0 in range(0, len(keys), 32):                     # 32 tiles at a time: 2.1 million points
-        new = exact_tiles(ent[i0:i0 + 32])
-        for k, t in zip(keys[i0:i0 + 32], new):
+        new, cov_frac = exact_tiles(ent[i0:i0 + 32])
+        for k, t, cf, c0v in zip(keys[i0:i0 + 32], new, cov_frac, c0_sub[i0:i0 + 32]):
             k = (int(k[0]), int(k[1]))
             if k not in old:
                 continue                                    # the old layer holds no tile here (off the tiles' cover)
-            if float(old[k].min()) < NO_DATA_BELOW_M:
-                void += 1                                   # the old tile read the mosaic's no-data value: open sea
-            elif abs(float(t.mean()) - float(old[k].mean())) > OTHER_BODY_M:
-                kept += 1
-                continue
-            tiles[k] = t
-            done += 1
+            is_nodata = float(old[k].min()) < NO_DATA_BELOW_M
+            covered = (float(cf) >= 0.90) or (float(cf) > 0.0 and float(c0v) <= 0.0)
+            if covered:
+                if (not is_nodata) and abs(float(t.mean()) - float(old[k].mean())) > OTHER_BODY_M:
+                    kept += 1
+                    continue
+                tiles[k] = t
+                done += 1
+            elif is_nodata:
+                tiles.pop(k, None)                          # missing earth30 (uncovered land or open sea): omit so weight.u8 -> 0
+                dropped += 1
+            else:
+                kept += 1                                   # keep valid old tile (other body or non-bare-earth fallback)
     write_block(STORE / "real_exact" / f"b_{bz}_{bx}.bin", tiles)
-    return bz, bx, done, kept, void
+    return bz, bx, done, kept, dropped
 
 
 def earth_jobs(near: list | None = None) -> list:
     origin = json.loads((WORLD / "coarse.json").read_text())["origin_cells"]
     r0, c0 = int(origin[0]), int(origin[1])
     r30 = np.load(WORLD / "real30.npy", mmap_mode="r")
+    coarse0 = np.load(WORLD / "coarse.npy", mmap_mode="r")[0]
     w = np.nan_to_num(np.asarray(r30[:, :, 7]))
     ok = (w > 0.0) & np.isfinite(np.asarray(r30[:, :, 0])) & np.isfinite(np.asarray(r30[:, :, 1]))
     rs, cs = np.nonzero(ok)
@@ -217,7 +231,8 @@ def earth_jobs(near: list | None = None) -> list:
         if not (STORE / "real" / f"b_{int(bz[s0])}_{int(bx[s0])}.bin").exists():
             continue
         keys = np.stack([tz[s0:e0] % B, tx[s0:e0] % B], 1)
-        jobs.append((int(bz[s0]), int(bx[s0]), keys, np.ascontiguousarray(r30[rs[s0:e0], cs[s0:e0], :7], dtype=np.float64)))
+        c0_sub = np.ascontiguousarray(coarse0[rs[s0:e0], cs[s0:e0]], dtype=np.float32)
+        jobs.append((int(bz[s0]), int(bx[s0]), keys, np.ascontiguousarray(r30[rs[s0:e0], cs[s0:e0], :7], dtype=np.float64), c0_sub))
     return jobs
 
 
@@ -235,37 +250,72 @@ def bake(workers: int, near: list | None, limit: int) -> None:
     if limit:
         todo = todo[:limit]
     print(json.dumps({"earth_blocks": len(jobs), "to_bake": len(todo), "tiles": int(sum(len(j[2]) for j in todo))}), flush=True)
-    done = kept = void = n = 0
+    done = kept = dropped = n = 0
     log = STORE / "real_exact" / "bake_log.jsonl"
     with ProcessPoolExecutor(workers, initializer=_one_thread) as ex, open(log, "a") as fh:
-        for bz, bx, d, k, v in ex.map(_bake_block, todo, chunksize=2):
-            done += d; kept += k; void += v; n += 1
-            fh.write(json.dumps({"b": [bz, bx], "tiles": d, "kept_other_body": k, "old_no_data": v}) + "\n")
+        for bz, bx, d, k, dr in ex.map(_bake_block, todo, chunksize=2):
+            done += d; kept += k; dropped += dr; n += 1
+            fh.write(json.dumps({"b": [bz, bx], "tiles": d, "kept_other_body": k, "dropped_nodata": dr}) + "\n")
             if n % 200 == 0 or n == len(todo):
                 fh.flush()
-                print(json.dumps({"blocks": n, "of": len(todo), "tiles": done, "kept_other_body": kept, "old_no_data": void,
+                print(json.dumps({"blocks": n, "of": len(todo), "tiles": done, "kept_other_body": kept, "dropped_nodata": dropped,
                                   "minutes": round((time.time() - t0) / 60, 1)}), flush=True)
 
 
 def swap() -> None:
-    """The new layer into the old one's place. Blocks the bake did not write (no Earth tile) are cloned from the old."""
+    """The new layer into the old one's place. Clones untouched blocks, rebuilds weight.u8 for covered Earth tiles."""
     import subprocess
+    from scipy import ndimage
     old, new = STORE / "real", STORE / "real_exact"
     jobs = earth_jobs()
     missing = [j for j in jobs if not (new / f"b_{j[0]}_{j[1]}.bin").exists()]
     assert not missing, f"{len(missing)} Earth blocks not baked yet"
+
+    # Rebuild weight.u8 from actual tile presence in real_exact (preserving Mars soft_dem.u8 identically)
+    cmeta = json.loads((WORLD / "coarse.json").read_text())
+    r0, c0 = int(cmeta["origin_cells"][0]), int(cmeta["origin_cells"][1])
+    H, Wn = int(cmeta["shape"][1]), int(cmeta["shape"][2])
+    r30 = np.load(WORLD / "real30.npy", mmap_mode="r")
+    w = np.nan_to_num(np.asarray(r30[:, :, 7]))
+    mars_u8 = np.fromfile(old / "soft_dem.u8", np.uint8).reshape(H, Wn)
+    earth_have = np.zeros((H, Wn), dtype=bool)
+    present_tiles = 0
+    for bz, bx, keys, _, _ in jobs:
+        with open(new / f"b_{bz}_{bx}.bin", "rb") as fh:
+            hdr = fh.read(HEAD.size + B * B)
+        pres = np.frombuffer(hdr, np.uint8, B * B, HEAD.size)
+        for a, d in keys:
+            a, d = int(a), int(d)
+            if pres[a * B + d]:
+                rr, cc = bz * B + a - r0, bx * B + d - c0
+                if 0 <= rr < H and 0 <= cc < Wn and mars_u8[rr, cc] == 0:
+                    earth_have[rr, cc] = True
+                    present_tiles += 1
+    inner = ndimage.binary_erosion(earth_have, structure=np.ones((3, 3), dtype=bool), border_value=False)
+    earth_wc = np.where(inner, w, 0.0)
+    earth_u8 = np.round(np.clip(earth_wc, 0.0, 1.0) * 255.0).astype(np.uint8)
+    merged_u8 = np.maximum(mars_u8, earth_u8)
+    tmp_w = new / "weight.u8.tmp"
+    merged_u8.tofile(tmp_w)
+    os.replace(tmp_w, new / "weight.u8")
+
     lines = [json.loads(x) for x in (new / "bake_log.jsonl").read_text().splitlines()]
     last = {tuple(x["b"]): x for x in lines}
     n = 0
     for p in old.iterdir():
+        if p.name == "weight.u8":
+            continue
         if not (new / p.name).exists():
             subprocess.run(["cp", "-c", str(p), str(new / p.name)], check=True); n += 1
     idx = json.loads((STORE / "index.json").read_text())
     idx["layers"]["real"]["earth_exact"] = {
         "made_by": "yomi-terrain stage_f/world_store240.py bake", "points_a_cell": SUB * SUB,
-        "source": "bare-earth Copernicus 30 m tiles with drain corrections, bilinear, 8 x 8 means on the world's lattice",
-        "tiles": int(sum(x["tiles"] for x in last.values())), "kept_other_body": int(sum(x["kept_other_body"] for x in last.values())),
-        "old_no_data_tiles_now_sea": int(sum(x["old_no_data"] for x in last.values())),
+        "source": "bare-earth Copernicus 30 m tiles minus drain cuts, bilinear, 8 x 8 means on the world's lattice",
+        "earth_present_tiles": int(present_tiles),
+        "earth_full_weight_tiles": int((earth_wc >= 0.999).sum()),
+        "tiles": int(sum(x["tiles"] for x in last.values())),
+        "kept_other_body": int(sum(x["kept_other_body"] for x in last.values())),
+        "dropped_nodata_tiles": int(sum(x.get("dropped_nodata", x.get("old_no_data", 0)) for x in last.values())),
         "blocks": len(last), "files_cloned_from_old_layer": n}
     os.rename(old, STORE / "real_pilgrim")
     os.rename(new, old)
