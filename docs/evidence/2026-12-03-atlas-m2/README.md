@@ -263,3 +263,28 @@ The same v5 chain was run twice at six places. Input A is the 240 m ground read 
 - So the loss of cliffs and ridges in the game today is the softened 240 m store, not the 30 m model and not 240 m as such. The sentence above, "from 240 m the 30 m model does not recover what 240 m cannot hold", is withdrawn.
 - What B does not do: draw the exact place. The mesas and neck at Dead Horse Point are of the right kind but not the real ones; the height difference from lidar at 30 m stays well above Copernicus 30 m's.
 - Limits: v5 exports through this repository's streamer only; Pilgrim's v2 models were not run on B; A is my bilinear reading of the mosaic, not the baked store's own tiles (the game today, which reads the store, looks like A); four of the six 7.5 m sheets and five of the six grid sheets not yet looked at.
+
+## Correction of labels, and the three 30 m exports run side by side (3 Dec, 12:31)
+
+**Label error in the two sections above.** The streamer's default 30 m export is `build/exports/lv30_v2_karst_ane` (`stage_f/infinite_streamer.py` line 356; the same weights as Pilgrim's `lv30-v2-karst-models`, sha1 `6215aad3`), and neither `chain240` nor `in240.py` chose another. So every "v5 30 m model" above, in `chain240.json` (key `v5_30m_model_from_240m`) and on the `chain240_*` and `in240_*` sheets is the **v2-karst** 30 m model; only the 7.5 m and walking models in those runs are v5. For the families canyon, table_mountains, sandstone_hills and karst_plateau the streamer also runs a smoothing and bench-adding pass after the 30 m model (`_apply_sedimentary_strata_30`, on by default); it was on at Dead Horse Point and Arches in those runs and moves the ground there by up to 27 m and 9 m.
+
+**`lv30race.py`** (sheets `lv30race_<place>_B.jpg` and `_more.jpg`, numbers `lv30race.json`): v2-karst, v2 plain (Pilgrim's `lv30-v2-models`, the student of the 21 Nov exam) and v5 (`lv30_v5_s1_ane`), each from input A (the world's 240 m) and input B (8 by 8 means of Copernicus 30 m), through the streamer, judged at 30 m on 3.84 km at seven places. **`lv30cue.py`** (sheets `lv30cue_<place>.jpg`, numbers `lv30cue.json`): the v2-karst and v5 30 m models called directly with the streamer's arithmetic, without the post-pass, with the blur cue v2 was trained with (blur plane and `scale_eff`) and with climate switchable. Without the post-pass the direct call matches the streamer within 0.33 m at the four places whose family the pass skips (Death Valley differs by 11 m, not explained).
+
+Relief finer than 240 m (RMS m) and height error against lidar (RMS m, means removed), direct calls:
+
+| place | relief: lidar / Copernicus 30 m / v2 from A / v2 from A told blur 0.45 / v2 from B / v5 from A / v5 from B | height error: Copernicus / v2 A / v2 A blur 0.45 / v2 B / v5 B |
+|---|---|---|
+| dead_horse_point | 25.75 / 23.24 / 17.36 / 25.73 / 23.91 / 17.61 / 24.5 | 11.0 / 24.4 / 24.8 / 19.6 / 21.2 |
+| great_sand_dunes | 11.21 / 10.74 / 6.42 / 9.13 / 11.66 / 6.2 / 11.22 | 1.9 / 14.2 / 14.2 / 10.2 / 9.6 |
+| yosemite | 24.0 / 21.68 / 16.85 / 22.79 / 23.44 / 16.7 / 23.47 | 13.2 / 26.3 / 25.9 / 21.9 / 21.9 |
+| arches | 4.49 / 4.23 / 2.43 / 4.01 / 4.42 / 2.29 / 4.22 | 0.8 / 4.5 / 4.9 / 4.3 / 4.1 |
+| devils_postpile | 13.45 / 12.71 / 9.97 / 14.04 / 13.08 / 9.67 / 12.73 | 3.8 / 14.0 / 15.3 / 12.9 / 12.0 |
+| crater_lake | 16.68 / 15.25 / 12.42 / 16.86 / 15.61 / 11.98 / 15.03 | 9.4 / 15.0 / 16.5 / 13.8 / 13.5 |
+| death_valley | 0.76 / 0.75 / 0.72 / 1.05 / 0.68 / 0.61 / 0.64 | 0.2 / 1.6 / 1.9 / 1.4 / 1.3 |
+
+- v2-karst, v2 plain and v5 are within a few percent of each other at 30 m on every measure here. Neither generation is ahead.
+- From B, v2-karst's fine relief is closer to lidar's than Copernicus 30 m's is at six of the seven places (Death Valley is the exception); the models are also free of the speckle Copernicus shows on Yosemite's slopes. Point for point, Copernicus 30 m is closer to lidar everywhere.
+- From A every export loses a quarter to nearly half of the fine relief (2 to 45 % by place; least at Death Valley).
+- Telling v2 that input A is blurred by 0.45 cells brings the amount of relief back (0.30 does almost nothing, 0.60 doubles it), but the relief is not better placed: its correlation with lidar falls and the height error does not improve. Input B gives both the amount and the better placement. Climate told or not changes little.
+- Two scouts read the training history (their reports are not kept here). In both repositories the exams of the 30 m model fed it 240 m made as exact 8 by 8 means of the truth and scored statistics only (amount, bands, KID, slope shares), never height error; "beating Copernicus" in Pilgrim's exam of 21 Nov is the model drawing more steep ground than Copernicus's own 30 m at 9 of 10 held-out sites. Pilgrim's runtime tells the model blur 0 on Earth. No exam in either repository fed the model the mosaic or the world's store.
+- Limits: looked at three of the 21 new sheets; the scouts' claims about Pilgrim's code were not re-read by me except the training-box lines and the streamer's default export and post-pass.
