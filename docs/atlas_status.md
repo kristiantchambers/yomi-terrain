@@ -4,9 +4,9 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**Milestone M2 is at its end, waiting for the owner's judgment** (3 Dec, 10:55). Steps 2.A to 2.C are done; 2.D is done for the surface (karst kind, water lines) and **not done for the cave network**, which can only be drawn inside the game (Godot), and M2 may not run it; 2.E, the gap list, is `docs/evidence/2026-12-03-atlas-m2/README.md`. Milestone M1 stays suspended.
+**3.1** of milestone M3 (cliffs at Dead Horse Point, on Pilgrim's world): the chain on the game's own cells, and the budgets. Not started; it starts when the owner starts the goal run for M3. M3 was written on 3 Dec at 11:06 on the owner's choice. M2 is closed, with its cave part not done. M1 stays suspended.
 
-M2 changed nothing in Pilgrim and no ground anywhere.
+M3's steps: 3.1 the chain and budgets; 3.2 real rock under real ground; 3.3 the 30 m pass; 3.4 the 7.5 m and 1.875 m pass; 3.5 the whole chain and a place the passes never saw; 3.6 gate G3. Nothing in Pilgrim is changed.
 
 ## Closed steps
 
@@ -82,7 +82,7 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Open questions for the owner
 
-0. After M2: (a) which landform kind the next milestone takes first (my proposal: cliffs at Dead Horse Point, then karst with its caves); (b) where new physics is written (my proposal: here, tested on lidar, behind the call shape of Pilgrim's levels, then moved into `runtime/tdrt`; another agent is rewriting that folder today); (c) leave to run Pilgrim's headless cave check under Godot, or to add a small offline cave bench there, so the cave network can be measured; (d) the true rock and landform of real cells: the world tells Dead Horse Point it is shale badlands and Death Valley that it has 641 mm of rain. Questions 1 to 5 below were written for the suspended milestone.
+0. Settled on 3 Dec by the owner's "1": cliffs at Dead Horse Point first, code written here. Still open: (a) leave to run Pilgrim's headless cave check under Godot, or to add a small offline cave bench there, before the karst milestone; (b) the world's labels at real places (Dead Horse Point is told shale badlands, Death Valley 641 mm of rain): M3 gives the passes real rock but leaves what the models are told alone, and shows one run told "canyon" for the owner to rule on; (c) the block budget of M3 (twice Pilgrim's model call per cell) is my proposal. Questions 1 to 5 below were written for the suspended milestone.
 1. The world's canyon at the 2A pin is deeper than the reference (1,290 m of relief in the 10 km square against about 710 m at Dead Horse Point). Accept a deeper canyon judged for its forms, approve another pin, or let step 1.6 rebuild the province far enough to change it?
 2. The budgets of rule R13 are my proposal: 30 s for the world build; a block with its local pass at most twice the frozen block time; the volume budget measured when the first volume exists. The owner can set other numbers.
 3. Training is not approved. The beds input is dead in the exported models, so rock reaches the nets only through their parent ground. Stage B of rule R7 (a rock input the nets respond to) remains the owner's call.
@@ -114,7 +114,7 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Next action
 
-Wait for the owner's ruling on the gap list (`docs/evidence/2026-12-03-atlas-m2/README.md`) and on open question 0.
+Step 3.1 when the goal run starts: lay the M2 harness on the game's cell lattice with its fade, add the place for a pass after each model call, run the order and shift tests with the passes off, freeze the cell times. The goal prompt is in `build/atlas/goal_prompt_v5.txt` (scratch) and was posted in the conversation on 3 Dec.
 
 Facts for whoever continues:
 
