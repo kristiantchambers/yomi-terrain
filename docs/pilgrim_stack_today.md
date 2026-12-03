@@ -1,3 +1,6 @@
+> [!WARNING]
+> **HAS KNOWN ERRORS / SUPERSEDED (3 Dec 2026).** See the addenda in [docs/evidence/2026-12-03-atlas-m2/README.md](evidence/2026-12-03-atlas-m2/README.md) and [docs/atlas_status.md](atlas_status.md) before citing anything below.
+
 # What Pilgrim's terrain stack runs today
 
 Step 2.A of `docs/atlas_contract.md`. Read on 3 Dec 2026 from Pilgrim at commit `6a2994e5b` (`main`, 10:07 that day), without changing it. Another agent was splitting and retiring files in `runtime/tdrt` and `runtime/yomi/native` the same morning, so file names and line numbers will move.
