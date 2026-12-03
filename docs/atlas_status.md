@@ -4,11 +4,7 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**M3 as written will not start.** An outside review (Gemini, 3 Dec) and the run it asked for showed that most of the missing cliffs come from drawing the 30 m level from 240 m ground: given real 30 m ground, the existing finer models keep most of them (addendum in `docs/evidence/2026-12-03-atlas-m2/README.md`).
-
-The owner's direction of 3 Dec (it outranks the contract's M3): no better 30 m model is trained, the models are given the right input; nothing is done inside Pilgrim's repository; its world is taken here and the upgraded version is built here; which trained exports are best is not settled.
-
-Done under that direction so far: this repository's copy of the world at `build/world/world-r77-real` (taken from Pilgrim at `bbd7ff8ec`; the measuring tool reads it); a first comparison of two model sets on real 30 m ground (same evidence folder, last section). Next: both sets through one runtime on the same input, and this repository's streamer serving the copied world with real 30 m ground on its real cells.
+**Handed to Gemini on 3 Dec.** Read `docs/handoff_2026-12-03_to_gemini.md`: it says what is established, what in this branch's documents is wrong, and what is not done. Milestone M3 will not start.
 
 ## Closed steps
 
