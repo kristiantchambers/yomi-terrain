@@ -29,6 +29,7 @@ and the new layer at lidar places beside the lidar.
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
 import struct
@@ -36,6 +37,7 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 
@@ -97,6 +99,340 @@ def read_cells(layer: Path, gz0: int, gx0: int, nz: int, nx: int) -> np.ndarray:
             z1, x1 = min(gz0 + nz, (tz + 1) * C), min(gx0 + nx, (tx + 1) * C)
             out[z0 - gz0:z1 - gz0, x0 - gx0:x1 - gx0] = t[z0 - tz * C:z1 - tz * C, x0 - tx * C:x1 - tx * C]
     return out
+
+
+# --- Native world-coordinate 240 m source for InfiniteTerrainStreamer ------------------------------------------------
+
+GEO_LANDFORM_TO_FAMILY: dict[str, str] = {
+    "tower karst": "karst",
+    "canyon plateau": "canyon",
+    "karst plateau": "karst_plateau",
+    "sandstone pillars": "sandstone_pillars",
+    "badlands": "badlands",
+    "basin and range": "basin_and_range",
+    "table mountains": "table_mountains",
+    "granite domes": "granite_domes",
+    "sand sea": "sand_sea",
+    "fjords": "fjords",
+    "volcanic highlands": "volcanic_highlands",
+    "glacial ranges": "glacial",
+    "granite ranges": "granite_domes",
+    "folded ranges": "basin_and_range",
+    "volcanic islands": "volcanic_islands",
+    "limestone downs": "limestone_downs",
+    "sandstone hills": "sandstone_hills",
+    "shale hills": "shale_hills",
+    "shield lake country": "shield_lake_country",
+    "plains": "plains",
+    "start valley": "start_valley",
+}
+
+
+class WorldStore240Source:
+    """O(1) world-coordinate reader for `build/world/world-r77-real` (240 m skeleton store, land/sea mask,
+    geology landforms, continent-scale trunk drainage, and 3D rock strata beds).
+
+    Coordinates match the world lattice verbatim: 240 m cell `(gx, gz)` covers `[gx*240, (gx+1)*240) x [gz*240, (gz+1)*240)`
+    world metres (signed integers allowed across the whole planet), and 7.68 km world cell `(cx, cz) = (gx // 32, gz // 32)`.
+    """
+
+    def __init__(
+        self,
+        world_dir: Path | str = WORLD,
+        real_layer: str = "real",
+        model_layer: str = "model",
+        blend_model: bool = True,
+        use_world_drainage: bool = False,
+        family_override: str | Callable[[float, float], str | None] | None = None,
+        block_cache_size: int = 96,
+    ):
+        self.world_dir = Path(world_dir)
+        self.store_dir = self.world_dir / "skeleton240"
+        self.real_dir = self.store_dir / real_layer
+        self.model_dir = self.store_dir / model_layer
+        self.blend_model = bool(blend_model)
+        self.use_world_drainage = bool(use_world_drainage)
+        self.family_override = family_override
+        self.rivers_world_m: list[dict] = []
+
+        cm = json.loads((self.world_dir / "coarse.json").read_text())
+        self.orig_z, self.orig_x = int(cm["origin_cells"][0]), int(cm["origin_cells"][1])
+        self.H7, self.W7 = int(cm["shape"][1]), int(cm["shape"][2])
+        self.cell7_m = float(cm["cell_m"])
+
+        self.land7 = np.load(self.world_dir / "land7.npy", mmap_mode="r")
+        self.sea_level = np.load(self.world_dir / "sea-level.npy", mmap_mode="r")
+        self.geo_cells = np.load(self.world_dir / "geology-cells.npy", mmap_mode="r")
+        gz = np.load(self.world_dir / "geology.npz")
+        self.landforms = [str(x) for x in gz["landforms"]]
+        self.rocks = [str(x) for x in gz["rocks"]]
+        self.weight_u8 = np.fromfile(self.real_dir / "weight.u8", dtype=np.uint8).reshape(self.H7, self.W7)
+        soft_p = self.real_dir / "soft_dem.u8"
+        self.soft_dem_u8 = np.fromfile(soft_p, dtype=np.uint8).reshape(self.H7, self.W7) if soft_p.exists() else np.zeros((self.H7, self.W7), np.uint8)
+
+        self._block_cache_max = int(block_cache_size)
+        self._block_cache: collections.OrderedDict[tuple[str, int, int], dict] = collections.OrderedDict()
+        self._trunk_by_recv: dict[tuple[int, int], list[tuple[int, int, float]]] | None = None
+        self._strata_tables: np.ndarray | None = None
+        self._strata_means: np.ndarray | None = None
+
+    def _get_block(self, layer_name: str, layer_dir: Path, bz: int, bx: int) -> dict:
+        key = (layer_name, int(bz), int(bx))
+        hit = self._block_cache.get(key)
+        if hit is not None:
+            self._block_cache.move_to_end(key)
+            return hit
+        p = layer_dir / f"b_{bz}_{bx}.bin"
+        val = read_block(p) if p.exists() else {}
+        self._block_cache[key] = val
+        self._block_cache.move_to_end(key)
+        while len(self._block_cache) > self._block_cache_max:
+            self._block_cache.popitem(last=False)
+        return val
+
+    def _read_layer_cached(self, layer_name: str, layer_dir: Path, gz0: int, gx0: int, nz: int, nx: int) -> np.ndarray:
+        out = np.full((nz, nx), np.nan, np.float32)
+        for tz in range(gz0 // C, (gz0 + nz - 1) // C + 1):
+            for tx in range(gx0 // C, (gx0 + nx - 1) // C + 1):
+                blk = self._get_block(layer_name, layer_dir, tz // B, tx // B)
+                t = blk.get((tz % B, tx % B))
+                if t is None:
+                    continue
+                z0, x0 = max(gz0, tz * C), max(gx0, tx * C)
+                z1, x1 = min(gz0 + nz, (tz + 1) * C), min(gx0 + nx, (tx + 1) * C)
+                out[z0 - gz0:z1 - gz0, x0 - gx0:x1 - gx0] = t[z0 - tz * C:z1 - tz * C, x0 - tx * C:x1 - tx * C]
+        return out
+
+    def _bilinear_7km(self, arr: np.ndarray, gz0: int, gx0: int, nz: int, nx: int) -> np.ndarray:
+        """Bilinear sample of a `(H7, W7)` 7.68 km world grid at 240 m cell centres."""
+        vz = np.clip((np.arange(gz0, gz0 + nz, dtype=np.float64) + 0.5) / C - 0.5 - self.orig_z, 0.0, self.H7 - 1.0)
+        vx = np.clip((np.arange(gx0, gx0 + nx, dtype=np.float64) + 0.5) / C - 0.5 - self.orig_x, 0.0, self.W7 - 1.0)
+        z0 = np.minimum(np.floor(vz).astype(np.int64), self.H7 - 2)
+        x0 = np.minimum(np.floor(vx).astype(np.int64), self.W7 - 2)
+        fz = (vz - z0)[:, None]
+        fx = (vx - x0)[None, :]
+        v00 = arr[np.ix_(z0, x0)].astype(np.float64)
+        v01 = arr[np.ix_(z0, x0 + 1)].astype(np.float64)
+        v10 = arr[np.ix_(z0 + 1, x0)].astype(np.float64)
+        v11 = arr[np.ix_(z0 + 1, x0 + 1)].astype(np.float64)
+        return ((1.0 - fz) * ((1.0 - fx) * v00 + fx * v01) + fz * ((1.0 - fx) * v10 + fx * v11)).astype(np.float32)
+
+    def sample_240(self, ix0: int, iy0: int, w: int, h: int) -> np.ndarray:
+        """Read `(h, w)` 240 m elevations at signed world 240 m cell corner `(ix0, iy0)` (x, z)."""
+        real = self._read_layer_cached("real", self.real_dir, iy0, ix0, h, w)
+        if not self.blend_model:
+            if np.isfinite(real).all():
+                return real
+            mod = self._read_layer_cached("model", self.model_dir, iy0, ix0, h, w)
+            out = np.where(np.isfinite(real), real, mod)
+            return np.nan_to_num(out, nan=0.0).astype(np.float32)
+
+        wt = self._bilinear_7km(self.weight_u8, iy0, ix0, h, w) * (1.0 / 255.0)
+        need_model = (wt < 0.999) | (~np.isfinite(real))
+        if not need_model.any():
+            return real
+        mod = self._read_layer_cached("model", self.model_dir, iy0, ix0, h, w)
+        has_r = np.isfinite(real)
+        has_m = np.isfinite(mod)
+        out = np.where(
+            has_r & has_m,
+            wt * real + (1.0 - wt) * mod,
+            np.where(has_r, real, np.where(has_m, mod, 0.0)),
+        )
+        return out.astype(np.float32)
+
+    def _idx7(self, wx_m: float, wz_m: float) -> tuple[int, int]:
+        iz = int(np.clip(int(np.floor(wz_m / self.cell7_m)) - self.orig_z, 0, self.H7 - 1))
+        ix = int(np.clip(int(np.floor(wx_m / self.cell7_m)) - self.orig_x, 0, self.W7 - 1))
+        return iz, ix
+
+    def is_sea_at(self, wx_m: float, wz_m: float) -> bool:
+        iz, ix = self._idx7(wx_m, wz_m)
+        return not bool(self.land7[iz, ix])
+
+    def sea_mask_240(self, ix0: int, iy0: int, w: int, h: int, s240: np.ndarray) -> np.ndarray:
+        """True ocean/sea indicator `[h, w]` in {0, 1}: never treats below-sea-level dry basins (Death Valley, Mars) as sea."""
+        cz = np.clip((np.arange(iy0, iy0 + h) // C) - self.orig_z, 0, self.H7 - 1)
+        cx = np.clip((np.arange(ix0, ix0 + w) // C) - self.orig_x, 0, self.W7 - 1)
+        is_land = self.land7[np.ix_(cz, cx)]
+        slvl = self.sea_level[np.ix_(cz, cx)]
+        return ((~is_land) & (s240 <= slvl + 0.5)).astype(np.float64)
+
+    def family_at(self, wx_m: float, wz_m: float) -> str:
+        if self.family_override is not None:
+            if callable(self.family_override):
+                ov = self.family_override(wx_m, wz_m)
+                if ov:
+                    return str(ov)
+            else:
+                return str(self.family_override)
+        iz, ix = self._idx7(wx_m, wz_m)
+        lf_val = float(self.geo_cells[1, iz, ix])
+        if np.isfinite(lf_val) and lf_val >= 0.0:
+            idx = int(round(lf_val))
+            if 0 <= idx < len(self.landforms):
+                return GEO_LANDFORM_TO_FAMILY.get(self.landforms[idx], "plains")
+        return "plains"
+
+    def body_info_at(self, wx_m: float, wz_m: float) -> dict:
+        iz, ix = self._idx7(wx_m, wz_m)
+        lf_val = float(self.geo_cells[1, iz, ix])
+        rk_val = float(self.geo_cells[0, iz, ix])
+        return {
+            "cell7": [iz + self.orig_z, ix + self.orig_x],
+            "land7": bool(self.land7[iz, ix]),
+            "sea_level_m": float(self.sea_level[iz, ix]),
+            "real_weight": round(float(self.weight_u8[iz, ix]) / 255.0, 3),
+            "soft_dem": bool(self.soft_dem_u8[iz, ix] > 0),
+            "geo_landform": self.landforms[int(round(lf_val))] if np.isfinite(lf_val) and 0 <= int(round(lf_val)) < len(self.landforms) else None,
+            "geo_rock": self.rocks[int(round(rk_val))] if np.isfinite(rk_val) and 0 <= int(round(rk_val)) < len(self.rocks) else None,
+        }
+
+    def _ensure_trunk_rivers(self) -> None:
+        if self._trunk_by_recv is not None:
+            return
+        self._trunk_by_recv = {}
+        p = self.world_dir / "rivers-trunk.bin"
+        if not p.exists():
+            return
+        raw = p.read_bytes()
+        if raw[:8] != b"YTRUNK2\0":
+            return
+        n = struct.unpack("<i", raw[8:12])[0]
+        rec = np.frombuffer(raw[24:24 + 28 * n], dtype=[
+            ("row", "<i4"), ("col", "<i4"), ("recv", "<i4"), ("dr", "i1"), ("dc", "i1"),
+            ("pad", "<i2"), ("level", "<f4"), ("q", "<f4"), ("area", "<f4"),
+        ])
+        rows, cols, drs, dcs, areas = rec["row"], rec["col"], rec["dr"], rec["dc"], rec["area"]
+        by_recv: dict[tuple[int, int], list[tuple[int, int, float]]] = {}
+        for k in range(n):
+            r, c = int(rows[k]), int(cols[k])
+            rr, cc = r + int(drs[k]), c + int(dcs[k])
+            if rr == r and cc == c:
+                continue
+            by_recv.setdefault((rr, cc), []).append((r, c, float(areas[k])))
+        self._trunk_by_recv = by_recv
+
+    def area240_m2_patch(self, ix0: int, iy0: int, s240: np.ndarray) -> np.ndarray:
+        """240 m D8 upstream area (m^2) on `s240` (`h x w`), optionally seeded at patch-entering trunk rivers
+        from `rivers-trunk.bin` so continent-scale rivers keep their true catchment area along the 240 m valley floor."""
+        import stage_f.drainage as D
+        a64 = np.asarray(s240, dtype=np.float64)
+        H, W = a64.shape
+        f = D._fill(a64)
+        order = np.argsort(-f, axis=None, kind="stable")
+        cell_m2 = 240.0 * 240.0
+        w_init = np.full(H * W, cell_m2, dtype=np.float64)
+        if self.use_world_drainage:
+            self._ensure_trunk_rivers()
+            tz0, tz1 = iy0 // C, (iy0 + H - 1) // C
+            tx0, tx1 = ix0 // C, (ix0 + W - 1) // C
+            for tz in range(tz0, tz1 + 1):
+                for tx in range(tx0, tx1 + 1):
+                    entries = self._trunk_by_recv.get((tz, tx))
+                    if not entries:
+                        continue
+                    for src_r, src_c, area_km2 in entries:
+                        if tz0 <= src_r <= tz1 and tx0 <= src_c <= tx1:
+                            continue
+                        z_a, z_b = max(iy0, tz * C) - iy0, min(iy0 + H, (tz + 1) * C) - iy0
+                        x_a, x_b = max(ix0, tx * C) - ix0, min(ix0 + W, (tx + 1) * C) - ix0
+                        if z_b <= z_a or x_b <= x_a:
+                            continue
+                        sub = a64[z_a:z_b, x_a:x_b]
+                        li = int(np.argmin(sub))
+                        lr, lc = divmod(li, sub.shape[1])
+                        w_init[(z_a + lr) * W + (x_a + lc)] += float(area_km2) * 1.0e6
+        d_off = [(-1, -1, 1.41421356), (-1, 0, 1.0), (-1, 1, 1.41421356), (0, -1, 1.0),
+                 (0, 1, 1.0), (1, -1, 1.41421356), (1, 0, 1.0), (1, 1, 1.41421356)]
+        acc = w_init.copy()
+        pad = np.pad(f, 1, mode="constant", constant_values=np.inf)
+        best_sl = np.zeros((H, W), dtype=np.float64)
+        best_idx = np.full((H, W), -1, dtype=np.int64)
+        rr_g, cc_g = np.meshgrid(np.arange(H, dtype=np.int64), np.arange(W, dtype=np.int64), indexing="ij")
+        for dr, dc, dist in d_off:
+            nb = pad[1 + dr:1 + dr + H, 1 + dc:1 + dc + W]
+            sl = (f - nb) / dist
+            better = sl > best_sl
+            best_sl = np.where(better, sl, best_sl)
+            best_idx = np.where(better, (rr_g + dr) * W + (cc_g + dc), best_idx)
+        recv = best_idx.ravel()
+        for k in order:
+            rc = recv[k]
+            if rc >= 0:
+                acc[rc] += acc[k]
+        return acc.reshape(H, W)
+
+    def _ensure_strata(self) -> None:
+        if self._strata_tables is not None:
+            return
+        tab = np.load(self.world_dir / "geology-strata.npy").astype(np.float64)
+        self._strata_tables = tab
+        R = int(tab[0, 0])
+        n = int(tab[0, 2])
+        power = float(tab[0, 3])
+        means = np.zeros(R, dtype=np.float64)
+        for r in range(R):
+            w_row = tab[1 + r, 512:512 + n]
+            norm = float(tab[0, 32 + r])
+            means[r] = float(np.mean(np.power(np.maximum(w_row * norm, 0.0), 1.0 / power)))
+        self._strata_means = means
+
+    def sample_strata_beds(
+        self,
+        cell_m: float,
+        z_field: np.ndarray,
+        ox_m: float,
+        oz_m: float,
+        rock_override: int | None = None,
+        landform_override: int | None = None,
+        bed_dz: float = 15.0,
+        gain: float = 1.0,
+    ) -> np.ndarray | None:
+        """Evaluate Pilgrim's `geology-strata.npy` rock resistance profile (matching `runtime.cpp` lines 1778-1815)
+        for the `beds` conditioning channel in [0, 1]. Returns None when landform bands <= 0.70 (unbedded rock)."""
+        self._ensure_strata()
+        tab = self._strata_tables
+        R, L, n, power = int(tab[0, 0]), int(tab[0, 1]), int(tab[0, 2]), float(tab[0, 3])
+        H, W = z_field.shape
+        cx_m = ox_m + 0.5 * W * cell_m
+        cz_m = oz_m + 0.5 * H * cell_m
+        iz, ix = self._idx7(cx_m, cz_m)
+        rk = int(rock_override) if rock_override is not None else int(round(float(self.geo_cells[0, iz, ix])))
+        lf = int(landform_override) if landform_override is not None else int(round(float(self.geo_cells[1, iz, ix])))
+        if not (0 <= rk < R and 0 <= lf < L):
+            return None
+        form = tab[1 + R + lf, :3]  # [tan_dip, fold_m, bands]
+        bands = float(form[2])
+        if bands <= 0.70:
+            return None
+        gt = float(np.clip((bands - 0.70) / 0.15, 0.0, 1.0))
+        gate = gt * gt * (3.0 - 2.0 * gt)
+
+        yy = (oz_m + (np.arange(H, dtype=np.float64) + 0.5) * cell_m - self.orig_z * self.cell7_m)[:, None]
+        xx = (ox_m + (np.arange(W, dtype=np.float64) + 0.5) * cell_m - self.orig_x * self.cell7_m)[None, :]
+        datum = 8.0 * np.sin(xx / 1500.0) * np.cos(yy / 1500.0) + float(form[0]) * 0.25 * (xx * 0.001 + yy * 0.001)
+        s0 = np.asarray(z_field, dtype=np.float64) + datum
+
+        cyc = float(tab[0, 16 + rk])
+        norm = float(tab[0, 32 + rk])
+        w_row = tab[1 + rk, 512:512 + n]
+        ma = float(self._strata_means[rk])
+        inv_pow = 1.0 / power
+
+        def rock_r(s_m: np.ndarray) -> np.ndarray:
+            u = ((s_m / cyc) % 1.0) * n
+            i0 = np.floor(u).astype(np.int64) % n
+            i1 = (i0 + 1) % n
+            f = u - np.floor(u)
+            wv = w_row[i0] * (1.0 - f) + w_row[i1] * f
+            rv = np.power(np.maximum(wv * norm, 0.0), inv_pow)
+            return ma + bands * (rv - ma)
+
+        rv = 0.25 * rock_r(s0 - bed_dz) + 0.50 * rock_r(s0) + 0.25 * rock_r(s0 + bed_dz)
+        rt = np.clip((rv - 0.45) / (0.85 - 0.45), 0.0, 1.0)
+        bed = rt * rt * (3.0 - 2.0 * rt)
+        return np.clip(bed * gain * gate, 0.0, 1.0).astype(np.float32)
 
 
 # --- the 30 m tiles -------------------------------------------------------------------------------------------------
