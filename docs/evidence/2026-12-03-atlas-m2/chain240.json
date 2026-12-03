@@ -1,0 +1,793 @@
+{
+ "arches": {
+  "family_told": "canyon",
+  "30": {
+   "lidar": {
+    "relief_p5_p95_m": 102.0,
+    "pct_over_30deg": 0.32,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 7.679,
+    "height_diff_rms_m": 0.0,
+    "mean_minus_lidar_m": 0.0
+   },
+   "copernicus_30m": {
+    "relief_p5_p95_m": 102.1,
+    "pct_over_30deg": 0.19,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 7.488,
+    "height_diff_rms_m": 0.8,
+    "mean_minus_lidar_m": -2.1
+   },
+   "v5_30m_model_from_240m": {
+    "relief_p5_p95_m": 96.6,
+    "pct_over_30deg": 0.0,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 5.364,
+    "height_diff_rms_m": 4.5,
+    "mean_minus_lidar_m": -2.3
+   },
+   "game_today": {
+    "relief_p5_p95_m": 99.1,
+    "pct_over_30deg": 0.0,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 5.518,
+    "height_diff_rms_m": 4.6,
+    "mean_minus_lidar_m": -2.2
+   }
+  },
+  "7.5": {
+   "real": {
+    "relief_p5_p95_m": 102.1,
+    "pct_over_30deg": 1.24,
+    "pct_over_45deg": 0.35,
+    "pct_over_60deg": 0.03,
+    "rms_under_8_cells_m": 2.878
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 96.7,
+    "pct_over_30deg": 0.02,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 1.067,
+    "height_diff_rms_m": 4.7,
+    "corr_fine_relief": 0.177
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 102.2,
+    "pct_over_30deg": 0.85,
+    "pct_over_45deg": 0.11,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 2.631,
+    "height_diff_rms_m": 1.1,
+    "corr_fine_relief": 0.932
+   },
+   "game_today": {
+    "relief_p5_p95_m": 99.2,
+    "pct_over_30deg": 0.04,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 1.286,
+    "height_diff_rms_m": 4.8,
+    "corr_fine_relief": 0.136
+   }
+  },
+  "1.875": {
+   "real": {
+    "relief_p5_p95_m": 80.2,
+    "pct_over_30deg": 3.22,
+    "pct_over_45deg": 1.02,
+    "pct_over_60deg": 0.41,
+    "rms_under_8_cells_m": 1.311
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 73.8,
+    "pct_over_30deg": 0.08,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.26,
+    "height_diff_rms_m": 6.0,
+    "corr_fine_relief": 0.003
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 79.7,
+    "pct_over_30deg": 2.42,
+    "pct_over_45deg": 0.44,
+    "pct_over_60deg": 0.03,
+    "rms_under_8_cells_m": 0.852,
+    "height_diff_rms_m": 1.6,
+    "corr_fine_relief": 0.467
+   },
+   "game_today": {
+    "relief_p5_p95_m": 74.8,
+    "pct_over_30deg": 0.39,
+    "pct_over_45deg": 0.01,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.51,
+    "height_diff_rms_m": 6.5,
+    "corr_fine_relief": 0.048
+   }
+  }
+ },
+ "crater_lake": {
+  "family_told": "volcanic_highlands",
+  "30": {
+   "lidar": {
+    "relief_p5_p95_m": 503.6,
+    "pct_over_30deg": 15.85,
+    "pct_over_45deg": 4.25,
+    "pct_over_60deg": 0.84,
+    "rms_under_8_cells_m": 37.485,
+    "height_diff_rms_m": 0.0,
+    "mean_minus_lidar_m": 0.0
+   },
+   "copernicus_30m": {
+    "relief_p5_p95_m": 500.5,
+    "pct_over_30deg": 14.26,
+    "pct_over_45deg": 4.05,
+    "pct_over_60deg": 0.52,
+    "rms_under_8_cells_m": 36.579,
+    "height_diff_rms_m": 9.4,
+    "mean_minus_lidar_m": 1.6
+   },
+   "v5_30m_model_from_240m": {
+    "relief_p5_p95_m": 498.1,
+    "pct_over_30deg": 11.82,
+    "pct_over_45deg": 3.04,
+    "pct_over_60deg": 0.22,
+    "rms_under_8_cells_m": 32.617,
+    "height_diff_rms_m": 15.0,
+    "mean_minus_lidar_m": -0.6
+   },
+   "game_today": {
+    "relief_p5_p95_m": 499.8,
+    "pct_over_30deg": 12.93,
+    "pct_over_45deg": 2.7,
+    "pct_over_60deg": 0.15,
+    "rms_under_8_cells_m": 32.732,
+    "height_diff_rms_m": 15.2,
+    "mean_minus_lidar_m": -0.4
+   }
+  },
+  "7.5": {
+   "real": {
+    "relief_p5_p95_m": 503.8,
+    "pct_over_30deg": 16.79,
+    "pct_over_45deg": 4.45,
+    "pct_over_60deg": 1.63,
+    "rms_under_8_cells_m": 8.267
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 497.7,
+    "pct_over_30deg": 12.45,
+    "pct_over_45deg": 3.68,
+    "pct_over_60deg": 0.87,
+    "rms_under_8_cells_m": 5.585,
+    "height_diff_rms_m": 15.5,
+    "corr_fine_relief": 0.266
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 500.9,
+    "pct_over_30deg": 15.81,
+    "pct_over_45deg": 4.52,
+    "pct_over_60deg": 1.07,
+    "rms_under_8_cells_m": 7.203,
+    "height_diff_rms_m": 10.0,
+    "corr_fine_relief": 0.636
+   },
+   "game_today": {
+    "relief_p5_p95_m": 499.9,
+    "pct_over_30deg": 13.86,
+    "pct_over_45deg": 4.03,
+    "pct_over_60deg": 0.6,
+    "rms_under_8_cells_m": 5.767,
+    "height_diff_rms_m": 15.6,
+    "corr_fine_relief": 0.284
+   }
+  },
+  "1.875": {
+   "real": {
+    "relief_p5_p95_m": 535.4,
+    "pct_over_30deg": 25.93,
+    "pct_over_45deg": 6.0,
+    "pct_over_60deg": 3.02,
+    "rms_under_8_cells_m": 3.395
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 526.4,
+    "pct_over_30deg": 23.05,
+    "pct_over_45deg": 10.07,
+    "pct_over_60deg": 2.62,
+    "rms_under_8_cells_m": 2.487,
+    "height_diff_rms_m": 18.5,
+    "corr_fine_relief": 0.022
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 531.9,
+    "pct_over_30deg": 23.8,
+    "pct_over_45deg": 8.49,
+    "pct_over_60deg": 2.33,
+    "rms_under_8_cells_m": 2.38,
+    "height_diff_rms_m": 15.2,
+    "corr_fine_relief": 0.041
+   },
+   "game_today": {
+    "relief_p5_p95_m": 530.4,
+    "pct_over_30deg": 25.01,
+    "pct_over_45deg": 10.31,
+    "pct_over_60deg": 2.08,
+    "rms_under_8_cells_m": 2.121,
+    "height_diff_rms_m": 19.8,
+    "corr_fine_relief": -0.016
+   }
+  }
+ },
+ "dead_horse_point": {
+  "family_told": "canyon",
+  "30": {
+   "lidar": {
+    "relief_p5_p95_m": 498.3,
+    "pct_over_30deg": 31.77,
+    "pct_over_45deg": 7.78,
+    "pct_over_60deg": 2.11,
+    "rms_under_8_cells_m": 47.788,
+    "height_diff_rms_m": 0.0,
+    "mean_minus_lidar_m": 0.0
+   },
+   "copernicus_30m": {
+    "relief_p5_p95_m": 490.2,
+    "pct_over_30deg": 28.93,
+    "pct_over_45deg": 6.03,
+    "pct_over_60deg": 1.25,
+    "rms_under_8_cells_m": 45.85,
+    "height_diff_rms_m": 11.0,
+    "mean_minus_lidar_m": -1.9
+   },
+   "v5_30m_model_from_240m": {
+    "relief_p5_p95_m": 446.8,
+    "pct_over_30deg": 15.24,
+    "pct_over_45deg": 2.16,
+    "pct_over_60deg": 0.25,
+    "rms_under_8_cells_m": 37.76,
+    "height_diff_rms_m": 24.5,
+    "mean_minus_lidar_m": -1.8
+   },
+   "game_today": {
+    "relief_p5_p95_m": 457.5,
+    "pct_over_30deg": 17.97,
+    "pct_over_45deg": 2.69,
+    "pct_over_60deg": 0.31,
+    "rms_under_8_cells_m": 37.123,
+    "height_diff_rms_m": 26.4,
+    "mean_minus_lidar_m": -1.4
+   }
+  },
+  "7.5": {
+   "real": {
+    "relief_p5_p95_m": 500.0,
+    "pct_over_30deg": 33.21,
+    "pct_over_45deg": 10.92,
+    "pct_over_60deg": 3.87,
+    "rms_under_8_cells_m": 14.42
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 444.6,
+    "pct_over_30deg": 17.44,
+    "pct_over_45deg": 3.49,
+    "pct_over_60deg": 0.69,
+    "rms_under_8_cells_m": 7.485,
+    "height_diff_rms_m": 25.1,
+    "corr_fine_relief": 0.42
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 484.5,
+    "pct_over_30deg": 33.03,
+    "pct_over_45deg": 9.86,
+    "pct_over_60deg": 3.25,
+    "rms_under_8_cells_m": 14.054,
+    "height_diff_rms_m": 14.9,
+    "corr_fine_relief": 0.732
+   },
+   "game_today": {
+    "relief_p5_p95_m": 458.9,
+    "pct_over_30deg": 24.34,
+    "pct_over_45deg": 4.0,
+    "pct_over_60deg": 0.84,
+    "rms_under_8_cells_m": 8.676,
+    "height_diff_rms_m": 27.2,
+    "corr_fine_relief": 0.269
+   }
+  },
+  "1.875": {
+   "real": {
+    "relief_p5_p95_m": 354.9,
+    "pct_over_30deg": 32.02,
+    "pct_over_45deg": 11.35,
+    "pct_over_60deg": 5.36,
+    "rms_under_8_cells_m": 5.186
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 368.1,
+    "pct_over_30deg": 18.36,
+    "pct_over_45deg": 5.44,
+    "pct_over_60deg": 1.52,
+    "rms_under_8_cells_m": 1.835,
+    "height_diff_rms_m": 23.2,
+    "corr_fine_relief": 0.102
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 365.2,
+    "pct_over_30deg": 30.9,
+    "pct_over_45deg": 10.12,
+    "pct_over_60deg": 3.36,
+    "rms_under_8_cells_m": 3.533,
+    "height_diff_rms_m": 13.7,
+    "corr_fine_relief": 0.224
+   },
+   "game_today": {
+    "relief_p5_p95_m": 370.9,
+    "pct_over_30deg": 25.11,
+    "pct_over_45deg": 4.17,
+    "pct_over_60deg": 1.1,
+    "rms_under_8_cells_m": 2.012,
+    "height_diff_rms_m": 27.4,
+    "corr_fine_relief": 0.004
+   }
+  }
+ },
+ "death_valley": {
+  "family_told": "basin_and_range",
+  "30": {
+   "lidar": {
+    "relief_p5_p95_m": 106.6,
+    "pct_over_30deg": 0.0,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.912,
+    "height_diff_rms_m": 0.0,
+    "mean_minus_lidar_m": 0.0
+   },
+   "copernicus_30m": {
+    "relief_p5_p95_m": 106.5,
+    "pct_over_30deg": 0.0,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.916,
+    "height_diff_rms_m": 0.2,
+    "mean_minus_lidar_m": -2.0
+   },
+   "v5_30m_model_from_240m": {
+    "relief_p5_p95_m": 106.1,
+    "pct_over_30deg": 0.0,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.947,
+    "height_diff_rms_m": 1.5,
+    "mean_minus_lidar_m": -1.9
+   },
+   "game_today": {
+    "relief_p5_p95_m": 97.2,
+    "pct_over_30deg": 0.0,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 1.959,
+    "height_diff_rms_m": 11.4,
+    "mean_minus_lidar_m": 41.7
+   }
+  },
+  "7.5": {
+   "real": {
+    "relief_p5_p95_m": 106.7,
+    "pct_over_30deg": 0.02,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.504
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 106.1,
+    "pct_over_30deg": 0.06,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.516,
+    "height_diff_rms_m": 1.5,
+    "corr_fine_relief": 0.142
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 106.5,
+    "pct_over_30deg": 0.0,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.459,
+    "height_diff_rms_m": 0.3,
+    "corr_fine_relief": 0.886
+   },
+   "game_today": {
+    "relief_p5_p95_m": 97.3,
+    "pct_over_30deg": 0.02,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 1.022,
+    "height_diff_rms_m": 11.4,
+    "corr_fine_relief": 0.07
+   }
+  },
+  "1.875": {
+   "real": {
+    "relief_p5_p95_m": 52.1,
+    "pct_over_30deg": 0.03,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.172
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 52.0,
+    "pct_over_30deg": 0.0,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.162,
+    "height_diff_rms_m": 0.6,
+    "corr_fine_relief": -0.004
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 52.1,
+    "pct_over_30deg": 0.0,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.115,
+    "height_diff_rms_m": 0.2,
+    "corr_fine_relief": 0.279
+   },
+   "game_today": {
+    "relief_p5_p95_m": 45.6,
+    "pct_over_30deg": 0.01,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 0.198,
+    "height_diff_rms_m": 7.4,
+    "corr_fine_relief": 0.006
+   }
+  }
+ },
+ "devils_postpile": {
+  "family_told": "glacial",
+  "30": {
+   "lidar": {
+    "relief_p5_p95_m": 604.9,
+    "pct_over_30deg": 11.49,
+    "pct_over_45deg": 0.44,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 24.773,
+    "height_diff_rms_m": 0.0,
+    "mean_minus_lidar_m": 0.0
+   },
+   "copernicus_30m": {
+    "relief_p5_p95_m": 604.0,
+    "pct_over_30deg": 9.85,
+    "pct_over_45deg": 0.29,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 24.084,
+    "height_diff_rms_m": 3.8,
+    "mean_minus_lidar_m": 1.7
+   },
+   "v5_30m_model_from_240m": {
+    "relief_p5_p95_m": 595.5,
+    "pct_over_30deg": 5.07,
+    "pct_over_45deg": 0.22,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 20.449,
+    "height_diff_rms_m": 14.0,
+    "mean_minus_lidar_m": 4.3
+   },
+   "game_today": {
+    "relief_p5_p95_m": 598.1,
+    "pct_over_30deg": 4.29,
+    "pct_over_45deg": 0.02,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 20.389,
+    "height_diff_rms_m": 14.2,
+    "mean_minus_lidar_m": 4.3
+   }
+  },
+  "7.5": {
+   "real": {
+    "relief_p5_p95_m": 605.0,
+    "pct_over_30deg": 15.76,
+    "pct_over_45deg": 1.36,
+    "pct_over_60deg": 0.09,
+    "rms_under_8_cells_m": 6.318
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 596.0,
+    "pct_over_30deg": 6.85,
+    "pct_over_45deg": 0.45,
+    "pct_over_60deg": 0.04,
+    "rms_under_8_cells_m": 4.405,
+    "height_diff_rms_m": 14.3,
+    "corr_fine_relief": 0.332
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 604.1,
+    "pct_over_30deg": 13.96,
+    "pct_over_45deg": 1.09,
+    "pct_over_60deg": 0.06,
+    "rms_under_8_cells_m": 6.198,
+    "height_diff_rms_m": 4.5,
+    "corr_fine_relief": 0.882
+   },
+   "game_today": {
+    "relief_p5_p95_m": 597.3,
+    "pct_over_30deg": 6.43,
+    "pct_over_45deg": 0.27,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 4.285,
+    "height_diff_rms_m": 14.4,
+    "corr_fine_relief": 0.312
+   }
+  },
+  "1.875": {
+   "real": {
+    "relief_p5_p95_m": 358.8,
+    "pct_over_30deg": 10.36,
+    "pct_over_45deg": 0.86,
+    "pct_over_60deg": 0.22,
+    "rms_under_8_cells_m": 1.173
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 342.6,
+    "pct_over_30deg": 3.81,
+    "pct_over_45deg": 0.19,
+    "pct_over_60deg": 0.01,
+    "rms_under_8_cells_m": 0.74,
+    "height_diff_rms_m": 10.9,
+    "corr_fine_relief": 0.025
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 355.4,
+    "pct_over_30deg": 8.39,
+    "pct_over_45deg": 0.58,
+    "pct_over_60deg": 0.11,
+    "rms_under_8_cells_m": 0.888,
+    "height_diff_rms_m": 4.8,
+    "corr_fine_relief": 0.251
+   },
+   "game_today": {
+    "relief_p5_p95_m": 339.7,
+    "pct_over_30deg": 5.27,
+    "pct_over_45deg": 0.45,
+    "pct_over_60deg": 0.02,
+    "rms_under_8_cells_m": 0.802,
+    "height_diff_rms_m": 12.8,
+    "corr_fine_relief": 0.027
+   }
+  }
+ },
+ "great_sand_dunes": {
+  "family_told": "basin_and_range",
+  "30": {
+   "lidar": {
+    "relief_p5_p95_m": 544.8,
+    "pct_over_30deg": 14.22,
+    "pct_over_45deg": 0.72,
+    "pct_over_60deg": 0.01,
+    "rms_under_8_cells_m": 17.568,
+    "height_diff_rms_m": 0.0,
+    "mean_minus_lidar_m": 0.0
+   },
+   "copernicus_30m": {
+    "relief_p5_p95_m": 544.2,
+    "pct_over_30deg": 13.23,
+    "pct_over_45deg": 0.43,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 17.197,
+    "height_diff_rms_m": 1.9,
+    "mean_minus_lidar_m": -2.3
+   },
+   "v5_30m_model_from_240m": {
+    "relief_p5_p95_m": 528.3,
+    "pct_over_30deg": 4.58,
+    "pct_over_45deg": 0.09,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 10.477,
+    "height_diff_rms_m": 14.2,
+    "mean_minus_lidar_m": -4.6
+   },
+   "game_today": {
+    "relief_p5_p95_m": 526.6,
+    "pct_over_30deg": 4.05,
+    "pct_over_45deg": 0.04,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 11.363,
+    "height_diff_rms_m": 13.7,
+    "mean_minus_lidar_m": -4.7
+   }
+  },
+  "7.5": {
+   "real": {
+    "relief_p5_p95_m": 545.4,
+    "pct_over_30deg": 16.43,
+    "pct_over_45deg": 1.14,
+    "pct_over_60deg": 0.31,
+    "rms_under_8_cells_m": 5.812
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 528.6,
+    "pct_over_30deg": 7.56,
+    "pct_over_45deg": 0.45,
+    "pct_over_60deg": 0.05,
+    "rms_under_8_cells_m": 3.638,
+    "height_diff_rms_m": 14.0,
+    "corr_fine_relief": 0.241
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 544.0,
+    "pct_over_30deg": 16.04,
+    "pct_over_45deg": 1.15,
+    "pct_over_60deg": 0.2,
+    "rms_under_8_cells_m": 5.625,
+    "height_diff_rms_m": 2.4,
+    "corr_fine_relief": 0.937
+   },
+   "game_today": {
+    "relief_p5_p95_m": 526.7,
+    "pct_over_30deg": 5.75,
+    "pct_over_45deg": 0.26,
+    "pct_over_60deg": 0.01,
+    "rms_under_8_cells_m": 3.264,
+    "height_diff_rms_m": 13.9,
+    "corr_fine_relief": 0.275
+   }
+  },
+  "1.875": {
+   "real": {
+    "relief_p5_p95_m": 238.3,
+    "pct_over_30deg": 5.04,
+    "pct_over_45deg": 0.44,
+    "pct_over_60deg": 0.2,
+    "rms_under_8_cells_m": 0.971
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 231.8,
+    "pct_over_30deg": 2.24,
+    "pct_over_45deg": 0.23,
+    "pct_over_60deg": 0.01,
+    "rms_under_8_cells_m": 0.555,
+    "height_diff_rms_m": 8.9,
+    "corr_fine_relief": 0.063
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 237.2,
+    "pct_over_30deg": 4.94,
+    "pct_over_45deg": 0.61,
+    "pct_over_60deg": 0.18,
+    "rms_under_8_cells_m": 0.768,
+    "height_diff_rms_m": 1.5,
+    "corr_fine_relief": 0.508
+   },
+   "game_today": {
+    "relief_p5_p95_m": 230.4,
+    "pct_over_30deg": 2.53,
+    "pct_over_45deg": 0.12,
+    "pct_over_60deg": 0.02,
+    "rms_under_8_cells_m": 0.492,
+    "height_diff_rms_m": 7.2,
+    "corr_fine_relief": 0.041
+   }
+  }
+ },
+ "yosemite": {
+  "family_told": "glacial",
+  "30": {
+   "lidar": {
+    "relief_p5_p95_m": 1051.8,
+    "pct_over_30deg": 20.97,
+    "pct_over_45deg": 7.34,
+    "pct_over_60deg": 2.87,
+    "rms_under_8_cells_m": 47.715,
+    "height_diff_rms_m": 0.0,
+    "mean_minus_lidar_m": 0.0
+   },
+   "copernicus_30m": {
+    "relief_p5_p95_m": 1051.9,
+    "pct_over_30deg": 20.06,
+    "pct_over_45deg": 6.57,
+    "pct_over_60deg": 2.33,
+    "rms_under_8_cells_m": 44.503,
+    "height_diff_rms_m": 13.2,
+    "mean_minus_lidar_m": 0.4
+   },
+   "v5_30m_model_from_240m": {
+    "relief_p5_p95_m": 1026.6,
+    "pct_over_30deg": 17.41,
+    "pct_over_45deg": 4.53,
+    "pct_over_60deg": 1.44,
+    "rms_under_8_cells_m": 37.266,
+    "height_diff_rms_m": 26.3,
+    "mean_minus_lidar_m": -2.9
+   },
+   "game_today": {
+    "relief_p5_p95_m": 1029.6,
+    "pct_over_30deg": 15.34,
+    "pct_over_45deg": 5.02,
+    "pct_over_60deg": 1.23,
+    "rms_under_8_cells_m": 38.028,
+    "height_diff_rms_m": 25.8,
+    "mean_minus_lidar_m": -2.8
+   }
+  },
+  "7.5": {
+   "real": {
+    "relief_p5_p95_m": 1051.8,
+    "pct_over_30deg": 21.94,
+    "pct_over_45deg": 7.1,
+    "pct_over_60deg": 3.29,
+    "rms_under_8_cells_m": 11.619
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 1029.7,
+    "pct_over_30deg": 18.51,
+    "pct_over_45deg": 4.71,
+    "pct_over_60deg": 1.74,
+    "rms_under_8_cells_m": 8.773,
+    "height_diff_rms_m": 26.6,
+    "corr_fine_relief": 0.325
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 1049.6,
+    "pct_over_30deg": 21.79,
+    "pct_over_45deg": 6.29,
+    "pct_over_60deg": 2.67,
+    "rms_under_8_cells_m": 12.133,
+    "height_diff_rms_m": 13.4,
+    "corr_fine_relief": 0.733
+   },
+   "game_today": {
+    "relief_p5_p95_m": 1029.8,
+    "pct_over_30deg": 16.4,
+    "pct_over_45deg": 5.0,
+    "pct_over_60deg": 1.59,
+    "rms_under_8_cells_m": 7.463,
+    "height_diff_rms_m": 26.2,
+    "corr_fine_relief": 0.334
+   }
+  },
+  "1.875": {
+   "real": {
+    "relief_p5_p95_m": 603.8,
+    "pct_over_30deg": 17.3,
+    "pct_over_45deg": 2.97,
+    "pct_over_60deg": 0.82,
+    "rms_under_8_cells_m": 1.226
+   },
+   "v5_from_real_240m": {
+    "relief_p5_p95_m": 589.0,
+    "pct_over_30deg": 17.0,
+    "pct_over_45deg": 1.78,
+    "pct_over_60deg": 0.41,
+    "rms_under_8_cells_m": 1.243,
+    "height_diff_rms_m": 12.4,
+    "corr_fine_relief": 0.068
+   },
+   "v5_on_copernicus_30m": {
+    "relief_p5_p95_m": 603.9,
+    "pct_over_30deg": 19.14,
+    "pct_over_45deg": 2.19,
+    "pct_over_60deg": 0.41,
+    "rms_under_8_cells_m": 1.275,
+    "height_diff_rms_m": 5.7,
+    "corr_fine_relief": 0.218
+   },
+   "game_today": {
+    "relief_p5_p95_m": 600.7,
+    "pct_over_30deg": 15.58,
+    "pct_over_45deg": 1.49,
+    "pct_over_60deg": 0.19,
+    "rms_under_8_cells_m": 0.895,
+    "height_diff_rms_m": 12.7,
+    "corr_fine_relief": 0.012
+   }
+  }
+ }
+}

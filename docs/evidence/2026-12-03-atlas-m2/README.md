@@ -219,3 +219,26 @@ What I see (all seven 1.875 m sheets not yet looked at; these are from Dead Hors
 - v5 draws straight parallel streaks on the left slope at Dead Horse Point at 1.875 m that are not in lidar.
 - At Devils Postpile both sets draw ridges across a valley floor that is flat in lidar. The place is forest, and Copernicus is a surface model, so the 30 m input likely carries the canopy. Real 30 m input must be bare ground, which Copernicus is not under trees.
 - The two sets differ from each other less than either differs from lidar.
+
+## The stack as designed, with the v5 exports: real 240 m ground in, the 30 m model draws 30 m (3 Dec, 12:05)
+
+Made by `python stage_f/atlas_pilgrim.py chain240`. The owner's recollection, checked: the world's real data is 240 m only (`skeleton240/index.json`: Earth from `cop240_global.tif`, Mars from a 200 m map; Venus, Pluto and the Moon from the 240 m model), and the 30 m model draws 30 m from it. Here the 240 m ground is read from that same source file at the seven windows and run through this repository's v5 exports (30 m, 7.5 m, walking). Sheets `chain240_<place>_<level>.jpg`: lidar, v5 from 240 m, v5's finer models on Copernicus 30 m, the game today. Numbers in `chain240.json`.
+
+At 30 m on the same 3.84 km, height difference from lidar (RMS, means removed) and ground over 30 degrees:
+
+| place | over 30 deg: lidar / Copernicus 30 m / v5 30 m model from 240 m / game today (%) | height difference from lidar: Copernicus / v5 from 240 m / game (m) |
+|---|---|---|
+| arches | 0.32 / 0.19 / 0.0 / 0.0 | 0.8 / 4.5 / 4.6 |
+| crater_lake | 15.85 / 14.26 / 11.82 / 12.93 | 9.4 / 15.0 / 15.2 |
+| dead_horse_point | 31.77 / 28.93 / 15.24 / 17.97 | 11.0 / 24.5 / 26.4 |
+| death_valley | 0.0 / 0.0 / 0.0 / 0.0 | 0.2 / 1.5 / 11.4 |
+| devils_postpile | 11.49 / 9.85 / 5.07 / 4.29 | 3.8 / 14.0 / 14.2 |
+| great_sand_dunes | 14.22 / 13.23 / 4.58 / 4.05 | 1.9 / 14.2 / 13.7 |
+| yosemite | 20.97 / 20.06 / 17.41 / 15.34 | 13.2 / 26.3 / 25.8 |
+
+What I see (the three 7.5 m sheets of Dead Horse Point, Great Sand Dunes and Yosemite; the other eleven not yet looked at):
+
+- From 240 m the 30 m model does not recover what 240 m cannot hold. At Dead Horse Point the mesas, the narrow neck and the side canyons are replaced by broad rounded slopes; at the dunes the sharp fan of ridges becomes soft lobes; at Yosemite the cliff line is in a different place and shape.
+- The v5 chain from 240 m is cleaner than the game today (less grain), and shows bands that follow the contours at the lower right of Dead Horse Point.
+- With Copernicus 30 m as the parent the same finer models draw the real place closely.
+- Limits: the 240 m ground is my bilinear reading of the source file, not the baked store's own tiles; one landform name per place; seed 42.
