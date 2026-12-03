@@ -1192,17 +1192,21 @@ class InfiniteTerrainStreamer:
         if hit is not None:
             return hit
         self._ensure_lv_walk()
-        p2_amt_max = float(self._lv_walk_ane.meta.get("cascade_pass2_amount", 0.5))
+        p2_meta = self._lv_walk_ane.meta.get("cascade_pass2_amount", None)
+        p2_amt_max = 0.5 if p2_meta is None else float(p2_meta)
         ox2 = tx * (STRIDE // 4) - 16
         oy2 = ty * (STRIDE // 4) - 16
         c2 = self.sample_walk2_patch(ox2, oy2, 96, 96)
-        # Slope-gated walkable 0.469m roughness: keeps flat sandy mesa tops silky smooth while sharpening rock cliffs!
-        gy2, gx2 = np.gradient(c2[16:80, 16:80].astype(np.float64), 1.875)
-        p90_sl = float(np.percentile(np.degrees(np.arctan(np.hypot(gx2, gy2))), 90))
-        amt_eff = p2_amt_max * float(np.clip((p90_sl - 10.0) / 22.0, 0.0, 1.0))
         if self.as_trained_inputs:
-            amt_eff = p2_amt_max  # the recipe's fixed cascade_pass2_amount, with no slope gate
-        h05 = self._run_walk_tile(c2, tx, ty, dx_m=0.46875, amount=(amt_eff if amt_eff > 0.02 else None), seed_salt=468)
+            # Honor each model's exact meta: v5 sets cascade_pass2_amount=0.5, v2 omits it (amount_told=False).
+            amt_arg = None if p2_meta is None else float(p2_meta)
+        else:
+            # Slope-gated walkable 0.469m roughness: keeps flat sandy mesa tops silky smooth while sharpening rock cliffs!
+            gy2, gx2 = np.gradient(c2[16:80, 16:80].astype(np.float64), 1.875)
+            p90_sl = float(np.percentile(np.degrees(np.arctan(np.hypot(gx2, gy2))), 90))
+            amt_eff = p2_amt_max * float(np.clip((p90_sl - 10.0) / 22.0, 0.0, 1.0))
+            amt_arg = amt_eff if amt_eff > 0.02 else None
+        h05 = self._run_walk_tile(c2, tx, ty, dx_m=0.46875, amount=amt_arg, seed_salt=468)
         self.stats["ane_walk05_ms"].append(self._lv_walk_ane.last_ms)
         self.cache_walk05.put(key, h05)
         return h05
