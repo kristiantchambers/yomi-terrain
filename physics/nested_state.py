@@ -1,21 +1,14 @@
 #!/usr/bin/env python3
-"""Multi-Scale Nested Physical State Refinement (`physics/nested_state.py`).
+"""Refinement of the world's ground state around a pin, level by level, as found at the handover of 2 Dec 2026.
 
-Implements `02_replacements.md` Section 1 & Section 2:
-  - Refines the world's physical state `(h_bed, h_deb, h_blk, area)` along the cascade's own lattice
-    (`240 -> 30 -> 7.5 -> 1.875 m`) around any world pin, starting from the real `yomi_prime` world!
-  - Fixed Dirichlet elevations on nest borders + parent boundary drainage area injection (`inflow_area`)
-    where parent rivers cross the nest perimeter.
-  - ONE physical stratigraphic column (`StratUnitSpec` in `log10 K`, `is_cliff`, `w0`, thickness-scaled
-    `joint_spacing_m`) re-evaluated at the current bedrock surface on every step.
-  - Zero per-panel sine joints, zero synthetic `x_tr` trenches, zero `ane_*_fin` high-pass textures.
-
-Usage:
-    /Users/krisalberic/Code/Pilgrim/build/td-venv/bin/python -u physics/nested_state.py --prove-2a
+`refine_canyon_nested` takes the 30 m world, runs the trained nets down to 7.5, 1.875 and 0.47 m and runs the native
+cliff solver after the first two. Its edges are held at the parent's heights and parent drainage area enters across
+them. Its unit column was deleted at step 1.1 of docs/atlas_contract.md: the caller now passes the units. Its
+solver constants, its own dip and fold (which are not the world's) and its `beds` callback are as found and untested;
+steps 1.2 to 1.5 of the contract decide what stays.
 """
 from __future__ import annotations
 
-import argparse
 import math
 import sys
 import time
@@ -23,7 +16,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 from scipy import ndimage
 
 REPO = Path(__file__).resolve().parents[1]
@@ -92,32 +84,6 @@ def _outer_blend_mask(H: int, W: int, frac: float = 0.10, border_px: int = 0) ->
     return t * t * (3.0 - 2.0 * t)
 
 
-def utah_pin_column(z_rim_m: float = 2260.0) -> list[PH.StratUnitSpec]:
-    """Colorado Plateau stratigraphic column anchored to actual tabular mesa rim `z_rim_m` (`yomi_prime` Utah plateau).
-
-    Calibrated to Ward, Berlin & Anderson (2011), BlockLab (2019), and Roering et al. (1999) (`03_recovered_scouts.md` §3):
-      - Massive sheer WingateCap (`108 m` thick, `log10 K = -7.10`, NO slope limit) keeps tabular plateau dead-flat (`<10 deg`).
-      - Soft Chinle & Moenkopi shales (`25-33 deg` sculpted talus slopes) broken by crisp, resistant sandstone ledge ribs
-        (`BlackLedge`, `MossBack`, `Shinarump`) poking horizontally out of the talus apron!
-      - Wide resistant `WhiteRim` (`65 m`) & `CedarMesa` (`280 m`) lower sandstone benches arrest valley incision into
-        broad flat inner canyon shelves matching Dead Horse Point / Island in the Sky (`<10 deg ~ 28-37%`, `40-60 ~ 11-15%`).
-    """
-    r = float(z_rim_m)
-    return [
-        PH.StratUnitSpec("CedarMesa",  r - 1250.0, r - 545.0, log10_k=-7.20, is_cliff=True,  w0_m_yr=0.000001, joint_spacing_m=64.0,  parting_m=2.2, boulder_frac=0.58),
-        PH.StratUnitSpec("OrganRock",  r - 545.0,  r - 415.0, log10_k=-4.95, is_cliff=False, w0_m_yr=0.0060,   joint_spacing_m=2.0,   parting_m=0.3, boulder_frac=0.10),
-        PH.StratUnitSpec("WhiteRim",   r - 415.0,  r - 350.0, log10_k=-7.15, is_cliff=True,  w0_m_yr=0.000001, joint_spacing_m=56.0,  parting_m=2.0, boulder_frac=0.60),
-        PH.StratUnitSpec("Moenkopi",   r - 350.0,  r - 310.0, log10_k=-4.95, is_cliff=False, w0_m_yr=0.0060,   joint_spacing_m=2.0,   parting_m=0.3, boulder_frac=0.10),
-        PH.StratUnitSpec("Shinarump",  r - 310.0,  r - 296.0, log10_k=-6.60, is_cliff=True,  w0_m_yr=0.000008, joint_spacing_m=18.0,  parting_m=1.0, boulder_frac=0.48),
-        PH.StratUnitSpec("ChinleLo",   r - 296.0,  r - 244.0, log10_k=-4.95, is_cliff=False, w0_m_yr=0.0060,   joint_spacing_m=2.0,   parting_m=0.3, boulder_frac=0.10),
-        PH.StratUnitSpec("MossBack",   r - 244.0,  r - 226.0, log10_k=-6.72, is_cliff=True,  w0_m_yr=0.000005, joint_spacing_m=22.0,  parting_m=1.2, boulder_frac=0.52),
-        PH.StratUnitSpec("ChinleMid",  r - 226.0,  r - 178.0, log10_k=-4.95, is_cliff=False, w0_m_yr=0.0060,   joint_spacing_m=2.0,   parting_m=0.3, boulder_frac=0.10),
-        PH.StratUnitSpec("BlackLedge", r - 178.0,  r - 166.0, log10_k=-6.52, is_cliff=True,  w0_m_yr=0.000010, joint_spacing_m=16.0,  parting_m=0.9, boulder_frac=0.45),
-        PH.StratUnitSpec("ChinleHi",   r - 166.0,  r - 108.0, log10_k=-4.95, is_cliff=False, w0_m_yr=0.0060,   joint_spacing_m=2.0,   parting_m=0.3, boulder_frac=0.10),
-        PH.StratUnitSpec("WingateCap", r - 108.0,  r + 600.0, log10_k=-7.10, is_cliff=True,  w0_m_yr=0.000001, joint_spacing_m=78.0,  parting_m=3.2, boulder_frac=0.62),
-    ]
-
-
 def make_strat_beds_fn(
     units: list[PH.StratUnitSpec],
     dip_x: float = 0.004,
@@ -126,10 +92,10 @@ def make_strat_beds_fn(
     fold_wl_m: float = 6400.0,
     fold_az_rad: float = 0.38,
 ):
-    """Return a `beds(h_tile, ox_m, oy_m, dx_m)` callback matching `lv75` / `lv_walk`'s cliff-band training contract.
+    """Return a `beds(h_tile, ox_m, oy_m, dx_m)` callback built from the cliff units of `units`.
 
-    Evaluates the EXACT same physical stratigraphic column (`is_cliff` units with structural dip & fold) so the
-    unchanged Core ML ANE weights receive true cliff elevation bands instead of synthetic sine stripes.
+    As found at the handover. It is not the statistic the nets were trained on (the share of ground steeper than
+    50 degrees in each 15 m elevation bin). Step 1.2 of docs/atlas_contract.md checks it and decides.
     """
     ca, sa = math.cos(fold_az_rad), math.sin(fold_az_rad)
     k_fold = (2.0 * math.pi / max(fold_wl_m, 100.0)) if fold_amp_m != 0.0 else 0.0
@@ -162,17 +128,15 @@ def refine_canyon_nested(
     uw,
     cx: float,
     cy: float,
-    units: list[PH.StratUnitSpec] | None = None,
+    units: list[PH.StratUnitSpec],
     seed: int = 42,
     cam_near_xy: tuple[float, float] | None = None,
 ) -> dict[float, NestedLevelState]:
-    """FULL TOP-DOWN STACK (`960 -> 240 -> 30 -> 7.5 -> 1.875 -> 0.469 m`) around a `yomi_prime` canyon pin!
+    """Refine the ground around (cx, cy) from the 30 m world down to 7.5, 1.875 and 0.47 m.
 
-    Follows `02_replacements.md` Section 1 verbatim:
-      - Parent `30 m` comes from `960 m -> G2 240 m -> lv30 30 m`.
-      - `7.5 m` comes from `lv75_v5_pure_s1_dyn` (full signal, real stratigraphic `beds`) -> `yomi_cliff_bench` evolution.
-      - `1.875 m` comes from `lv_walk_v5_s1_dyn` Pass 1 (full signal fed physically refined `7.5 m`!) -> short `yomi_cliff_bench` restore pass.
-      - `0.46875 m` comes from `lv_walk_v5_s1_dyn` Pass 2 (full signal fed physically refined `1.875 m`!) for foreground micro-detail!
+    Each finer level comes from the trained net for that step, fed the level above. The native cliff solver runs
+    after the 7.5 m and 1.875 m nets with `units` as its rock column. The comments below are the previous agent's
+    and describe intent, not tested behaviour.
     """
     N30 = 512
     H30_init, ox30, oy30 = uw.query_centered(30.0, cx, cy, N30, N30)
@@ -188,21 +152,16 @@ def refine_canyon_nested(
     m_30 = N75 // 4  # 192 cells @ 30 m
     H30_sub = H30_init[r0_30 : r0_30 + m_30, c0_30 : c0_30 + m_30].copy()
 
-    if units is None:
-        # Anchor WingateCap cleanly to the tabular plateau rim elevation (p72 of the 30 m plateau-canyon window!)
-        z_rim = float(np.percentile(H30_sub, 72))
-        units = utah_pin_column(z_rim_m=z_rim)
-        print(f"  [Utah Stratigraphy] Anchored WingateCap base={z_rim-108:.0f}m (rim={z_rim:.0f}m, MossBack={z_rim-244:.0f}..{z_rim-226:.0f}m, WhiteRim={z_rim-415:.0f}..{z_rim-350:.0f}m, CedarMesa<{z_rim-545:.0f}m)", flush=True)
-
+    # Solver constants as found at the handover. None has been checked against a source.
     common_kw = dict(
         m_area=0.50,
-        g_dep=0.82,             # Keep debris aprons thin enough to expose BlackLedge/MossBack/Shinarump sandstone ribs!
-        k_sed_mult=4.4,         # Carve crisp fine rills through debris skirt & strip loose scree off horizontal ribs!
+        g_dep=0.82,
+        k_sed_mult=4.4,
         h_star_m=0.65,
-        w_boulder_rate=6.5e-4,  # Ward 2011 balance: thin 2-8 m boulder armour without burying plinth!
-        d_creep=0.0024,         # Lower Roering creep prevents over-smoothing Chinle/Moenkopi talus slopes!
-        sc_debris=0.560,        # tan(29.2 deg) authentic Colorado Plateau talus/shale apron!
-        sc_boulder=0.640,       # tan(32.6 deg) coarser fallen Wingate boulder talus!
+        w_boulder_rate=6.5e-4,
+        d_creep=0.0024,
+        sc_debris=0.560,
+        sc_boulder=0.640,
         undercut_thresh_m=1.4,
         debris_buttress_m=6.6,
         cliff_retreat_k=0.0032,
@@ -321,160 +280,3 @@ def refine_canyon_nested(
     print(f"  [Level 0.469m] ANE lv_walk Pass 2 ({time.perf_counter()-t0:.1f}s) | 1024x1024 (480m) | z=[{st05.h_total.min():.0f},{st05.h_total.max():.0f}]m", flush=True)
 
     return {30.0: st30, 7.5: st75, 1.875: st18, 0.46875: st05}
-
-
-def _hillshade_topdown(h: np.ndarray, dx: float, az: float = 315.0, alt: float = 45.0) -> np.ndarray:
-    gy, gx = np.gradient(h, dx)
-    azr, altr = math.radians(az), math.radians(alt)
-    nx, ny, nz = -gx, -gy, np.ones_like(h)
-    n = np.sqrt(nx * nx + ny * ny + nz * nz)
-    lx, ly, lz = math.sin(azr) * math.cos(altr), math.cos(azr) * math.cos(altr), math.sin(altr)
-    return np.clip((nx * lx + ny * ly + nz * lz) / n, 0.0, 1.0)
-
-
-def prove_2a_vs_deadhorse(out_dir: Path) -> None:
-    """Step 3 Proof: Nested physical 2A at PIN_UTAH vs REAL USGS 3DEP Dead Horse Point (10 m slope bands + top-down + pure clay)."""
-    from stage_f import pure_renderer as PR
-    from stage_f.unified_world import UnifiedWorld
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    # Real tabular Utah plateau rim site in `yomi_prime` (exact rim boundary: ~40% dead-flat mesa + ~60% scalloped Wingate canyon!)
-    PIN_UTAH = (104600.0, 127000.0)
-
-    # 1) Real Dead Horse Point reference (already on disk)
-    H_dhp, ox_d, oy_d = PR.load_3dep_window(PR.DEFAULT_3DEP_MOAB, 38.470, -109.740, span_m=12000.0, dx_m=10.0)
-    st_dhp = PR.slope_band_stats(H_dhp, 10.0)
-
-    # 2) FULL TOP-DOWN STACK (`960 -> 240 -> 30 -> 7.5 -> 1.875 -> 0.469 m`) on real `yomi_prime` PIN_UTAH!
-    with UnifiedWorld.from_preset("yomi_prime", size=160, seed=42, mode_30m="unified_ane", g2_mode="ane") as uw:
-        nests = refine_canyon_nested(uw, PIN_UTAH[0], PIN_UTAH[1], seed=42, cam_near_xy=(PIN_UTAH[0] - 450.0, PIN_UTAH[1] + 80.0))
-        H240, ox240, oy240 = uw.query_centered(240.0, PIN_UTAH[0], PIN_UTAH[1], 256, 256)
-        H240 = H240.astype(np.float64)
-
-    st30 = nests[30.0]
-    st75 = nests[7.5]
-    st18 = nests[1.875]
-    st05 = nests[0.46875]
-
-    st_2a = PR.slope_band_stats(st75.h_total, 7.5)
-    print(f"\n{'terrain (10 m grid)':<38} {'relief':>6} {'median':>7} {'<10':>6} {'10-25':>6} {'25-40':>6} {'40-60':>6} {'>60':>6}")
-    print(PR.format_slope_row("REAL 3DEP Dead Horse Point (10 m)", st_dhp))
-    print(PR.format_slope_row("STEP-3 NESTED 2A PIN_UTAH (7.5->10 m)", st_2a))
-
-    # 3) Top-down 10 m NW-315 hillshade comparison (3.84 km x 3.84 km exact match to Fable's real_vs_2A_10m.png!)
-    n384 = 384
-    r0d = (H_dhp.shape[0] - n384) // 2
-    c0d = (H_dhp.shape[1] - n384) // 2
-    dhp_10 = H_dhp[r0d : r0d + n384, c0d : c0d + n384]
-    h2a_10_full = ndimage.zoom(ndimage.gaussian_filter(st75.h_total, 0.5 / 0.75, mode="nearest"), 0.75, order=1, mode="nearest")
-    r0u = (h2a_10_full.shape[0] - n384) // 2
-    c0u = (h2a_10_full.shape[1] - n384) // 2
-    u2a_10 = h2a_10_full[r0u : r0u + n384, c0u : c0u + n384]
-
-    hs_d = (30 + 210 * _hillshade_topdown(dhp_10, 10.0)[::-1]).clip(0, 255).astype(np.uint8)
-    hs_u = (30 + 210 * _hillshade_topdown(u2a_10, 10.0)[::-1]).clip(0, 255).astype(np.uint8)
-    im_d = Image.fromarray(hs_d).resize((n384 * 2, n384 * 2), Image.NEAREST).convert("RGB")
-    im_u = Image.fromarray(hs_u).resize((n384 * 2, n384 * 2), Image.NEAREST).convert("RGB")
-    p_td_d = out_dir / "td_real_dhp.png"; im_d.save(p_td_d)
-    p_td_u = out_dir / "td_nested_2a.png"; im_u.save(p_td_u)
-    PR.stitch_side_by_side(
-        [
-            (f"REAL USGS 3DEP Dead Horse Point 10m (med={st_dhp['median']:.1f}, <10={st_dhp['lt10']:.0f}%, 25-40={st_dhp['b25_40']:.0f}%, 40-60={st_dhp['b40_60']:.0f}%, >60={st_dhp['gt60']:.1f}%)", p_td_d),
-            (f"NESTED PHYSICAL 2A PIN_UTAH 10m (med={st_2a['median']:.1f}, <10={st_2a['lt10']:.0f}%, 25-40={st_2a['b25_40']:.0f}%, 40-60={st_2a['b40_60']:.0f}%, >60={st_2a['gt60']:.1f}%)", p_td_u),
-        ],
-        out_dir / "step3_topdown_2A_vs_deadhorse.png",
-        "STEP 3 TOP-DOWN 10m (3.84 km) — REAL DEAD HORSE POINT vs NESTED PHYSICAL CLIFF-AND-BENCH (ZERO STAMPS)",
-    )
-
-    # 4) Pure-geometry 3D clipmap render of Nested 2A right beside existing REAL 3DEP Dead Horse Point pure clay!
-    def _down2(H: np.ndarray, dx: float, ox: float, oy: float):
-        ny, nx = H.shape
-        ny2, nx2 = ny // 2, nx // 2
-        return {"dx": dx * 2.0, "H": H[: 2 * ny2, : 2 * nx2].reshape(ny2, 2, nx2, 2).mean(axis=(1, 3)), "ox": ox, "oy": oy}
-
-    ring_levels = [
-        {"dx": 0.46875, "H": st05.h_total, "ox": st05.ox_m, "oy": st05.oy_m},
-        _down2(st05.h_total, 0.46875, st05.ox_m, st05.oy_m),
-        {"dx": 1.875, "H": st18.h_total, "ox": st18.ox_m, "oy": st18.oy_m},
-        _down2(st18.h_total, 1.875, st18.ox_m, st18.oy_m),
-        {"dx": 7.5, "H": st75.h_total, "ox": st75.ox_m, "oy": st75.oy_m},
-        _down2(st75.h_total, 7.5, st75.ox_m, st75.oy_m),
-        {"dx": 30.0, "H": st30.h_total, "ox": st30.ox_m, "oy": st30.oy_m},
-        {"dx": 240.0, "H": H240, "ox": ox240, "oy": oy240},
-    ]
-    # Render REAL 1 m USGS 3DEP Island in the Sky / Shafer Canyon (from `USGS_1M_12_x60y426_UT_WestEast_B22.tif`)
-    # through the EXACT same pure-clay clipmap renderer (1 m -> 2 m -> 4 m -> 8 m rings, ZERO bump/AO/mist!)
-    tif_1m = REPO / "build" / "test_3dep_1m" / "dead_horse_point" / "USGS_1M_12_x60y426_UT_WestEast_B22.tif"
-    ref_1m_png = out_dir / "ref_1m_3dep_island_sky_pure.png"
-    if tif_1m.exists() and not ref_1m_png.exists():
-        # Read 10 km full tile downsampled to 2 m (for far/mid) + 1.5 km native 1 m patch around overlook!
-        H_1m_near, ox_1n, oy_1n = PR.load_3dep_1m_utm(tif_1m, center_xy_frac=(0.50, 0.52), span_m=2048.0, dx_m=1.0)
-        H_1m_full, ox_1f, oy_1f = PR.load_3dep_1m_utm(tif_1m, center_xy_frac=(0.50, 0.50), span_m=9600.0, dx_m=4.0)
-        st_1m = PR.slope_band_stats(H_1m_full, 4.0)
-        print(PR.format_slope_row("REAL 1m 3DEP Shafer/IslandSky (4->10m)", st_1m))
-        rings_1m = [
-            {"dx": 1.0, "H": H_1m_near, "ox": ox_1n, "oy": oy_1n},
-            _down2(H_1m_near, 1.0, ox_1n, oy_1n),
-            {"dx": 4.0, "H": H_1m_full, "ox": ox_1f, "oy": oy_1f},
-            _down2(H_1m_full, 4.0, ox_1f, oy_1f),
-        ]
-        # Place camera above the southern canyon looking N across the sheer 1 m Wingate cliffs!
-        z_rim_1 = float(np.percentile(H_1m_full, 88))
-        z_fl_1 = float(np.percentile(H_1m_full, 15))
-        job_1m = PR.build_clipmap_job(
-            rings_1m, ref_1m_png, out_dir / "work_1m_ref",
-            cam_loc=[-400.0, -2200.0, z_rim_1 + 190.0], look_at=[100.0, 900.0, z_fl_1 + 130.0],
-            lens_mm=28.0, samples=48, sun_az_deg=295.0, sun_el_deg=26.0, sun_energy=4.2, gi_strength=0.58, exposure=-0.75,
-        )
-        dt_1m = PR.render_job_sequential(job_1m, out_dir / "work_1m_ref" / "job.json")
-        print(f"  Rendered REAL 1m 3DEP Island in the Sky in {dt_1m:.1f}s -> {ref_1m_png}", flush=True)
-
-    # Frame camera out over the lower western canyon looking ESE straight across the sheer scalloped Wingate cliffs & plateau rim!
-    z_rim_u = float(np.percentile(st75.h_total, 82))
-    z_fl_u = float(np.percentile(st75.h_total, 10))
-    # Auto-pick the deepest canyon cell on the W/NW side (`x < cx - 1000`) and aim toward the sheer rim face on the E/SE side!
-    xs75 = st75.ox_m + (np.arange(st75.h_total.shape[1]) + 0.5) * 7.5
-    ys75 = st75.oy_m + (np.arange(st75.h_total.shape[0]) + 0.5) * 7.5
-    XX75, YY75 = np.meshgrid(xs75, ys75)
-    west_cyn = (XX75 < PIN_UTAH[0] - 800.0) & (XX75 > PIN_UTAH[0] - 2400.0) & (np.abs(YY75 - PIN_UTAH[1]) < 1600.0)
-    if west_cyn.any():
-        idx_lo = int(np.argmin(np.where(west_cyn, st75.h_total, 1e9)))
-        ri_lo, ci_lo = np.unravel_index(idx_lo, st75.h_total.shape)
-        cam_x, cam_y = float(xs75[ci_lo]), float(ys75[ri_lo])
-    else:
-        cam_x, cam_y = PIN_UTAH[0] - 1800.0, PIN_UTAH[1] + 600.0
-    cam_u = [cam_x, cam_y, z_rim_u + 120.0]
-    look_u = [PIN_UTAH[0] + 600.0, PIN_UTAH[1] - 350.0, z_fl_u + 0.48 * (z_rim_u - z_fl_u)]
-    png_u = out_dir / "step3_nested_2A_pure.png"
-    job_u = PR.build_clipmap_job(
-        ring_levels, png_u, out_dir / "work_nested_2a",
-        cam_loc=cam_u, look_at=look_u, lens_mm=28.0, samples=48,
-        sun_az_deg=215.0, sun_el_deg=25.0, sun_energy=4.2, gi_strength=0.56, exposure=-0.75,
-    )
-    dt_u = PR.render_job_sequential(job_u, out_dir / "work_nested_2a" / "job.json")
-    print(f"  Rendered STEP-3 NESTED 2A in {dt_u:.1f}s -> {png_u}", flush=True)
-
-    ref_use = ref_1m_png if ref_1m_png.exists() else (REPO / "build" / "pure_baselines" / "ref_3dep_dead_horse_point_pure.png")
-    if ref_use.exists():
-        PR.stitch_side_by_side(
-            [
-                (f"REAL 1m USGS 3DEP Island in the Sky / Dead Horse (pure clay, 0 effects)", ref_use),
-                (f"STEP-3 NESTED PHYSICAL 2A PIN_UTAH (pure clay, 0 effects, med={st_2a['median']:.1f}deg, <10={st_2a['lt10']:.0f}%, >60={st_2a['gt60']:.1f}%)", png_u),
-            ],
-            out_dir / "step3_3d_2A_vs_deadhorse.png",
-            "STEP 3 PURE GEOMETRY CLAY — REAL 1m USGS 3DEP vs NESTED PHYSICAL CLIFF-AND-BENCH",
-        )
-        print(f"Wrote 3D comparison plate: {out_dir / 'step3_3d_2A_vs_deadhorse.png'}", flush=True)
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--prove-2a", action="store_true")
-    ap.add_argument("--out-dir", default=str(REPO / "build" / "step3_proof"))
-    args = ap.parse_args()
-    if args.prove_2a:
-        prove_2a_vs_deadhorse(Path(args.out_dir))
-
-
-if __name__ == "__main__":
-    main()
