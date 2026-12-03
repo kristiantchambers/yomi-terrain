@@ -4,7 +4,6 @@
 #include "yomi_physics.h"
 #include "yomi_lithology.h"
 #include "yomi_sgt.h"
-#include "yomi_cliff_bench.h"
 #include "yomi_glacial.h"
 #include "yomi_coastal.h"
 #include "yomi_aeolian.h"
@@ -390,57 +389,6 @@ void yomi_wos_solve_volume(
         p.wet_band_m = params_7[6];
     }
     solve_wos_sdf_volume(phi, out_u, nx, ny, nz, step_m, y0_world, narrow_band_m, p);
-}
-
-void yomi_cliff_bench_run(
-    double* h_bed, double* h_deb, double* h_blk,
-    const double* uplift_opt, const double* inflow_area_opt, const double* precip_opt,
-    double* area_out, double* unit_id_out,
-    int H, int W,
-    double ox_m, double oy_m, double dx_m,
-    const double* units_flat, int n_units,
-    const double* params_23,
-    uint64_t seed
-) {
-    std::vector<StratUnit> units;
-    if (units_flat && n_units > 0) {
-        units.reserve(size_t(n_units));
-        for (int i = 0; i < n_units; ++i) {
-            const double* u = units_flat + size_t(i) * 9;
-            units.push_back(StratUnit{u[0], u[1], u[2], int(std::round(u[3])), u[4], u[5], u[6], u[7], u[8]});
-        }
-    }
-    CliffBenchParams p;
-    p.seed = seed;
-    if (params_23) {
-        p.steps = int(std::round(params_23[0]));
-        p.dt_yr = params_23[1];
-        p.m_area = params_23[2];
-        p.g_dep = params_23[3];
-        p.k_sed_mult = params_23[4];
-        p.h_star_m = params_23[5];
-        p.w_boulder_rate = params_23[6];
-        p.d_creep = params_23[7];
-        p.sc_debris = params_23[8];
-        p.sc_boulder = params_23[9];
-        p.undercut_thresh_m = params_23[10];
-        p.debris_buttress_m = params_23[11];
-        p.cliff_retreat_k = params_23[12];
-        p.joint_erode_boost = params_23[13];
-        p.sea_level = params_23[14];
-        p.dip_x = params_23[15];
-        p.dip_y = params_23[16];
-        p.fold_amp_m = params_23[17];
-        p.fold_wl_m = params_23[18];
-        p.fold_az_rad = params_23[19];
-        p.joint_az_rad = params_23[20];
-        p.creep_substeps = int(std::round(params_23[21]));
-        p.fix_border = int(std::round(params_23[22]));
-    }
-    run_cliff_bench_evolution(
-        h_bed, h_deb, h_blk, uplift_opt, inflow_area_opt, precip_opt, area_out, unit_id_out,
-        H, W, ox_m, oy_m, dx_m, units.data(), int(units.size()), p
-    );
 }
 
 }  // extern "C"
