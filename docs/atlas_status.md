@@ -4,11 +4,9 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**None open. Milestone M1 is suspended** (3 Dec, 10:19), waiting for the owner.
+**2.A** of milestone M2 (measure what stands on Pilgrim's canonical world): what runs, read from Pilgrim's code. Opened 3 Dec, 10:28, on the owner's choice. Milestone M1 stays suspended.
 
-On 3 Dec the owner redirected the work to a full unified stack (`docs/terrain_stack.md`), and then named what the second rewrite still left out: karst, caves and the water network, and the world to prove it on, which is Pilgrim's canonical world `~/Code/Pilgrim/build/terrain-diffusion/world-r77-real` and not `yomi_prime`. The contract's M1 (steps 1.5 to 1.11, panel 2A of `yomi_prime`) is therefore not to be started.
-
-Proposed first step of the next milestone, not yet agreed: read Pilgrim's runtime physics (`runtime/tdrt`, `runtime/yomi/native`) and measure the ground it gives on the canonical world 1:1 against lidar at real places, layer by layer, without changing any code. Its result is a list of gaps by landform kind.
+M2 changes nothing in Pilgrim and no ground anywhere. Its steps: 2.A what runs; 2.B where to measure; 2.C ground against lidar; 2.D hollow ground and water; 2.E the gap list, for the owner's judgment.
 
 ## Closed steps
 
@@ -111,7 +109,7 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Next action
 
-Wait for the owner's go-ahead on the proposed first step above. Nothing is running. Nothing in Pilgrim has been changed; another agent committed to Pilgrim's `main` at 09:45 and 10:07 on 3 Dec, so any work there has to be agreed first.
+Step 2.A: read `runtime/tdrt/src` and `runtime/yomi/native` in Pilgrim and write `docs/pilgrim_stack_today.md`.
 
 Facts gathered on 3 Dec for that step:
 
