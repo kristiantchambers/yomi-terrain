@@ -4,9 +4,11 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**1.5** of milestone M1 as rewritten on 3 Dec (the canyon vertical slice): the world state in one place. **Not started.** Nothing is running.
+**None open. Milestone M1 is suspended** (3 Dec, 10:45), waiting for the owner.
 
-On 3 Dec the owner redirected the work to a full unified stack: physics and models together at every level of detail, whole-world tectonics, fine ground physics for cliffs, a volumetric world. `docs/terrain_stack.md` is the design. The contract's milestone M1 is now one slice of that stack through every layer, ending in panel 2A: steps 1.5 (world state), 1.6 (world-scale uplift, rock and rivers), 1.7 (scarps at 30 m), 1.8 (cliffs and benches down to 0.47 m), 1.9 (one alcove in 3D), 1.10 (the panel), 1.11 (gate G1).
+On 3 Dec the owner redirected the work to a full unified stack (`docs/terrain_stack.md`), and then named what the second rewrite still left out: karst, caves and the water network, and the world to prove it on, which is Pilgrim's canonical world `~/Code/Pilgrim/build/terrain-diffusion/world-r77-real` and not `yomi_prime`. The contract's M1 (steps 1.5 to 1.11, panel 2A of `yomi_prime`) is therefore not to be started.
+
+Proposed first step of the next milestone, not yet agreed: read Pilgrim's runtime physics (`runtime/tdrt`, `runtime/yomi/native`) and measure the ground it gives on the canonical world 1:1 against lidar at real places, layer by layer, without changing any code. Its result is a list of gaps by landform kind.
 
 ## Closed steps
 
@@ -77,6 +79,7 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Open questions for the owner
 
+0. Where new physics is to be written: in Pilgrim's runtime, which the game runs on the canonical world, or here, to be ported. And whether I may run Pilgrim's offline tools while another agent works there. Questions 1 to 5 below were written for the suspended milestone.
 1. The world's canyon at the 2A pin is deeper than the reference (1,290 m of relief in the 10 km square against about 710 m at Dead Horse Point). Accept a deeper canyon judged for its forms, approve another pin, or let step 1.6 rebuild the province far enough to change it?
 2. The budgets of rule R13 are my proposal: 30 s for the world build; a block with its local pass at most twice the frozen block time; the volume budget measured when the first volume exists. The owner can set other numbers.
 3. Training is not approved. The beds input is dead in the exported models, so rock reaches the nets only through their parent ground. Stage B of rule R7 (a rock input the nets respond to) remains the owner's call.
@@ -108,4 +111,11 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Next action
 
-Start step 1.5: list every place the slice path reads or recomputes rock, uplift, climate, height and drainage area; put them in one world-state object written at build; draw and keep the 240 m level for the whole world; give the 7.5 m net's drainage plane the area entering its block from that grid; remove `set_refined` and the per-tile area from the slice path; then the timing table, the order test and the lint. No training, no download and no change to another panel's ground is approved.
+Wait for the owner's go-ahead on the proposed first step above. Nothing is running. Nothing in Pilgrim has been changed; another agent committed to Pilgrim's `main` at 09:45 and 10:07 on 3 Dec, so any work there has to be agreed first.
+
+Facts gathered on 3 Dec for that step:
+
+- The world: 2,812 by 4,084 cells of 7.68 km; files `coarse.npy` (height, depth, climate), `real30.npy`, `real-cells.npz` (how real each cell is), `geology.npz` and `geology-strata.npy` (7 rock kinds, 21 landforms, strata), `sea-level.npy`, `rivers-240.bin`, `skeleton240/`.
+- Pilgrim's maps of its own stack: `docs/systems/terrain.md`, `terrain-model.md`, `caves.md`, `water.md`, `voxel-runtime.md`. Its offline ground tool, per `terrain.md`: `game/tools/terrain_diffusion/erosion/ground_preview.py X Z --r 700 --dx 1.875 --out STEM`, run from `game/`.
+- Lidar at 1 m on disk here: `build/test_3dep_1m/` (arches, crater_lake, dead_horse_point, death_valley, devils_postpile, great_sand_dunes, pr_karst, wax_lake, yosemite). Which of these lie in the world's real cells is not yet checked.
+- This repository's cave code (`volumetric/caves/native/`) is a copy of Pilgrim's that has drifted: of `yomi_caves.cpp`, `yomi_cave_grower.h`, `yomi_cave_halls.h`, `yomi_cave_kinds.h`, only the third is identical.
