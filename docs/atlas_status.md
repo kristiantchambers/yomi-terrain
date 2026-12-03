@@ -4,9 +4,9 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**1.3** of the rewritten contract: close the offline branch and freeze the budgets (milestone M1). **Not started.**
+**1.4** of the rewritten contract: ladder exam of the trained nets on real plateau ground (milestone M1). Open.
 
-The contract was rewritten around real-time generation on 2 Dec at 23:00, after the owner chose option 1 of the stop report ("1"). The first version's step 1.3 (cliff solver on canonical tests) was stopped at 22:22 during attempt 1 and is not resumed. Steps 1.1 and 1.2 stay closed. The goal run that was active was written for the first version; the new steps start when the owner starts a run for the rewritten contract.
+The contract was rewritten around real-time generation on 2 Dec at 23:00, after the owner chose option 1 of the stop report. The owner started the run for the rewritten contract on 3 Dec. The first version's step 1.3 (cliff solver on canonical tests) is dropped.
 
 ## Closed steps
 
@@ -25,6 +25,7 @@ The contract was rewritten around real-time generation on 2 Dec at 23:00, after 
 | 0.7 | 2 Dec 20:50 | Baseline sheet and level ladder in `docs/evidence/2026-12-02-atlas-baseline/` (commit `9991e03`), made by `python stage_f/atlas_sheet.py baseline2a` at `5f32f5e`. At 240 m the world is a plateau at about 2,300 m cut by one canyon about 1,700 m deep with unstepped walls; benches, cliff lines and tributary canyons are missing there. (The first write-up misread the hillshade as a plain with a ridge; corrected at step 1.1.) |
 | 1.1 | 2 Dec 21:06 | Column, datum and unit lookup in commits `cf6414f` (engine), `ac316cd` (world settings), `c1ddda6` and `35d5c51` (old columns and their users removed), `3da6698` (native function tagged). Evidence in `docs/evidence/2026-12-02-atlas-m1-1.1/` (commit `3e4287c`), made by `python stage_f/atlas_geology.py sections2a`. Lint: 0 untagged in `yomi_lithology.h`, `engine.py` and `atlas_geology.py`. The 960 m heights are unchanged. |
 | 1.2 | 2 Dec 21:15 | Table and measurements in `docs/evidence/2026-12-02-atlas-m1-1.2/`. Fixes in `stage_f/infinite_streamer.py` behind `as_trained_inputs` (off by default); refined levels stored by world position with `set_refined`; `physics/nested_state.py` deleted. |
+| 1.3 (rewrite) | 3 Dec 09:31 | Offline cliff solvers deleted (`physics/cliff_retreat.py`, the cliff runs of `stage_f/atlas_canonical.py`, `physics/native/yomi_cliff_bench.h` with its bindings), one commit per file. `stage_f/atlas_timing.py`; timing table frozen in contract appendix B; order test exactly zero at the 2A pin. Evidence: `docs/evidence/2026-12-03-atlas-m1-1.3/`. |
 
 The status file was not updated at the exits of steps 0.3, 0.4 and 0.5 as the goal requires. Their rows were added at the exit of 0.6.
 
@@ -42,6 +43,7 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 - Ring rule: `stage_f/atlas_sheet.py` (world cells of 0.94, 1.875, 3.75, 7.5, 15, 30 m and real cells of 1, 2, 4, 8, 16, 32 m; each ring ends where one cell spans one pixel; off-frame margin 3 %; shadows from outside the frame from one 60 m grid, 7.68 km either side of the camera). Set at step 0.7 before any picture existed, to fit the 1.8 M quad guard.
 - 2A baseline views: `docs/evidence/2026-12-02-atlas-baseline/baseline_2a_log.json`.
 - Pins: `stage_f/atlas_frame.py`, as found at the handover.
+- Block times and world build time: contract appendix B (3 Dec), from `python stage_f/atlas_timing.py budgets`. Limit: 1.10 times the 2A-path medians.
 - Rock column and datum: `PLATEAU_COLUMN` in `physics/engine.py`; datum (108960, 127200, 2310) on the top of the Kayenta Formation, set in `stage_g/world_builder.py`. Choices that depart from the sources: `docs/atlas_deviations.md`.
 
 ## Readings of the contract made so far (the owner can overrule any of them)
@@ -100,4 +102,4 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Next action
 
-Step 1.3 of the rewritten contract, once the owner starts the run: delete `physics/cliff_retreat.py`, the cliff runs of `stage_f/atlas_canonical.py` (T0 stays) and `physics/native/yomi_cliff_bench.h` with its bindings and self-test, one commit per file; mark deviations D5 to D15 as belonging to deleted code; take the deleted files off the lint lists; write `stage_f/atlas_timing.py` and freeze its table in appendix B of the contract. Nothing is running.
+Step 1.4: find what the exam fixtures hold for plateau and canyon windows (`stage_f/exam.py`, `exam30.py`, `exam_walk.py`), how each exported model is called there, and how the `beds` channel is made; then write `stage_f/atlas_exam.py` for the three arms.
