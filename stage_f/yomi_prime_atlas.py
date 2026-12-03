@@ -26,6 +26,7 @@ from physics.ksh_dunes import KSHDuneConfig, run_ksh_dunes
 from physics.nested_state import refine_canyon_nested
 from physics.seacave_robocop import evolve_robocop_sea_cave
 from stage_f import pure_renderer as PR
+from stage_f.atlas_frame import PINS
 from stage_f.yomi_prime_caverns import (
     build_karst_resurgence_panel,
     build_lava_tube_panel,
@@ -34,15 +35,15 @@ from stage_f.yomi_prime_caverns import (
 from stage_f.yomi_prime_map import compose_2panel_plate, render_continent_map_plate
 from volumetric.caves.dual_contour import write_ply_binary
 
-# Exact verified landmark coordinates inside ONE cohesive 153.6 km `yomi_prime` (`seed=42`) world!
-PIN_KARST = (101280.0, 58080.0)
-PIN_UTAH = (104600.0, 127000.0)
-PIN_VOLC_SUMMIT = (34080.0, 114720.0)
-PIN_VOLC_FLANK = (27255.0, 114615.0)
-PIN_FJORD = (61920.0, 64800.0)       # Deep alpine U-trough (`U-exp = 1.94`, 846 m relief, valley-confined 837 m ice!)
-PIN_FJORD_COAST = (54345.0, 56775.0) # Exact steep north-facing coastal sea-cave headland at fjord mouth!
-PIN_ERG = (149160.0, 125880.0)       # Dead-flat 790 m SE intermontane erg floor facing 2,236 m NW escarpment!
-PIN_DELTA = (59388.9, 58325.4)       # Exact `River[1]` sea-level mouth draining the NW fjord valley into the western bay!
+# Pins live in one table, stage_f/atlas_frame.py (docs/atlas_contract.md, rule R3).
+PIN_KARST = PINS["1A"]
+PIN_UTAH = PINS["2A"]
+PIN_VOLC_SUMMIT = PINS["3A"]
+PIN_VOLC_FLANK = PINS["3A_flank"]
+PIN_FJORD = PINS["4A"]
+PIN_FJORD_COAST = PINS["4B"]
+PIN_ERG = PINS["5A"]
+PIN_DELTA = PINS["5B"]
 
 
 def _down2(H: np.ndarray, dx: float, ox: float, oy: float) -> dict:
