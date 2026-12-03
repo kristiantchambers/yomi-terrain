@@ -1,0 +1,22 @@
+{
+ "30": {
+  "max_abs_diff_first_vs_after_neighbours_m": 0.0,
+  "max_abs_diff_first_vs_inside_3x3_request_m": 0.0,
+  "relief_m": 1154.4815673828125
+ },
+ "7.5": {
+  "max_abs_diff_first_vs_after_neighbours_m": 0.0,
+  "max_abs_diff_first_vs_inside_3x3_request_m": 0.0,
+  "relief_m": 630.5279541015625
+ },
+ "1.875": {
+  "max_abs_diff_first_vs_after_neighbours_m": 0.0,
+  "max_abs_diff_first_vs_inside_3x3_request_m": 0.0,
+  "relief_m": 303.389892578125
+ },
+ "0.46875": {
+  "max_abs_diff_first_vs_after_neighbours_m": 0.0,
+  "max_abs_diff_first_vs_inside_3x3_request_m": 0.0,
+  "relief_m": 136.4189453125
+ }
+}
