@@ -425,7 +425,7 @@ def main():
         "a0": meta["a0"], "beta": meta["beta"], "alpha_dx": meta.get("alpha_dx", 0.0), "y_scale": meta["y_scale"],
         "blur_c1": 0.0, "blur_c2": 0.0,
         "band_cells": meta["band_cells"], "hp_cells": meta["hp_cells"],
-        "margin": meta.get("margin", 16), "bare_earth_c30": meta.get("bare_earth_c30", True),
+        "margin": meta.get("margin", 16), "bare_earth_c30": meta.get("bare_earth_c30", False),
         "s_floor": meta.get("s_floor", meta.get("s_floor_slope", 0.05)),
         "s_floor_slope": meta.get("s_floor_slope", 0.005),
         "skel_mult": meta.get("skel_mult", 30.0), "hp_mult": meta.get("hp_mult", 3.0), "drain_div": meta.get("drain_div", 4.0),

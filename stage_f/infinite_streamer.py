@@ -354,7 +354,7 @@ class InfiniteTerrainStreamer:
         g2_dir: Path | str = REPO / "build/g2_v3_weights",
         g2_ane_dir: Path | str = REPO / "build/exports/g2_v2/s2",
         lv30_dir: Path | str = REPO / "build/lv30_teacher16",
-        lv30_ane_dir: Path | str = REPO / "build/exports/lv30_v2_karst_ane",
+        lv30_ane_dir: Path | str | None = None,
         lv30_amount: float | None = None,
         lv30_weights: Path | str | None = None,
         lv30_steps: int = 16,
@@ -371,7 +371,7 @@ class InfiniteTerrainStreamer:
         sdedit_steps: int = 6,
         river_depth_mult: float = 1.0,
         use_crust_beds: bool = True,
-        as_trained_inputs: bool = False,
+        as_trained_inputs: bool = True,
     ):
         import torch
         if world is None and earth_source is None and world_store is None:
@@ -383,7 +383,20 @@ class InfiniteTerrainStreamer:
         self._g2_dir = Path(g2_dir)
         self._g2_ane_dir = Path(g2_ane_dir)
         self._lv30_dir = Path(lv30_dir)
-        self._lv30_ane_dir = Path(lv30_ane_dir)
+        if lv30_ane_dir is not None:
+            self._lv30_ane_dir = Path(lv30_ane_dir)
+        else:
+            # Prefer strongest exported 1-step v5 ANE (g1800), falling back cleanly
+            for cand_30 in (
+                REPO / "build/exports/lv30_v5_g1800_ane",
+                REPO / "build/exports/lv30_v5_s1_ane",
+                REPO / "build/exports/lv30_v2_karst_ane",
+            ):
+                if (cand_30 / "level_ane_s1.mlmodelc").exists():
+                    self._lv30_ane_dir = cand_30
+                    break
+            else:
+                self._lv30_ane_dir = REPO / "build/exports/lv30_v5_g1800_ane"
         self.g2_mode = str(g2_mode)
         if self.g2_mode == "ane" and not (self._g2_ane_dir / "g2_v2_s2_s1_ane.mlmodelc").exists():
             self.g2_mode = "torch"
@@ -409,8 +422,9 @@ class InfiniteTerrainStreamer:
         # second walk pass told the fixed amount of its meta, and the 7.5 m net's drainage area taken from a
         # refined 30 m level when one is set. False: the calls as they were at the handover.
         self.as_trained_inputs = bool(as_trained_inputs)
-        # The beds channel under as_trained_inputs: None (dropped, as training dropped it), or a function
-        # (cell_m, parent_height_m, x0_m, y0_m) -> the trained statistic in [0, 1] for one tile. See set_beds_supply.
+        # The beds channel under as_trained_inputs: None (dropped, matching exam.py/exam_walk.py), or a function
+        # (cell_m, parent_height_m, x0_m, y0_m) -> the trained empirical cliff-share statistic in [0, 1] for one tile.
+        # Callers can wire `world_store.sample_strata_beds` explicitly via `set_beds_supply(...)` when needed.
         self.beds_supply = None
         # Refined levels (world state), by cell size: {"H", "ix0", "iy0", "log_area"}. See set_refined.
         self.refined: dict[float, dict] = {}
@@ -1023,10 +1037,13 @@ class InfiniteTerrainStreamer:
         self._ensure_lv75()
         m = self._lv75_ane.meta
         # 256x256 @ 7.5 m tile starts at pixel (tx*192, ty*192) -> 30 m cell (tx*48, ty*48)!
-        # 96x96 @ 30 m coarse patch has exact 16-cell (64-px @ 7.5 m) padding on all 4 sides!
-        ox30 = tx * (STRIDE // 4) - 16
-        oy30 = ty * (STRIDE // 4) - 16
-        c30 = self.sample_30_patch(ox30, oy30, 96, 96).astype(np.float64)
+        # 128x128 @ 30 m coarse patch has 32-cell (128-px @ 7.5 m) real padding on all 4 sides:
+        # exceeds 4*BAND_CELLS=96 px (zero mirror-border bleed in `sc` across tile overlaps!) AND gives 3.84 km D8 area!
+        pad30 = 32
+        pad75 = pad30 * 4
+        ox30 = tx * (STRIDE // 4) - pad30
+        oy30 = ty * (STRIDE // 4) - pad30
+        c30 = self.sample_30_patch(ox30, oy30, 64 + 2 * pad30, 64 + 2 * pad30).astype(np.float64)
 
         cx_m = (tx * STRIDE + TILE * 0.5) * 7.5
         cy_m = (ty * STRIDE + TILE * 0.5) * 7.5
@@ -1043,25 +1060,25 @@ class InfiniteTerrainStreamer:
 
         hp_pad = cop_pad - ndimage.gaussian_filter(cop_pad, hp_c, mode="mirror")
         s_pad = np.sqrt(np.maximum(ndimage.gaussian_filter(hp_pad * hp_pad, bd_c, mode="mirror"), sf * sf))
-        sl = slice(64, 320)
+        sl = slice(pad75, pad75 + TILE)
         cop7 = cop_pad[sl, sl]
         cop0 = np.clip((cop7 - cop7.mean()) / skel_div, -30.0, 30.0)
         cop_hp = np.clip(hp_pad[sl, sl] / hp_div, -30.0, 30.0)
         sc = a0 * (s_pad[sl, sl] ** beta)
         lsc = np.clip(np.log(np.maximum(sc, 1e-6)) / 3.0, -4.0, 4.0)
 
-        # Fast Numba Priority-Flood D8 drainage on 96x96 @ 30m (area_m2 = acc * 900 m^2)
+        # Fast Numba Priority-Flood D8 drainage on 128x128 @ 30m (area_m2 = acc * 900 m^2)
         _, acc30 = HH.pf_d8_acc_jit(np.ascontiguousarray(c30, dtype=np.float64))
         log_a = np.log10(np.maximum(acc30 * 900.0, 900.0))
         if self.as_trained_inputs:
-            # Training took the area from the whole data tile, not from the 96-cell patch (level_data.py), and
+            # Training took the area from the whole data tile, not from a truncated patch (level_data.py), and
             # upsampled it on cell centres (level_inputs.gpu_planes).
-            area_hit = self._refined_window(30.0, "log_area", ox30, oy30, 96, 96)
+            area_hit = self._refined_window(30.0, "log_area", ox30, oy30, c30.shape[1], c30.shape[0])
             if area_hit is not None:
                 log_a[area_hit[1], area_hit[2]] = area_hit[0]
-            dr = np.clip(_bilinear_up4_centres(log_a[16:80, 16:80]) / 10.0, 0.0, 2.0)
+            dr = np.clip(_bilinear_up4_centres(log_a[pad30:pad30 + 64, pad30:pad30 + 64]) / 10.0, 0.0, 2.0)
         else:
-            dr = np.clip(ndimage.zoom(log_a[16:80, 16:80], 4.0, order=1) / 10.0, 0.0, 2.0)
+            dr = np.clip(ndimage.zoom(log_a[pad30:pad30 + 64, pad30:pad30 + 64], 4.0, order=1) / 10.0, 0.0, 2.0)
 
         ones = np.ones((TILE, TILE), dtype=np.float32)
         px0, py0 = tx * STRIDE, ty * STRIDE
@@ -1097,8 +1114,12 @@ class InfiniteTerrainStreamer:
         y_pred = self._lv75_ane.predict(x_raw, cv[None])
         self.stats["ane_75_ms"].append(self._lv75_ane.last_ms)
         h75 = (cop7 + c_mean + y_pred * (sc * y_scale)).astype(np.float32)
-        if self.world_store is None or self.world_store.is_sea_at(cx_m, cy_m):
+        if self.world_store is None:
             h75 = np.where((cop7 + c_mean) <= -1.0, np.minimum(h75, -0.25), h75).astype(np.float32)
+        else:
+            sea_g = self.world_store.is_sea_grid(px0 * 7.5, py0 * 7.5, 7.5, TILE, TILE)
+            if sea_g.any():
+                h75 = np.where(sea_g & ((cop7 + c_mean) <= -1.0), np.minimum(h75, -0.25), h75).astype(np.float32)
         self.cache_75.put(key, h75)
         return h75
 
@@ -1183,8 +1204,12 @@ class InfiniteTerrainStreamer:
         ], axis=0)[None]
         y_pred = self._lv_walk_ane.predict(x_raw, cv[None])
         h_fine = (up4_w + c_mean + y_pred * (dx_m * sc_rel * y_scale)).astype(np.float32)
-        if self.world_store is None or self.world_store.is_sea_at(cx_m, cy_m):
+        if self.world_store is None:
             h_fine = np.where((up4_w + c_mean) <= -0.5, np.minimum(h_fine, -0.1), h_fine).astype(np.float32)
+        else:
+            sea_g = self.world_store.is_sea_grid(px0 * dx_m, py0 * dx_m, dx_m, TILE, TILE)
+            if sea_g.any():
+                h_fine = np.where(sea_g & ((up4_w + c_mean) <= -0.5), np.minimum(h_fine, -0.1), h_fine).astype(np.float32)
         return h_fine
 
     def _get_walk2_tile(self, tx: int, ty: int) -> np.ndarray:

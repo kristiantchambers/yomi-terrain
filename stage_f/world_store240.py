@@ -143,6 +143,7 @@ class WorldStore240Source:
         model_layer: str = "model",
         blend_model: bool = True,
         use_world_drainage: bool = False,
+        sharpen_soft_dem: bool = True,
         family_override: str | Callable[[float, float], str | None] | None = None,
         block_cache_size: int = 96,
     ):
@@ -152,6 +153,7 @@ class WorldStore240Source:
         self.model_dir = self.store_dir / model_layer
         self.blend_model = bool(blend_model)
         self.use_world_drainage = bool(use_world_drainage)
+        self.sharpen_soft_dem = bool(sharpen_soft_dem)
         self.family_override = family_override
         self.rivers_world_m: list[dict] = []
 
@@ -222,15 +224,16 @@ class WorldStore240Source:
         real = self._read_layer_cached("real", self.real_dir, iy0, ix0, h, w)
         if not self.blend_model:
             if np.isfinite(real).all():
-                return real
-            mod = self._read_layer_cached("model", self.model_dir, iy0, ix0, h, w)
-            out = np.where(np.isfinite(real), real, mod)
-            return np.nan_to_num(out, nan=0.0).astype(np.float32)
+                out = real
+            else:
+                mod = self._read_layer_cached("model", self.model_dir, iy0, ix0, h, w)
+                out = np.nan_to_num(np.where(np.isfinite(real), real, mod), nan=0.0).astype(np.float32)
+            return self._maybe_sharpen_soft_dem(out, ix0, iy0, w, h)
 
         wt = self._bilinear_7km(self.weight_u8, iy0, ix0, h, w) * (1.0 / 255.0)
         need_model = (wt < 0.999) | (~np.isfinite(real))
         if not need_model.any():
-            return real
+            return self._maybe_sharpen_soft_dem(real, ix0, iy0, w, h)
         mod = self._read_layer_cached("model", self.model_dir, iy0, ix0, h, w)
         has_r = np.isfinite(real)
         has_m = np.isfinite(mod)
@@ -239,7 +242,28 @@ class WorldStore240Source:
             wt * real + (1.0 - wt) * mod,
             np.where(has_r, real, np.where(has_m, mod, 0.0)),
         )
-        return out.astype(np.float32)
+        return self._maybe_sharpen_soft_dem(out.astype(np.float32), ix0, iy0, w, h)
+
+    def _maybe_sharpen_soft_dem(self, arr: np.ndarray, ix0: int, iy0: int, w: int, h: int) -> np.ndarray:
+        """Bounded, zero-overshoot 240 m unsharp deconvolution strictly on soft_dem=1 cells (e.g. Mars HRSC-MOLA),
+        lifting their 240 m rim sharpness toward exact-mean Earth without touching Earth or model-layer worlds."""
+        if not self.sharpen_soft_dem:
+            return arr
+        cz = np.clip((np.arange(iy0, iy0 + h) // C) - self.orig_z, 0, self.H7 - 1)
+        cx = np.clip((np.arange(ix0, ix0 + w) // C) - self.orig_x, 0, self.W7 - 1)
+        soft_w = (self.soft_dem_u8[np.ix_(cz, cx)] > 0)
+        if not soft_w.any():
+            return arr
+        from scipy import ndimage
+        a64 = arr.astype(np.float64)
+        hp = a64 - ndimage.gaussian_filter(a64, 0.85, mode="mirror")
+        cand = np.clip(
+            a64 + 1.4 * hp,
+            ndimage.minimum_filter(a64, size=3, mode="nearest"),
+            ndimage.maximum_filter(a64, size=3, mode="nearest"),
+        )
+        sw = ndimage.gaussian_filter(soft_w.astype(np.float64), 1.0, mode="mirror")
+        return (a64 + sw * (cand - a64)).astype(np.float32)
 
     def _idx7(self, wx_m: float, wz_m: float) -> tuple[int, int]:
         iz = int(np.clip(int(np.floor(wz_m / self.cell7_m)) - self.orig_z, 0, self.H7 - 1))
@@ -249,6 +273,12 @@ class WorldStore240Source:
     def is_sea_at(self, wx_m: float, wz_m: float) -> bool:
         iz, ix = self._idx7(wx_m, wz_m)
         return not bool(self.land7[iz, ix])
+
+    def is_sea_grid(self, ox_m: float, oz_m: float, dx_m: float, w: int, h: int) -> np.ndarray:
+        """Per-pixel boolean ocean mask `[h, w]` from `land7.npy` (never treats dry basins like Death Valley as sea)."""
+        iz = np.clip(np.floor((oz_m + (np.arange(h, dtype=np.float64) + 0.5) * dx_m) / self.cell7_m).astype(np.int64) - self.orig_z, 0, self.H7 - 1)
+        ix = np.clip(np.floor((ox_m + (np.arange(w, dtype=np.float64) + 0.5) * dx_m) / self.cell7_m).astype(np.int64) - self.orig_x, 0, self.W7 - 1)
+        return ~np.asarray(self.land7[np.ix_(iz, ix)], dtype=bool)
 
     def sea_mask_240(self, ix0: int, iy0: int, w: int, h: int, s240: np.ndarray) -> np.ndarray:
         """True ocean/sea indicator `[h, w]` in {0, 1}: never treats below-sea-level dry basins (Death Valley, Mars) as sea."""
