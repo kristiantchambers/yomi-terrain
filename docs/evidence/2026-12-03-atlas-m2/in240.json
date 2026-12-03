@@ -1,0 +1,422 @@
+{
+ "dead_horse_point": {
+  "240m_grids": {
+   "A_minus_B_rms_m": 10.2,
+   "A_minus_B_mean_m": 0.4,
+   "relief_under_about_1km_rms_m_A": 49.0,
+   "relief_under_about_1km_rms_m_B": 54.1
+  },
+  "A_world_240m": {
+   "30m": {
+    "relief_p5_p95_m": 446.8,
+    "pct_over_30deg": 15.24,
+    "pct_over_45deg": 2.16,
+    "pct_over_60deg": 0.25,
+    "rms_under_8_cells_m": 37.76,
+    "height_diff_rms_m": 24.5
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 444.6,
+    "pct_over_30deg": 17.44,
+    "pct_over_45deg": 3.49,
+    "pct_over_60deg": 0.69,
+    "rms_under_8_cells_m": 7.485,
+    "height_diff_rms_m": 25.1
+   }
+  },
+  "B_blockmean_240m": {
+   "30m": {
+    "relief_p5_p95_m": 484.3,
+    "pct_over_30deg": 26.63,
+    "pct_over_45deg": 5.57,
+    "pct_over_60deg": 1.36,
+    "rms_under_8_cells_m": 45.958,
+    "height_diff_rms_m": 19.3
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 485.5,
+    "pct_over_30deg": 26.03,
+    "pct_over_45deg": 8.81,
+    "pct_over_60deg": 2.63,
+    "rms_under_8_cells_m": 11.756,
+    "height_diff_rms_m": 20.3
+   }
+  },
+  "lidar": {
+   "30m": {
+    "relief_p5_p95_m": 498.3,
+    "pct_over_30deg": 31.77,
+    "pct_over_45deg": 7.78,
+    "pct_over_60deg": 2.11,
+    "rms_under_8_cells_m": 47.788
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 500.0,
+    "pct_over_30deg": 33.21,
+    "pct_over_45deg": 10.92,
+    "pct_over_60deg": 3.87,
+    "rms_under_8_cells_m": 14.42
+   }
+  },
+  "copernicus_30m": {
+   "30m": {
+    "relief_p5_p95_m": 490.2,
+    "pct_over_30deg": 28.93,
+    "pct_over_45deg": 6.03,
+    "pct_over_60deg": 1.25,
+    "rms_under_8_cells_m": 45.85,
+    "height_diff_rms_m": 11.0
+   }
+  }
+ },
+ "great_sand_dunes": {
+  "240m_grids": {
+   "A_minus_B_rms_m": 7.5,
+   "A_minus_B_mean_m": -0.8,
+   "relief_under_about_1km_rms_m_A": 31.2,
+   "relief_under_about_1km_rms_m_B": 34.4
+  },
+  "A_world_240m": {
+   "30m": {
+    "relief_p5_p95_m": 528.3,
+    "pct_over_30deg": 4.58,
+    "pct_over_45deg": 0.09,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 10.477,
+    "height_diff_rms_m": 14.2
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 528.6,
+    "pct_over_30deg": 7.56,
+    "pct_over_45deg": 0.45,
+    "pct_over_60deg": 0.05,
+    "rms_under_8_cells_m": 3.638,
+    "height_diff_rms_m": 14.0
+   }
+  },
+  "B_blockmean_240m": {
+   "30m": {
+    "relief_p5_p95_m": 543.7,
+    "pct_over_30deg": 14.92,
+    "pct_over_45deg": 0.31,
+    "pct_over_60deg": 0.01,
+    "rms_under_8_cells_m": 17.796,
+    "height_diff_rms_m": 10.2
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 544.1,
+    "pct_over_30deg": 18.64,
+    "pct_over_45deg": 2.03,
+    "pct_over_60deg": 0.02,
+    "rms_under_8_cells_m": 6.567,
+    "height_diff_rms_m": 10.7
+   }
+  },
+  "lidar": {
+   "30m": {
+    "relief_p5_p95_m": 544.8,
+    "pct_over_30deg": 14.22,
+    "pct_over_45deg": 0.72,
+    "pct_over_60deg": 0.01,
+    "rms_under_8_cells_m": 17.568
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 545.4,
+    "pct_over_30deg": 16.43,
+    "pct_over_45deg": 1.14,
+    "pct_over_60deg": 0.31,
+    "rms_under_8_cells_m": 5.812
+   }
+  },
+  "copernicus_30m": {
+   "30m": {
+    "relief_p5_p95_m": 544.2,
+    "pct_over_30deg": 13.23,
+    "pct_over_45deg": 0.43,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 17.197,
+    "height_diff_rms_m": 1.9
+   }
+  }
+ },
+ "yosemite": {
+  "240m_grids": {
+   "A_minus_B_rms_m": 11.4,
+   "A_minus_B_mean_m": -0.5,
+   "relief_under_about_1km_rms_m_A": 68.2,
+   "relief_under_about_1km_rms_m_B": 72.3
+  },
+  "A_world_240m": {
+   "30m": {
+    "relief_p5_p95_m": 1026.6,
+    "pct_over_30deg": 17.41,
+    "pct_over_45deg": 4.53,
+    "pct_over_60deg": 1.44,
+    "rms_under_8_cells_m": 37.266,
+    "height_diff_rms_m": 26.3
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 1029.7,
+    "pct_over_30deg": 18.51,
+    "pct_over_45deg": 4.71,
+    "pct_over_60deg": 1.74,
+    "rms_under_8_cells_m": 8.773,
+    "height_diff_rms_m": 26.6
+   }
+  },
+  "B_blockmean_240m": {
+   "30m": {
+    "relief_p5_p95_m": 1047.3,
+    "pct_over_30deg": 22.49,
+    "pct_over_45deg": 5.73,
+    "pct_over_60deg": 2.15,
+    "rms_under_8_cells_m": 44.879,
+    "height_diff_rms_m": 21.9
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 1049.8,
+    "pct_over_30deg": 24.93,
+    "pct_over_45deg": 6.57,
+    "pct_over_60deg": 2.3,
+    "rms_under_8_cells_m": 12.908,
+    "height_diff_rms_m": 22.7
+   }
+  },
+  "lidar": {
+   "30m": {
+    "relief_p5_p95_m": 1051.8,
+    "pct_over_30deg": 20.97,
+    "pct_over_45deg": 7.34,
+    "pct_over_60deg": 2.87,
+    "rms_under_8_cells_m": 47.715
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 1051.8,
+    "pct_over_30deg": 21.94,
+    "pct_over_45deg": 7.1,
+    "pct_over_60deg": 3.29,
+    "rms_under_8_cells_m": 11.619
+   }
+  },
+  "copernicus_30m": {
+   "30m": {
+    "relief_p5_p95_m": 1051.9,
+    "pct_over_30deg": 20.06,
+    "pct_over_45deg": 6.57,
+    "pct_over_60deg": 2.33,
+    "rms_under_8_cells_m": 44.503,
+    "height_diff_rms_m": 13.2
+   }
+  }
+ },
+ "arches": {
+  "240m_grids": {
+   "A_minus_B_rms_m": 4.8,
+   "A_minus_B_mean_m": -0.1,
+   "relief_under_about_1km_rms_m_A": 22.1,
+   "relief_under_about_1km_rms_m_B": 24.2
+  },
+  "A_world_240m": {
+   "30m": {
+    "relief_p5_p95_m": 96.6,
+    "pct_over_30deg": 0.0,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 5.364,
+    "height_diff_rms_m": 4.5
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 96.7,
+    "pct_over_30deg": 0.02,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 1.067,
+    "height_diff_rms_m": 4.7
+   }
+  },
+  "B_blockmean_240m": {
+   "30m": {
+    "relief_p5_p95_m": 102.3,
+    "pct_over_30deg": 0.1,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 7.459,
+    "height_diff_rms_m": 4.0
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 102.4,
+    "pct_over_30deg": 0.49,
+    "pct_over_45deg": 0.1,
+    "pct_over_60deg": 0.01,
+    "rms_under_8_cells_m": 2.149,
+    "height_diff_rms_m": 4.3
+   }
+  },
+  "lidar": {
+   "30m": {
+    "relief_p5_p95_m": 102.0,
+    "pct_over_30deg": 0.32,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 7.679
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 102.1,
+    "pct_over_30deg": 1.24,
+    "pct_over_45deg": 0.35,
+    "pct_over_60deg": 0.03,
+    "rms_under_8_cells_m": 2.878
+   }
+  },
+  "copernicus_30m": {
+   "30m": {
+    "relief_p5_p95_m": 102.1,
+    "pct_over_30deg": 0.19,
+    "pct_over_45deg": 0.0,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 7.488,
+    "height_diff_rms_m": 0.8
+   }
+  }
+ },
+ "devils_postpile": {
+  "240m_grids": {
+   "A_minus_B_rms_m": 9.1,
+   "A_minus_B_mean_m": 0.6,
+   "relief_under_about_1km_rms_m_A": 54.0,
+   "relief_under_about_1km_rms_m_B": 57.5
+  },
+  "A_world_240m": {
+   "30m": {
+    "relief_p5_p95_m": 595.5,
+    "pct_over_30deg": 5.07,
+    "pct_over_45deg": 0.22,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 20.449,
+    "height_diff_rms_m": 14.0
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 596.0,
+    "pct_over_30deg": 6.85,
+    "pct_over_45deg": 0.45,
+    "pct_over_60deg": 0.04,
+    "rms_under_8_cells_m": 4.405,
+    "height_diff_rms_m": 14.3
+   }
+  },
+  "B_blockmean_240m": {
+   "30m": {
+    "relief_p5_p95_m": 602.7,
+    "pct_over_30deg": 10.56,
+    "pct_over_45deg": 1.14,
+    "pct_over_60deg": 0.01,
+    "rms_under_8_cells_m": 24.118,
+    "height_diff_rms_m": 12.9
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 602.0,
+    "pct_over_30deg": 14.01,
+    "pct_over_45deg": 2.2,
+    "pct_over_60deg": 0.32,
+    "rms_under_8_cells_m": 6.406,
+    "height_diff_rms_m": 13.3
+   }
+  },
+  "lidar": {
+   "30m": {
+    "relief_p5_p95_m": 604.9,
+    "pct_over_30deg": 11.49,
+    "pct_over_45deg": 0.44,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 24.773
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 605.0,
+    "pct_over_30deg": 15.76,
+    "pct_over_45deg": 1.36,
+    "pct_over_60deg": 0.09,
+    "rms_under_8_cells_m": 6.318
+   }
+  },
+  "copernicus_30m": {
+   "30m": {
+    "relief_p5_p95_m": 604.0,
+    "pct_over_30deg": 9.85,
+    "pct_over_45deg": 0.29,
+    "pct_over_60deg": 0.0,
+    "rms_under_8_cells_m": 24.084,
+    "height_diff_rms_m": 3.8
+   }
+  }
+ },
+ "crater_lake": {
+  "240m_grids": {
+   "A_minus_B_rms_m": 5.4,
+   "A_minus_B_mean_m": 0.3,
+   "relief_under_about_1km_rms_m_A": 35.7,
+   "relief_under_about_1km_rms_m_B": 38.0
+  },
+  "A_world_240m": {
+   "30m": {
+    "relief_p5_p95_m": 498.1,
+    "pct_over_30deg": 11.82,
+    "pct_over_45deg": 3.04,
+    "pct_over_60deg": 0.22,
+    "rms_under_8_cells_m": 32.617,
+    "height_diff_rms_m": 15.0
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 497.7,
+    "pct_over_30deg": 12.45,
+    "pct_over_45deg": 3.68,
+    "pct_over_60deg": 0.87,
+    "rms_under_8_cells_m": 5.585,
+    "height_diff_rms_m": 15.5
+   }
+  },
+  "B_blockmean_240m": {
+   "30m": {
+    "relief_p5_p95_m": 500.2,
+    "pct_over_30deg": 13.39,
+    "pct_over_45deg": 4.33,
+    "pct_over_60deg": 0.64,
+    "rms_under_8_cells_m": 36.711,
+    "height_diff_rms_m": 13.8
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 499.8,
+    "pct_over_30deg": 14.21,
+    "pct_over_45deg": 4.7,
+    "pct_over_60deg": 1.33,
+    "rms_under_8_cells_m": 7.227,
+    "height_diff_rms_m": 14.4
+   }
+  },
+  "lidar": {
+   "30m": {
+    "relief_p5_p95_m": 503.6,
+    "pct_over_30deg": 15.85,
+    "pct_over_45deg": 4.25,
+    "pct_over_60deg": 0.84,
+    "rms_under_8_cells_m": 37.485
+   },
+   "7.5m": {
+    "relief_p5_p95_m": 503.8,
+    "pct_over_30deg": 16.79,
+    "pct_over_45deg": 4.45,
+    "pct_over_60deg": 1.63,
+    "rms_under_8_cells_m": 8.267
+   }
+  },
+  "copernicus_30m": {
+   "30m": {
+    "relief_p5_p95_m": 500.5,
+    "pct_over_30deg": 14.26,
+    "pct_over_45deg": 4.05,
+    "pct_over_60deg": 0.52,
+    "rms_under_8_cells_m": 36.579,
+    "height_diff_rms_m": 9.4
+   }
+  }
+ }
+}

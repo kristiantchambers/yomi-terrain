@@ -242,3 +242,24 @@ What I see (the three 7.5 m sheets of Dead Horse Point, Great Sand Dunes and Yos
 - The v5 chain from 240 m is cleaner than the game today (less grain), and shows bands that follow the contours at the lower right of Dead Horse Point.
 - With Copernicus 30 m as the parent the same finer models draw the real place closely.
 - Limits: the 240 m ground is my bilinear reading of the source file, not the baked store's own tiles; one landform name per place; seed 42.
+
+## Correction: the world's stored 240 m ground is softer than the 240 m the models were trained on (3 Dec, 12:17)
+
+The owner said the section above had to be wrong, because the models drew real Earth ground well when they were trained. It was wrong in its reading. Made by `in240.py` in this folder (run from `build/atlas/m2/run/`); sheets `in240_<place>_7.5.jpg` and `in240_<place>_grids.jpg`, numbers in `in240.json`.
+
+The same v5 chain was run twice at six places. Input A is the 240 m ground read from `cop240_global.tif`, the file the world's 240 m store was baked from. Input B is 240 m made as 8 by 8 means of Copernicus 30 m ground on the world's lattice, which is how the training pairs make it (Pilgrim's `lv30_data.py`: "Center 32x32 ... ALWAYS exact 8x8 mean of g30"; only the outer ring of a training box comes from the mosaic).
+
+| place | at 30 m, over 30 deg: lidar / Copernicus 30 m / from A / from B (%) | height difference from lidar at 30 m: Copernicus / A / B (m) | at 7.5 m, over 45 deg: lidar / from A / from B (%) | A minus B (m RMS) | relief under about 1 km in A / B (m RMS) |
+|---|---|---|---|---|---|
+| dead_horse_point | 31.77 / 28.93 / 15.24 / 26.63 | 11.0 / 24.5 / 19.3 | 10.92 / 3.49 / 8.81 | 10.2 | 49.0 / 54.1 |
+| great_sand_dunes | 14.22 / 13.23 / 4.58 / 14.92 | 1.9 / 14.2 / 10.2 | 1.14 / 0.45 / 2.03 | 7.5 | 31.2 / 34.4 |
+| yosemite | 20.97 / 20.06 / 17.41 / 22.49 | 13.2 / 26.3 / 21.9 | 7.1 / 4.71 / 6.57 | 11.4 | 68.2 / 72.3 |
+| arches | 0.32 / 0.19 / 0.0 / 0.1 | 0.8 / 4.5 / 4.0 | 0.35 / 0.0 / 0.1 | 4.8 | 22.1 / 24.2 |
+| devils_postpile | 11.49 / 9.85 / 5.07 / 10.56 | 3.8 / 14.0 / 12.9 | 1.36 / 0.45 / 2.2 | 9.1 | 54.0 / 57.5 |
+| crater_lake | 15.85 / 14.26 / 11.82 / 13.39 | 9.4 / 15.0 / 13.8 | 4.45 / 3.68 / 4.7 | 5.4 | 35.7 / 38.0 |
+
+- From B the models draw sharp ground of the right kind: cliff bands, benches and rims at Dead Horse Point, a sharp fan of ridges at the dunes (looked at: those two 7.5 m sheets and the Dead Horse Point grids). From A, the same models draw the soft ground of the section above.
+- A and B look nearly the same as pictures. A has about a tenth less relief under 1 km and differs from B by 5 to 11 m RMS. The mosaic is an average onto 8 arc-second pixels (about 247 m by 195 m at 38 degrees north), and the bake then reads it bilinearly at 16 points a cell: two resamplings where training had one exact mean.
+- So the loss of cliffs and ridges in the game today is the softened 240 m store, not the 30 m model and not 240 m as such. The sentence above, "from 240 m the 30 m model does not recover what 240 m cannot hold", is withdrawn.
+- What B does not do: draw the exact place. The mesas and neck at Dead Horse Point are of the right kind but not the real ones; the height difference from lidar at 30 m stays well above Copernicus 30 m's.
+- Limits: v5 exports through this repository's streamer only; Pilgrim's v2 models were not run on B; A is my bilinear reading of the mosaic, not the baked store's own tiles (the game today, which reads the store, looks like A); four of the seven 7.5 m sheets and five of the six grid sheets not yet looked at.
