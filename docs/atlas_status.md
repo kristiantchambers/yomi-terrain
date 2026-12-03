@@ -4,7 +4,7 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**None open. Milestone M1 is suspended** (3 Dec, 10:45), waiting for the owner.
+**None open. Milestone M1 is suspended** (3 Dec, 10:19), waiting for the owner.
 
 On 3 Dec the owner redirected the work to a full unified stack (`docs/terrain_stack.md`), and then named what the second rewrite still left out: karst, caves and the water network, and the world to prove it on, which is Pilgrim's canonical world `~/Code/Pilgrim/build/terrain-diffusion/world-r77-real` and not `yomi_prime`. The contract's M1 (steps 1.5 to 1.11, panel 2A of `yomi_prime`) is therefore not to be started.
 
