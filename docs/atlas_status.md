@@ -4,9 +4,11 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**1.4** of the rewritten contract: ladder exam of the trained nets on real plateau ground (milestone M1). Open.
+**1.4** of the rewritten contract: ladder exam of the trained nets on real plateau ground (milestone M1). **Open and stopped** on 3 Dec at 09:44: the step cannot be finished as written without the owner's approval (a download, or a change of the step). A stop report is posted in the conversation. Evidence so far: `docs/evidence/2026-12-03-atlas-m1-1.4/`.
 
-The contract was rewritten around real-time generation on 2 Dec at 23:00, after the owner chose option 1 of the stop report. The owner started the run for the rewritten contract on 3 Dec. The first version's step 1.3 (cliff solver on canonical tests) is dropped.
+What was run: the 7.5 m rung on 17 held-out plateau windows (beds dropped, beds from the truth), a probe of how far the beds channel moves the 7.5 m and walk models, and one chained test from Copernicus at 240 m on the Grand Canyon tile. What was not: the column arm, the 30 m and walk rungs against an honest truth, and the 1 m half of the arm rule.
+
+What it found: the beds channel is not a lever (all-one beds lifts steep ground at the 2A pin from 3.3 % to 4.4 % at 7.5 m; real ground has 10 to 13 %), and cliffs at 7.5 m and below follow the 30 m parent.
 
 ## Closed steps
 
@@ -76,9 +78,11 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Open questions for the owner
 
-1. Training is not approved. Stage B of rule R7 (a rock input added to the nets by warm-start expansion, then distillation and export) comes up only if the truth arm of step 1.4 fails. It needs the owner's written go-ahead naming the compute units.
-2. The world's canyon at the 2A pin is deeper than the reference (1,290 m of relief in the 10 km square against about 710 m at Dead Horse Point). A river pass cannot make it shallower. Accept a deeper canyon judged for its forms, or approve another pin?
-3. The two budgets of rule R13 (30 s for the world build; block times not more than 10 % above today's) are my proposal. The owner can set other numbers.
+1. Step 1.4: approve the download of one Copernicus 30 m tile (`Copernicus_DSM_COG_10_N38_00_W110_00_DEM.tif`, public Copernicus GLO-30 bucket, size not checked, expected about 40 MB) so that the chained path can be examined at Dead Horse Point down to 1 m against the reference tile? Or strike the 1 m half of the arm rule and judge the 1 m level only at G1?
+2. Step 1.4 and step 1.6: the column arm cannot be run (no rock column with a citable contact elevation at any exam window) and the probe shows the beds channel cannot place cliffs. Strike the column arm, keep beds dropped, and reduce step 1.6 to drawing the panel by the ordinary path?
+3. Training is not approved. With the beds channel dead in the exported models, rock structure can reach the nets in stage A only through the coarse parent (step 1.5). Stage B of rule R7 remains the owner's call.
+4. The world's canyon at the 2A pin is deeper than the reference (1,290 m of relief in the 10 km square against about 710 m at Dead Horse Point). A river pass cannot make it shallower. Accept a deeper canyon judged for its forms, or approve another pin?
+5. The two budgets of rule R13 (30 s for the world build; block times not more than 10 % above the frozen table) are my proposal. The owner can set other numbers.
 
 ## Notes for the next session
 
@@ -89,6 +93,7 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 - Scratch and outputs: `build/atlas/`. Run log: `build/atlas/run_log.md`.
 - Disk is under the owner's 1 TB line (400 GiB free). No downloads.
 - Timings taken at 22:26 on 2 Dec for the real-time question (timing only, nothing kept; rule R13 quotes them): world build and load 2.7 s; whole world read at 240 m (640 x 640 cells) 5.8 s; the implicit river solver on that grid 51 ms per 2,500-year step (62 ms with its talus step), so 250 kyr in 5 to 6 s; one 256 x 256 cascade block 0.65 s at 7.5 m and 0.37 s at 1.875 m. The explicit cliff solver costs 3.7 ms per one-year step on 48,000 cells.
+- Exam fixtures: `build/stage_f_fixtures/` (`exam_windows.npz` is the only one with an input independent of its truth). The streamer takes real ground through `earth_source` (any object with `family`, `h240`, `rivers_world_m`) and `set_refined(30, ...)`; `set_beds_supply` fills the beds channel under `as_trained_inputs`.
 - Read the clock (`date`) before writing a time in this file or in the run log. Several earlier times were written from memory and were wrong.
 - The paper's PDF with its figures is at `build/review_2026-12-02/sources/pdfs3/ward.pdf` (Figures 12 to 14 on pages 14 to 16).
 
@@ -102,4 +107,8 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Next action
 
-Step 1.4: find what the exam fixtures hold for plateau and canyon windows (`stage_f/exam.py`, `exam30.py`, `exam_walk.py`), how each exported model is called there, and how the `beds` channel is made; then write `stage_f/atlas_exam.py` for the three arms.
+Wait for the owner's answer to open questions 1 and 2. Nothing is running.
+
+- If the download is approved: fetch the one tile into `build/atlas/data/`, add a `chain_dhp` run to `stage_f/atlas_exam.py` (Copernicus 30 m around the Dead Horse Point tile, then 7.5, 1.875 and 0.47 m through the streamer; alarms at 7.5 m and 1 m against the windows of contract appendix B), post its sheets, and close step 1.4.
+- If not: record the owner's wording in the contract's Changes, close step 1.4 with the evidence that exists, and start step 1.5.
+- Step 1.5 starts from this fact: real plateau ground at 240 m already holds its scarps as steps between level benches, and the models turn those into cliffs. The world's 240 m ground at the pin has no such steps.
