@@ -346,6 +346,7 @@ class InfiniteTerrainStreamer:
         self,
         world: WB.World960 | None = None,
         earth_source: EarthGeoTIFFSource | None = None,
+        world_store=None,
         world_rivers: list[dict] | None = None,
         seed: int = 42,
         mode_30m: str = "unified_ane",     # "unified_ane" (20ms 1-step ANE) | "unified_neural" (16-step teacher) | "hybrid_neural" | "sota_physics" | "hybrid_ane" | "hybrid_torch"
@@ -373,10 +374,11 @@ class InfiniteTerrainStreamer:
         as_trained_inputs: bool = False,
     ):
         import torch
-        if world is None and earth_source is None:
-            raise ValueError("Provide either `world` (World960) or `earth_source` (EarthGeoTIFFSource)")
+        if world is None and earth_source is None and world_store is None:
+            raise ValueError("Provide `world` (World960), `earth_source` (EarthGeoTIFFSource), or `world_store` (WorldStore240Source)")
         self.world = world
         self.earth = earth_source
+        self.world_store = world_store
         self.seed = int(seed)
         self._g2_dir = Path(g2_dir)
         self._g2_ane_dir = Path(g2_ane_dir)
@@ -475,6 +477,8 @@ class InfiniteTerrainStreamer:
         self.cache_walk05.clear()
 
     def family_at(self, wx_m: float, wy_m: float) -> str:
+        if self.world_store is not None:
+            return self.world_store.family_at(wx_m, wy_m)
         if self.world is not None:
             return self.world.family_at_world_m(wx_m, wy_m, radius_m=4000.0)
         return self.earth.family if self.earth is not None else "canyon"
@@ -634,6 +638,8 @@ class InfiniteTerrainStreamer:
 
     def sample_240_patch(self, ix0: int, iy0: int, w: int, h: int) -> np.ndarray:
         """Query an arbitrary `(h, w)` grid of 240 m heights starting at integer 240 m pixel `(ix0, iy0)`."""
+        if self.world_store is not None:
+            return self.world_store.sample_240(ix0, iy0, w, h)
         if self.earth is not None:
             H2, W2 = self.earth.h240.shape
             ys = np.clip(np.arange(iy0, iy0 + h), 0, H2 - 1)
@@ -803,12 +809,20 @@ class InfiniteTerrainStreamer:
         sk0_w = np.clip((sk_w - sk_w.mean()) / skel_div, -30.0, 30.0).astype(np.float32)
 
         # Full-grid 64x64 -> 512x512 align_corners=False bilinear drainage & water/coast mask cropped to [128:384]
-        area240 = L30.area240_m2(s240_64)
+        if self.world_store is not None and self.world_store.use_world_drainage:
+            area240 = self.world_store.area240_m2_patch(ox240, oy240, s240_64)
+        else:
+            area240 = L30.area240_m2(s240_64)
         log_a = np.log10(np.maximum(area240, 1.0))
         dr_w = np.clip(_interp64_to_256_center(log_a) / 10.0, 0.0, 2.0).astype(np.float32)
 
-        # Water/coast mask matching lv30_inputs.water_coast_mask_t (Ch 6 = blur_plane = 0.0, Ch 7 = wat_w!)
-        w240 = ndimage.gaussian_filter((s240_64 <= 0.5).astype(np.float64), 1.0, mode="mirror")
+        # Water/coast mask matching lv30_inputs.water_coast_mask_t (Ch 6 = blur_plane = 0.0, Ch 7 = wat_w!).
+        # On a world store with land7.npy, never treat below-sea-level dry basins (Death Valley, Mars) as ocean!
+        if self.world_store is not None:
+            sea240 = self.world_store.sea_mask_240(ox240, oy240, 64, 64, s240_64)
+        else:
+            sea240 = (s240_64 <= 0.5).astype(np.float64)
+        w240 = ndimage.gaussian_filter(sea240, 1.0, mode="mirror")
         wat_w = np.clip(_interp64_to_256_center(w240), 0.0, 1.0).astype(np.float32)
         ones_w = np.ones((TILE, TILE), dtype=np.float32)
         zeros_w = np.zeros((TILE, TILE), dtype=np.float32)
@@ -935,8 +949,9 @@ class InfiniteTerrainStreamer:
             h30_raw = self._apply_downward_river_carve(h30_raw, h_macro, s_pad[sl, sl], px0, py0)
             h30 = h30_raw.astype(np.float32)
 
-        # Keep strictly open ocean glassy flat
-        h30 = np.where(h_macro <= -2.0, np.minimum(h30, -0.5), h30).astype(np.float32)
+        # Keep strictly open ocean glassy flat (never clamp dry below-sea-level basins when land7 is known)
+        sea_clamp = (h_macro <= -2.0) & (wat_w > 0.5) if self.world_store is not None else (h_macro <= -2.0)
+        h30 = np.where(sea_clamp, np.minimum(h30, -0.5), h30).astype(np.float32)
         dt_nn = (time.perf_counter() - t1) * 1000.0
         self.stats["neural_30_ms"].append(dt_nn)
         self.cache_30.put(key, h30)
@@ -1082,7 +1097,8 @@ class InfiniteTerrainStreamer:
         y_pred = self._lv75_ane.predict(x_raw, cv[None])
         self.stats["ane_75_ms"].append(self._lv75_ane.last_ms)
         h75 = (cop7 + c_mean + y_pred * (sc * y_scale)).astype(np.float32)
-        h75 = np.where((cop7 + c_mean) <= -1.0, np.minimum(h75, -0.25), h75).astype(np.float32)
+        if self.world_store is None or self.world_store.is_sea_at(cx_m, cy_m):
+            h75 = np.where((cop7 + c_mean) <= -1.0, np.minimum(h75, -0.25), h75).astype(np.float32)
         self.cache_75.put(key, h75)
         return h75
 
@@ -1167,7 +1183,8 @@ class InfiniteTerrainStreamer:
         ], axis=0)[None]
         y_pred = self._lv_walk_ane.predict(x_raw, cv[None])
         h_fine = (up4_w + c_mean + y_pred * (dx_m * sc_rel * y_scale)).astype(np.float32)
-        h_fine = np.where((up4_w + c_mean) <= -0.5, np.minimum(h_fine, -0.1), h_fine).astype(np.float32)
+        if self.world_store is None or self.world_store.is_sea_at(cx_m, cy_m):
+            h_fine = np.where((up4_w + c_mean) <= -0.5, np.minimum(h_fine, -0.1), h_fine).astype(np.float32)
         return h_fine
 
     def _get_walk2_tile(self, tx: int, ty: int) -> np.ndarray:
@@ -1197,8 +1214,12 @@ class InfiniteTerrainStreamer:
         ox2 = tx * (STRIDE // 4) - 16
         oy2 = ty * (STRIDE // 4) - 16
         c2 = self.sample_walk2_patch(ox2, oy2, 96, 96)
-        if self.as_trained_inputs:
-            # Honor each model's exact meta: v5 sets cascade_pass2_amount=0.5, v2 omits it (amount_told=False).
+        from_refined = self._refined_window(1.875, "H", ox2, oy2, 96, 96) is not None
+        if from_refined:
+            # Refined/real 1.875 m input was not softened by Pass 1; keep Pass 2 unboosted (amount_told=False).
+            amt_arg = None
+        elif self.as_trained_inputs:
+            # Honor each model's exact meta on 2-pass cascade: v5 sets cascade_pass2_amount=0.5, v2 omits it.
             amt_arg = None if p2_meta is None else float(p2_meta)
         else:
             # Slope-gated walkable 0.469m roughness: keeps flat sandy mesa tops silky smooth while sharpening rock cliffs!
