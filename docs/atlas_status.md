@@ -4,11 +4,9 @@ Read `docs/atlas_contract.md` first. This file says where the work stands. It is
 
 ## Current step
 
-**1.4** of the rewritten contract: ladder exam of the trained nets on real plateau ground (milestone M1). **Open and stopped** on 3 Dec at 09:44: the step cannot be finished as written without the owner's approval (a download, or a change of the step). A stop report is posted in the conversation. Evidence so far: `docs/evidence/2026-12-03-atlas-m1-1.4/`.
+**1.5** of milestone M1 as rewritten on 3 Dec (the canyon vertical slice): the world state in one place. **Not started.** Nothing is running.
 
-What was run: the 7.5 m rung on 17 held-out plateau windows (beds dropped, beds from the truth), a probe of how far the beds channel moves the 7.5 m and walk models, and one chained test from Copernicus at 240 m on the Grand Canyon tile. What was not: the column arm, the 30 m and walk rungs against an honest truth, and the 1 m half of the arm rule.
-
-What it found: the beds channel is not a lever (all-one beds lifts steep ground at the 2A pin from 3.3 % to 4.4 % at 7.5 m; real ground has 10 to 13 %), and cliffs at 7.5 m and below follow the 30 m parent.
+On 3 Dec the owner redirected the work to a full unified stack: physics and models together at every level of detail, whole-world tectonics, fine ground physics for cliffs, a volumetric world. `docs/terrain_stack.md` is the design. The contract's milestone M1 is now one slice of that stack through every layer, ending in panel 2A: steps 1.5 (world state), 1.6 (world-scale uplift, rock and rivers), 1.7 (scarps at 30 m), 1.8 (cliffs and benches down to 0.47 m), 1.9 (one alcove in 3D), 1.10 (the panel), 1.11 (gate G1).
 
 ## Closed steps
 
@@ -27,7 +25,8 @@ What it found: the beds channel is not a lever (all-one beds lifts steep ground 
 | 0.7 | 2 Dec 20:50 | Baseline sheet and level ladder in `docs/evidence/2026-12-02-atlas-baseline/` (commit `9991e03`), made by `python stage_f/atlas_sheet.py baseline2a` at `5f32f5e`. At 240 m the world is a plateau at about 2,300 m cut by one canyon about 1,700 m deep with unstepped walls; benches, cliff lines and tributary canyons are missing there. (The first write-up misread the hillshade as a plain with a ridge; corrected at step 1.1.) |
 | 1.1 | 2 Dec 21:06 | Column, datum and unit lookup in commits `cf6414f` (engine), `ac316cd` (world settings), `c1ddda6` and `35d5c51` (old columns and their users removed), `3da6698` (native function tagged). Evidence in `docs/evidence/2026-12-02-atlas-m1-1.1/` (commit `3e4287c`), made by `python stage_f/atlas_geology.py sections2a`. Lint: 0 untagged in `yomi_lithology.h`, `engine.py` and `atlas_geology.py`. The 960 m heights are unchanged. |
 | 1.2 | 2 Dec 21:15 | Table and measurements in `docs/evidence/2026-12-02-atlas-m1-1.2/`. Fixes in `stage_f/infinite_streamer.py` behind `as_trained_inputs` (off by default); refined levels stored by world position with `set_refined`; `physics/nested_state.py` deleted. |
-| 1.3 (rewrite) | 3 Dec 09:31 | Offline cliff solvers deleted (`physics/cliff_retreat.py`, the cliff runs of `stage_f/atlas_canonical.py`, `physics/native/yomi_cliff_bench.h` with its bindings), one commit per file. `stage_f/atlas_timing.py`; timing table frozen in contract appendix B; order test exactly zero at the 2A pin. Evidence: `docs/evidence/2026-12-03-atlas-m1-1.3/`. |
+| 1.3 | 3 Dec 09:31 | Offline cliff solvers deleted (`physics/cliff_retreat.py`, the cliff runs of `stage_f/atlas_canonical.py`, `physics/native/yomi_cliff_bench.h` with its bindings), one commit per file. `stage_f/atlas_timing.py`; timing table frozen in contract appendix B; order test exactly zero at the 2A pin. Evidence: `docs/evidence/2026-12-03-atlas-m1-1.3/`. |
+| 1.4 | 3 Dec 10:14, by the change of milestone | Exam of the trained nets as far as it could be run: the 7.5 m rung on 17 held-out plateau windows (beds dropped, beds from the truth), a probe of the beds channel on the 7.5 m and walk models, one chained test from Copernicus at 240 m on the Grand Canyon tile. Not run: the column arm, the 30 m and walk rungs against a truth independent of their input, anything at 1 m. Found: the beds channel is not a lever (all-one beds lifts ground over 50 degrees at the 2A pin from 3.3 % to 4.4 % at 7.5 m; real ground has 10 to 13 %); cliffs at 7.5 m and finer follow the 30 m parent; given real coarse ground the nets draw about the right amount of steep ground. Evidence: `docs/evidence/2026-12-03-atlas-m1-1.4/`. |
 
 The status file was not updated at the exits of steps 0.3, 0.4 and 0.5 as the goal requires. Their rows were added at the exit of 0.6.
 
@@ -35,7 +34,7 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Attempts used
 
-- None on the rewritten steps.
+- None on steps 1.5 to 1.11.
 - First version, step 1.3 (dropped by the rewrite), attempt 1 (2 Dec, 21:27 to 22:22). The paper's rule set written anew in `physics/cliff_retreat.py`, with the slope-threshold rule and the present undermining rule as two failure rules. T0 passes. T1 fails for both: no finished run has one cliff on more than 4 % of transects; in the 2,000 m wide slope-threshold runs the caprock is gone by 300 kyr; the turned undermining run shows a comb. T3 and T4 cannot be judged, T5 was not run. Four of eleven runs were stopped unfinished. Cause of the collapse not diagnosed. Evidence: `docs/evidence/2026-12-02-atlas-m1-1.3/`.
 
 ## Frozen values
@@ -45,20 +44,20 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 - Ring rule: `stage_f/atlas_sheet.py` (world cells of 0.94, 1.875, 3.75, 7.5, 15, 30 m and real cells of 1, 2, 4, 8, 16, 32 m; each ring ends where one cell spans one pixel; off-frame margin 3 %; shadows from outside the frame from one 60 m grid, 7.68 km either side of the camera). Set at step 0.7 before any picture existed, to fit the 1.8 M quad guard.
 - 2A baseline views: `docs/evidence/2026-12-02-atlas-baseline/baseline_2a_log.json`.
 - Pins: `stage_f/atlas_frame.py`, as found at the handover.
-- Block times and world build time: contract appendix B (3 Dec), from `python stage_f/atlas_timing.py budgets`. Limit: 1.10 times the 2A-path medians.
+- Block times and world build time: contract appendix B (3 Dec), from `python stage_f/atlas_timing.py budgets`. Limit for a block with its local pass: twice the 2A-path medians (rule R13 as changed on 3 Dec).
 - Rock column and datum: `PLATEAU_COLUMN` in `physics/engine.py`; datum (108960, 127200, 2310) on the top of the Kayenta Formation, set in `stage_g/world_builder.py`. Choices that depart from the sources: `docs/atlas_deviations.md`.
 
 ## Readings of the contract made so far (the owner can overrule any of them)
 
 1. Lint: the trained cascade files carry one file-level declaration instead of a tag on every call, because `docs/training_recipe.md` governs them and they are not edited here.
-2. Lint: `stage_g/world_builder.py` (264 untagged calls) is not on the 2A path. It builds the 960 m world that step 1.4 treats as a fixed boundary. It stays in the ledger as debt under "world".
+2. Lint: `stage_g/world_builder.py` (264 untagged calls) is not on the 2A path. It stays in the ledger as debt under "world" until the whole-world tectonics milestone. What step 1.6 adds to it for the plateau is tagged like any file on the 2A path.
 3. Lint: the Blender script is on the 2A path for shaping calls. Rule R1 for a 2A picture is checked on the render job itself (`atlas_sheet.audit_job`: clay ground, one sun, sky, nothing else), not by counting effect names in a script that also serves the cave renderer.
 4. Alarms: the window is a fixed 3.84 km square (contract Changes, step 0.4).
 5. Step 0.6: where a file had no separable solver, only its short rules were kept (contract Changes, step 0.6).
 6. Quad limit: the Blender script refuses a job whose heightfields total more than 1.8 M quads. That is stricter than "1.8 M per heightfield" and is kept.
 7. Step 1.1: erodibility and the cliff flag are carried by two rock classes (Ward, Berlin & Anderson 2011, Table III), not by a number per unit. Joint spacing and parting are unset because no source has been read. This is a gap against the step as written.
 8. Step 1.1: the datum is the top of the Kayenta Formation at the highest 960 m cell within five cells of the 2A pin. It uses the pin to choose a world point, and nothing else of the panel.
-9. Step 1.1: plate 2A of the atlas script is a placeholder until step 1.6 of the rewritten contract, and the handover's proof driver is deleted. `refine_canyon_nested` is kept but nothing calls it.
+9. Step 1.1: plate 2A of the atlas script is a placeholder until step 1.10 of the contract, and the handover's proof driver is deleted. `refine_canyon_nested` is kept but nothing calls it.
 10. Step 1.2: the lithology cannot give the share of steep ground by elevation, so the beds channel is dropped (zeros, told 0), as R7 prescribes.
 11. Step 1.2: the fixes sit behind one switch that is off by default, so other panels keep the ground they had. The owner decides at G1 whether it becomes the only path.
 12. Step 1.2: `physics/nested_state.py` is deleted although appendix A said keep (contract Changes, step 1.2).
@@ -78,11 +77,11 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Open questions for the owner
 
-1. Step 1.4: approve the download of one Copernicus 30 m tile (`Copernicus_DSM_COG_10_N38_00_W110_00_DEM.tif`, public Copernicus GLO-30 bucket, size not checked, expected about 40 MB) so that the chained path can be examined at Dead Horse Point down to 1 m against the reference tile? Or strike the 1 m half of the arm rule and judge the 1 m level only at G1?
-2. Step 1.4 and step 1.6: the column arm cannot be run (no rock column with a citable contact elevation at any exam window) and the probe shows the beds channel cannot place cliffs. Strike the column arm, keep beds dropped, and reduce step 1.6 to drawing the panel by the ordinary path?
-3. Training is not approved. With the beds channel dead in the exported models, rock structure can reach the nets in stage A only through the coarse parent (step 1.5). Stage B of rule R7 remains the owner's call.
-4. The world's canyon at the 2A pin is deeper than the reference (1,290 m of relief in the 10 km square against about 710 m at Dead Horse Point). A river pass cannot make it shallower. Accept a deeper canyon judged for its forms, or approve another pin?
-5. The two budgets of rule R13 (30 s for the world build; block times not more than 10 % above the frozen table) are my proposal. The owner can set other numbers.
+1. The world's canyon at the 2A pin is deeper than the reference (1,290 m of relief in the 10 km square against about 710 m at Dead Horse Point). Accept a deeper canyon judged for its forms, approve another pin, or let step 1.6 rebuild the province far enough to change it?
+2. The budgets of rule R13 are my proposal: 30 s for the world build; a block with its local pass at most twice the frozen block time; the volume budget measured when the first volume exists. The owner can set other numbers.
+3. Training is not approved. The beds input is dead in the exported models, so rock reaches the nets only through their parent ground. Stage B of rule R7 (a rock input the nets respond to) remains the owner's call.
+4. Sources. Uplift and base-level history for the Colorado Plateau, and a process for 3D alcoves, have to be found and read before steps 1.6 and 1.9. Reading on the web needs no approval; saving a paper into `build/` is a download and is asked for first.
+5. The two cliff solvers deleted on 3 Dec are in git history (`physics/cliff_retreat.py`, deleted in `b91d922`, the version that ran is at `6eb08dd`; `physics/native/yomi_cliff_bench.h`, deleted in `92504a8`). Neither passed its test. Step 1.8 may start from the first.
 
 ## Notes for the next session
 
@@ -99,16 +98,14 @@ The closing times of steps 1.1 and 1.2 were first written without reading the cl
 
 ## Findings that later steps must face
 
-- The plateau top is level at about 2,300 m while the beds dip at 1.75 degrees, so it cuts across about 415 m of section in 13 km east of the pin. 45 % of the ground above 2,200 m in the 30.7 km square lies on slope-class units. The 960 m state that holds it there is frozen. Step 1.5 has to say what a whole-world pass does with that.
+- The plateau top is level at about 2,300 m while the beds dip at 1.75 degrees, so it cuts across about 415 m of section in 13 km east of the pin. 45 % of the ground above 2,200 m in the 30.7 km square lies on slope-class units. Step 1.6 has to face that.
 - The canyon at the pin exposes about 1,000 m of section, down into the upper Hermosa. The real square has 710 m of relief.
 - A fault with 190 m of throw passes about 250 m from the pin and is drawn by the lithology function as a bend about a kilometre wide.
-- The 7.5 m net's drainage plane needs the upstream area of each 30 m cell with the area entering the block included. Under rule R13 no 30 m window is stored, so that area has to come from a whole-world grid made at world build. Steps 1.5 and 1.6 must settle how; `set_refined` may then hold whole-world levels only.
-- The river pass of step 1.5 must take rock from the lithology function at the current surface, not from a column of its own. The exam fixtures for step 1.4 are those of `stage_f/exam.py`, `stage_f/exam30.py` and `stage_f/exam_walk.py`; a held-out 7.5 m box `canyonlands-x61y426` lies next to the Dead Horse Point tile.
+- The 7.5 m net's drainage plane needs the upstream area of each 30 m cell with the area entering the block included. No 30 m window is stored, so that area has to come from the whole-world 240 m grid made at world build. Step 1.5 settles how, and `set_refined` goes from the slice path.
+- The river pass of step 1.6 must take rock from the lithology function at the current surface, not from a column of its own. Of the exam fixtures only `exam_windows.npz` has an input independent of its truth.
+- Real plateau ground at 240 m already holds its scarps as steps between level benches, and the models turn those into cliffs. The world's 240 m ground at the pin has no such steps. That is what step 1.6 is for.
+- The models follow their parent closely and round rims. Each local pass (steps 1.7 and 1.8) works on ground the next model will soften again.
 
 ## Next action
 
-Wait for the owner's answer to open questions 1 and 2. Nothing is running.
-
-- If the download is approved: fetch the one tile into `build/atlas/data/`, add a `chain_dhp` run to `stage_f/atlas_exam.py` (Copernicus 30 m around the Dead Horse Point tile, then 7.5, 1.875 and 0.47 m through the streamer; alarms at 7.5 m and 1 m against the windows of contract appendix B), post its sheets, and close step 1.4.
-- If not: record the owner's wording in the contract's Changes, close step 1.4 with the evidence that exists, and start step 1.5.
-- Step 1.5 starts from this fact: real plateau ground at 240 m already holds its scarps as steps between level benches, and the models turn those into cliffs. The world's 240 m ground at the pin has no such steps.
+Start step 1.5: list every place the slice path reads or recomputes rock, uplift, climate, height and drainage area; put them in one world-state object written at build; draw and keep the 240 m level for the whole world; give the 7.5 m net's drainage plane the area entering its block from that grid; remove `set_refined` and the per-tile area from the slice path; then the timing table, the order test and the lint. No training, no download and no change to another panel's ground is approved.
