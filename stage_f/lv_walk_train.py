@@ -403,7 +403,12 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
             )
             c_b[idx_p1_g] = c_syn
             c_np = c_syn.detach().cpu().numpy()
-            ar_syn = np.stack([I.drain_log10_cells(c_np[j]).astype(np.float32) for j in range(len(c_np))], axis=0)
+            if len(c_np) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(len(c_np), 8)) as ex:
+                    ar_syn = np.stack(list(ex.map(lambda x: I.drain_log10_cells(x).astype(np.float32), [c_np[j] for j in range(len(c_np))])), axis=0)
+            else:
+                ar_syn = I.drain_log10_cells(c_np[0]).astype(np.float32)[None]
             ar_in = ar96.clone()
             ar_in[idx_p1_g] = torch.from_numpy(ar_syn).to(dev, non_blocking=True)
             is_syn_c = is_syn_c | do_p1_c
@@ -485,7 +490,8 @@ def assemble_gpu_batch_walk(r0, c96, ar96, beds256, cvec_base, dx_t, meta, drop,
     keep_all = keep(drop.get("all", 0.08))
     keep_hp = keep(drop.get("skel_hp", 0.10))
     keep_dr = keep(drop.get("drain", 0.25))
-    keep_bd = keep(drop.get("beds", 0.50))
+    # Never leak real GT cliff-bed profiles onto synthetic lv75/Pass-1 rollout rows!
+    keep_bd = keep(drop.get("beds", 0.50)) * (~is_syn_c.to(dev, non_blocking=True)).float()
     # Force keep_am=0 on Pass-1 synthetic & degraded rows so unconditioned denoiser learns full cascade recovery!
     keep_am = keep(drop.get("amount", 0.50)) * (~(is_syn_c | do_deg_c).to(dev, non_blocking=True)).float()
     keep_cl = keep(drop.get("climate", 0.20))

@@ -116,8 +116,9 @@ def main():
     ap.add_argument("--disc-lr", type=float, default=2e-4)
     ap.add_argument("--gan-w", type=float, default=0.02)
     ap.add_argument("--demgrad-w", type=float, default=0.02)
-    ap.add_argument("--sharp-w", type=float, default=0.15, help="Asymmetric 1-pixel edge/crest sharpness weight (unpaired-safe)")
-    ap.add_argument("--syn-sharp-w", type=float, default=0.0, help="Shift-invariant symmetric (deficit_mult=1.0) spectral/sharpness weight ONLY on is_syn cascade rows")
+    ap.add_argument("--sharp-w", type=float, default=0.15, help="Slope-separated (>=10 deg) 1-pixel edge/crest sharpness weight")
+    ap.add_argument("--syn-sharp-w", type=float, default=0.0, help="Shift-invariant slope-separated (>=10 deg, unpaired) sharpness weight ONLY on is_syn cascade rows")
+    ap.add_argument("--flat-w", type=float, default=0.0, help="Dual-bucket [0,2.5)+[2.5,5.0) deg flat-ground quietness weight across real and synthetic rows")
     ap.add_argument("--anchor-w", type=float, default=0.05)
     ap.add_argument("--huber-c", type=float, default=0.03)
     ap.add_argument("--student-steps", type=int, choices=(1, 2), default=1)
@@ -158,6 +159,8 @@ def main():
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    if a.exam_every and not a.dry_run and not EW.FIX.is_file():
+        raise FileNotFoundError(f"exam_walk fixture not found (set STAGE_F_FIXTURES or copy to {EW.FIX})")
     tdir = Path(a.teacher) if a.teacher else Path(a.teacher_ema).parent
     tmeta_p = Path(a.teacher_meta) if a.teacher_meta else (tdir / "meta.json")
     dev = device()
@@ -204,14 +207,18 @@ def main():
     elif a.pass1_ckpt == "live":
         pass1_net = eval_ema.net
         print(f"Using live updating student EMA for on-policy Pass-1 rollouts (prob={a.pass1_prob})", flush=True)
-    elif a.pass1_ckpt and Path(a.pass1_ckpt).is_file():
+    elif a.pass1_ckpt:
+        if not Path(a.pass1_ckpt).is_file():
+            raise FileNotFoundError(f"--pass1-ckpt not found: {a.pass1_ckpt}")
         pass1_net = make_net().eval()
         pass1_net.load_state_dict(load_weights(a.pass1_ckpt))
         set_requires_grad(pass1_net, False)
         print(f"Loaded frozen Pass-1 rollout ckpt: {a.pass1_ckpt} (prob={a.pass1_prob})", flush=True)
 
     lv75_net, lv75_meta = None, None
-    if a.lv75_onpolicy_ckpt and Path(a.lv75_onpolicy_ckpt).is_file() and a.lv75_onpolicy_prob > 0.0:
+    if a.lv75_onpolicy_ckpt and a.lv75_onpolicy_prob > 0.0:
+        if not Path(a.lv75_onpolicy_ckpt).is_file():
+            raise FileNotFoundError(f"--lv75-onpolicy-ckpt not found: {a.lv75_onpolicy_ckpt}")
         lv75_net, lv75_meta = OP.load_frozen_lv75(a.lv75_onpolicy_ckpt, a.lv75_onpolicy_meta or None, dev)
         print(f"Loaded frozen lv75 on-policy synthesizer: {a.lv75_onpolicy_ckpt} (prob={a.lv75_onpolicy_prob})", flush=True)
 
@@ -235,7 +242,7 @@ def main():
                 student_steps=int(a.student_steps), mid_sigma=float(a.mid_sigma),
                 blur_prob=float(a.blur_prob), scarce_share=float(a.scarce_share),
                 gan_w=a.gan_w, demgrad_w=a.demgrad_w, sharp_w=float(a.sharp_w), syn_sharp_w=float(a.syn_sharp_w),
-                anchor_w=a.anchor_w, ttur=a.ttur,
+                flat_w=float(a.flat_w), anchor_w=a.anchor_w, ttur=a.ttur,
                 pass1_prob=float(a.pass1_prob),
                 lv75_onpolicy=bool(lv75_net is not None), lv75_onpolicy_prob=float(a.lv75_onpolicy_prob),
                 zero_worldclim=True)
@@ -558,7 +565,7 @@ def main():
     if pass1_net is None and a.pass1_prob > 0.0:
         pass1_net = eval_ema.net
     t_log, nan_streak = time.time(), 0
-    seen_dmd, seen_gan, seen_dem, seen_sh, seen_anc, seen_f, seen_d = [], [], [], [], [], [], []
+    seen_dmd, seen_gan, seen_dem, seen_sh, seen_fl, seen_anc, seen_f, seen_d = [], [], [], [], [], [], [], []
     while dmd_done < a.dmd_steps:
         use_step2 = (a.student_steps >= 2)
         for _ in range(a.ttur):
@@ -586,7 +593,7 @@ def main():
             norm = (x_gen.detach() - d_real).abs().mean((1, 2, 3), keepdim=True).clamp(min=0.05)
             grad_dm = ((d_fake - d_real) / norm).clamp(-5.0, 5.0)
             dmd_tgt = (x_gen.detach() - grad_dm).detach()
-        syn_w_val = 0.65 if (a.demgrad_w > 0 or a.sharp_w > 0 or a.syn_sharp_w > 0) else 1.0
+        syn_w_val = 0.65 if (a.demgrad_w > 0 or a.sharp_w > 0 or a.syn_sharp_w > 0 or a.flat_w > 0) else 1.0
         w_syn = torch.where(is_syn, syn_w_val, 1.0).view(-1, 1, 1, 1)
         loss_dmd = 0.5 * (w_syn * ((x_gen - dmd_tgt) ** 2)).mean()
 
@@ -605,7 +612,9 @@ def main():
             loss_gan = sum(-lg.mean() for lg in lg_list) / len(lg_list)
 
         sref = (5.0 * dx_t / 30.0).clamp(min=0.04)
-        h_gen_r = _decode_rel_walk(x_gen, cond_sp, dx_t, meta) if (a.demgrad_w > 0 or a.sharp_w > 0 or a.syn_sharp_w > 0) else None
+        flat_eps = (0.008 * dx_t).clamp(min=0.004)
+        need_dem = (a.demgrad_w > 0 or a.sharp_w > 0 or a.syn_sharp_w > 0 or a.flat_w > 0)
+        h_gen_r = _decode_rel_walk(x_gen, cond_sp, dx_t, meta) if need_dem else None
         loss_dem = torch.zeros((), device=dev)
         if a.demgrad_w > 0:
             with torch.no_grad():
@@ -614,16 +623,32 @@ def main():
             loss_dem = OP.r3gan_g_loss(lr_dem, lf_dem)
 
         loss_sharp = torch.zeros((), device=dev)
-        if a.sharp_w > 0 and int(real_mask.sum()) >= 2:
-            loss_sharp = OP.pixel_sharpness_loss(
-                h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=sref[real_mask], deficit_mult=1.0,
-            )
+        loss_flat = torch.zeros((), device=dev)
+        if int(real_mask.sum()) >= 2:
+            if a.sharp_w > 0:
+                loss_sharp = OP.pixel_sharpness_loss(
+                    h_gen_r[real_mask], h_real_clean[real_mask], scale_ref=sref[real_mask],
+                    deficit_mult=1.0, overshoot_mult=1.0, dx=dx_t[real_mask], min_deg=10.0, slope_sigma=2.0, unpaired=False,
+                )
+            if a.flat_w > 0:
+                loss_flat = (
+                    OP.flat_quietness_loss(h_gen_r[real_mask], h_real_clean[real_mask], dx=dx_t[real_mask], min_deg=0.0, max_deg=2.5, eps=flat_eps[real_mask], unpaired=False, overshoot_mult=1.8, local_w=0.5)
+                    + OP.flat_quietness_loss(h_gen_r[real_mask], h_real_clean[real_mask], dx=dx_t[real_mask], min_deg=2.5, max_deg=5.0, eps=flat_eps[real_mask], unpaired=False, overshoot_mult=1.8, local_w=0.5)
+                )
 
         loss_syn_sharp = torch.zeros((), device=dev)
-        if a.syn_sharp_w > 0 and bool(is_syn.any()):
-            loss_syn_sharp = OP.pixel_sharpness_loss(
-                h_gen_r[is_syn], h_real_clean[is_syn], scale_ref=sref[is_syn], deficit_mult=1.0,
-            ) * is_syn.float().mean()
+        if bool(is_syn.any()):
+            syn_frac = is_syn.float().mean()
+            if a.syn_sharp_w > 0:
+                loss_syn_sharp = syn_frac * OP.pixel_sharpness_loss(
+                    h_gen_r[is_syn], h_real_clean[is_syn], scale_ref=sref[is_syn],
+                    deficit_mult=1.0, overshoot_mult=1.0, dx=dx_t[is_syn], min_deg=10.0, slope_sigma=2.0, unpaired=True,
+                )
+            if a.flat_w > 0:
+                loss_flat = loss_flat + syn_frac * (
+                    OP.flat_quietness_loss(h_gen_r[is_syn], h_real_clean[is_syn], dx=dx_t[is_syn], min_deg=0.0, max_deg=2.5, eps=flat_eps[is_syn], unpaired=True, overshoot_mult=1.8, local_w=0.5)
+                    + OP.flat_quietness_loss(h_gen_r[is_syn], h_real_clean[is_syn], dx=dx_t[is_syn], min_deg=2.5, max_deg=5.0, eps=flat_eps[is_syn], unpaired=True, overshoot_mult=1.8, local_w=0.5)
+                )
 
         loss_anc = torch.zeros((), device=dev)
         if a.anchor_w > 0:
@@ -633,7 +658,9 @@ def main():
             da = x_gen - x_anc
             loss_anc = (w_syn * (torch.sqrt(da ** 2 + a.huber_c ** 2) - a.huber_c)).mean()
 
-        loss_g = loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem + a.sharp_w * loss_sharp + a.syn_sharp_w * loss_syn_sharp + a.anchor_w * loss_anc
+        loss_g = (loss_dmd + a.gan_w * loss_gan + a.demgrad_w * loss_dem
+                  + a.sharp_w * loss_sharp + a.syn_sharp_w * loss_syn_sharp
+                  + a.flat_w * loss_flat + a.anchor_w * loss_anc)
         if not torch.isfinite(loss_g):
             nan_streak += 1
             if nan_streak >= 20:
@@ -657,14 +684,15 @@ def main():
         seen_gan.append(float(loss_gan.detach()))
         seen_dem.append(float(loss_dem.detach()))
         seen_sh.append(float((loss_sharp + loss_syn_sharp).detach()))
+        seen_fl.append(float(loss_flat.detach()))
         seen_anc.append(float(loss_anc.detach()))
 
         if dmd_done % a.log_every == 0 or dmd_done == a.dmd_steps:
             print(f"[Phase B walk] G={dmd_done:4d}/{a.dmd_steps} | dmd={np.mean(seen_dmd):.4f} "
-                  f"gan={np.mean(seen_gan):+.3f} dem={np.mean(seen_dem):.3f} sh={np.mean(seen_sh):.4f} anc={np.mean(seen_anc):.4f} | "
+                  f"gan={np.mean(seen_gan):+.3f} dem={np.mean(seen_dem):.3f} sh={np.mean(seen_sh):.4f} fl={np.mean(seen_fl):.4f} anc={np.mean(seen_anc):.4f} | "
                   f"fake={np.mean(seen_f):.4f} disc={np.mean(seen_d):.4f} | {(time.time()-t_log):.1f}s", flush=True)
             t_log = time.time()
-            seen_dmd, seen_gan, seen_dem, seen_sh, seen_anc, seen_f, seen_d = [], [], [], [], [], [], []
+            seen_dmd, seen_gan, seen_dem, seen_sh, seen_fl, seen_anc, seen_f, seen_d = [], [], [], [], [], [], [], []
 
         if a.exam_every and (dmd_done % a.exam_every == 0 or dmd_done == a.dmd_steps):
             sp = out / f"student-g{dmd_done}.pt"

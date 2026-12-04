@@ -105,29 +105,30 @@ def _laplacian(x: torch.Tensor, sl: slice = slice(8, -8)) -> torch.Tensor:
     return (p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2] + p[:, 1:-1, 2:] - 4.0 * x)[:, sl, sl]
 
 
-def _macro_slope2(h: torch.Tensor, dx: float, sigma: float = 4.0) -> torch.Tensor:
+def _macro_slope2(h: torch.Tensor, dx: float | torch.Tensor, sigma: float = 4.0) -> torch.Tensor:
     hs = _gauss_2d(h, float(sigma))
     ps = F.pad(hs[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
-    gx = 0.5 * (ps[:, 1:-1, 2:] - ps[:, 1:-1, :-2]) / float(dx)
-    gy = 0.5 * (ps[:, 2:, 1:-1] - ps[:, :-2, 1:-1]) / float(dx)
+    dx_v = dx.to(h.device, dtype=torch.float32).view(-1, 1, 1) if torch.is_tensor(dx) else float(dx)
+    gx = 0.5 * (ps[:, 1:-1, 2:] - ps[:, 1:-1, :-2]) / dx_v
+    gy = 0.5 * (ps[:, 2:, 1:-1] - ps[:, :-2, 1:-1]) / dx_v
     return gx * gx + gy * gy
 
 
 def pixel_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
                          scale_ref: float | torch.Tensor = 1.0,
                          deficit_mult: float = 1.8,
-                         dx: float = 0.0, min_deg: float = 0.0,
+                         dx: float | torch.Tensor = 0.0, min_deg: float = 0.0,
                          unpaired: bool = False,
                          overshoot_mult: float = 1.0,
                          slope_sigma: float = 4.0) -> torch.Tensor:
     """Scale-invariant 1-pixel edge, fine-octave, and sharp crest-peak matching (unpaired-safe!).
     When `min_deg > 0`, restricts sharpness strictly to macro slopes >= `min_deg` (using `dx` m pixel
-    spacing smoothed at `slope_sigma` cells) so flat ground stays solely under `flat_quietness_loss`."""
+    spacing — scalar or [B] tensor — smoothed at `slope_sigma` cells) so flat ground stays solely under `flat_quietness_loss`."""
     hg = h_gen.float()
     hr = h_real.float().detach()
     B = hg.shape[0]
     if torch.is_tensor(scale_ref):
-        eps = scale_ref.float().view(-1).clamp(min=0.02) * 0.15
+        eps = scale_ref.to(hg.device, dtype=torch.float32).view(-1).clamp(min=0.02) * 0.15
     else:
         eps = max(float(scale_ref), 0.02) * 0.15
 
@@ -138,7 +139,10 @@ def pixel_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
     lr = _laplacian(hr, sl)
 
     if float(min_deg) > 0.0:
-        if float(dx) <= 0.0:
+        if torch.is_tensor(dx):
+            if bool((dx <= 0.0).any()):
+                raise ValueError("dx tensor must be strictly > 0 when min_deg > 0")
+        elif float(dx) <= 0.0:
             raise ValueError(f"dx must be > 0 when min_deg > 0 (got dx={dx})")
         with torch.no_grad():
             tan_min2 = math.tan(math.radians(float(min_deg))) ** 2
@@ -182,15 +186,19 @@ def pixel_sharpness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
 
 
 def flat_quietness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
-                        dx: float = 30.0, max_deg: float = 3.0, eps: float = 0.03,
+                        dx: float | torch.Tensor = 30.0, max_deg: float = 3.0,
+                        eps: float | torch.Tensor = 0.03,
                         unpaired: bool = False, overshoot_mult: float = 1.0,
                         min_deg: float = 0.0, local_w: float = 0.5) -> torch.Tensor:
     """Strictly [min_deg, max_deg) macro-slope masked 1-pixel Laplacian RMS matching (zero cliff dulling).
-    Normalizes by valid flat tile count (`valid.sum()`) and adds an 8x8-block localized hotspot term
-    (`local_w`) so noisy flat pockets cannot hide inside tile-wide averages."""
+    Supports scalar or per-sample [B] tensor `dx` and `eps`. Normalizes by valid flat tile count
+    (`valid.sum()`) and adds an 8x8-block localized hotspot term (`local_w`) so noisy flat pockets
+    cannot hide inside tile-wide averages."""
     hg = h_gen.float()
     hr = h_real.float().detach()
     sl = slice(8, -8)
+    eps_1d = eps.to(hg.device, dtype=torch.float32).view(-1) if torch.is_tensor(eps) else float(eps)
+    eps_3d = eps_1d.view(-1, 1, 1) if torch.is_tensor(eps_1d) else eps_1d
 
     with torch.no_grad():
         tan_max2 = math.tan(math.radians(float(max_deg))) ** 2
@@ -219,7 +227,7 @@ def flat_quietness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
     lr = _laplacian(hr, sl)
     rms_g = torch.sqrt((lg * lg * fl_g).sum(dim=(1, 2)) / cnt_g.clamp(min=1.0) + 1e-8)
     rms_r = torch.sqrt((lr * lr * fl_r).sum(dim=(1, 2)) / cnt_r.clamp(min=1.0) + 1e-8)
-    d = torch.log(rms_g + float(eps)) - torch.log(rms_r + float(eps))
+    d = torch.log(rms_g + eps_1d) - torch.log(rms_r + eps_1d)
     err = torch.where(d > 0.0, float(overshoot_mult) * d, -d)
     v = valid.float()
     loss_glob = (err * v).sum() / v.sum().clamp(min=1.0)
@@ -242,7 +250,7 @@ def flat_quietness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
         if bool(bvalid.any()):
             hot_g = ((blk_rms_g.pow(4) * bm_g).sum(dim=(1, 2)) / bc_g.clamp(min=1.0) + 1e-10).pow(0.25)
             hot_r = ((blk_rms_r.pow(4) * bm_r).sum(dim=(1, 2)) / bc_r.clamp(min=1.0) + 1e-10).pow(0.25)
-            bd = torch.log(hot_g + float(eps)) - torch.log(hot_r + float(eps))
+            bd = torch.log(hot_g + eps_1d) - torch.log(hot_r + eps_1d)
             berr = torch.where(bd > 0.0, float(overshoot_mult) * bd, -bd)
             bv = bvalid.float()
             loss_loc = (berr * bv).sum() / bv.sum().clamp(min=1.0)
@@ -251,7 +259,7 @@ def flat_quietness_loss(h_gen: torch.Tensor, h_real: torch.Tensor,
         bcnt = bmask.sum(dim=(1, 2))
         bvalid = valid & (bcnt >= 2.0)
         if bool(bvalid.any()):
-            bd = torch.log(blk_rms_g + float(eps)) - torch.log(blk_rms_r + float(eps))
+            bd = torch.log(blk_rms_g + eps_3d) - torch.log(blk_rms_r + eps_3d)
             berr = torch.where(bd > 0.0, float(overshoot_mult) * bd, -bd)
             err_loc = ((berr.pow(4) * bmask).sum(dim=(1, 2)) / bcnt.clamp(min=1.0) + 1e-10).pow(0.25)
             bv = bvalid.float()
@@ -585,9 +593,11 @@ def synthesize_lv75_c8_gpu(lv75_net, lv75_meta: dict, c96: torch.Tensor,
     s_pad = torch.sqrt(LI.gauss_t(hp_pad ** 2, bd_c).clamp(min=sf_c ** 2))
     sl = slice(LI.MARGIN7, LI.MARGIN7 + 256)
     cop7 = cop_pad[:, sl, sl]
-    cop_hp = (hp_pad[:, sl, sl] / 20.0).clamp(-30.0, 30.0)
+    hp_div = float(lv75_meta.get("hp_div", 20.0))
+    skel_div = float(lv75_meta.get("skel_div", 200.0))
+    cop_hp = (hp_pad[:, sl, sl] / hp_div).clamp(-30.0, 30.0)
     sc = float(lv75_meta["a0"]) * s_pad[:, sl, sl] ** float(lv75_meta["beta"])
-    cop0 = ((cop7 - cop7.mean((-2, -1), keepdim=True)) / 200.0).clamp(-30.0, 30.0)
+    cop0 = ((cop7 - cop7.mean((-2, -1), keepdim=True)) / skel_div).clamp(-30.0, 30.0)
     lsc = (torch.log(sc.clamp(min=1e-5)) / 3.0).clamp(-4.0, 4.0)
     zeros = torch.zeros_like(cop0)
     # Keep drain=0, beds=0 cleanly (reflect-padded c30_96 would mirror watersheds)
