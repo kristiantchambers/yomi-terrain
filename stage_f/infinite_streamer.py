@@ -14,10 +14,10 @@ world-coordinate deterministic noise hashing, and seamless `stride=192 / 64-px t
                         * `"hybrid_neural"`: Fast physics-anchored SDEdit on 8-ch `lv30` + strictly downward river carving.
                         * `"hybrid_ane"` / `"hybrid_torch"`: Exported 11-ch Hybrid 30 m ANE `.mlmodelc` / PyTorch.
                         * `"sota_physics"`: Ultra-fast pure-physics `30 m` mode (`stage_f/hybrid_hydro.py`).
-  - Stage 4 (7.5 m):  Exported 100% Apple Neural Engine Core ML (`build/exports/lv75_v5_pure_s1_dyn/level_ane_s1.mlmodelc`,
-                      `~47 ms/tile`, exact `BAND=24, HP=8, s_floor=0.05`).
-  - Stage 5 (Walk):   Exported 100% Apple Neural Engine Core ML (`build/exports/lv_walk_v5_s1_dyn/level_ane_s1.mlmodelc`,
-                      `~51 ms/tile`, Pass 1 `1.875 m` -> Pass 2 `0.46875 m` with `cascade_pass2_amount=+0.50`).
+  - Stage 4 (7.5 m):  Exported 100% Apple Neural Engine Core ML (`build/exports/lv75_v5_onpolicy_s1_ane/level_ane_s1.mlmodelc`,
+                      `~22 ms/tile`, exact `BAND=24, HP=8, s_floor=0.05`).
+  - Stage 5 (Walk):   Exported 100% Apple Neural Engine Core ML (`build/exports/lv_walk_v5_onpolicy_s1_ane/level_ane_s1.mlmodelc`,
+                      `~28 ms/tile`, pure on-policy Pass 1 `1.875 m` -> Pass 2 `0.46875 m`, zero pass-2 boost hack).
 
 Supports O(1) random-access `query_region(scale, x0_m, y0_m, w_px, h_px)` at any world coordinate across
 BOTH Real-Earth bare-earth GeoTIFFs and Fictional Multi-Biome Worlds with continuous river splines!
@@ -57,6 +57,15 @@ import stage_g.world_builder as WB  # noqa: E402
 TILE = 256
 STRIDE = 192
 RAMP = TILE - STRIDE  # 64-px linear tent overlap!
+
+# Empirically calibrated per-biome 30 m roughness offsets on Earth (soft_dem == 0):
+# - granite_domes (-0.60): restores glacially-polished granite domes (Yosemite) while keeping walls sharp
+# - glacial (+0.20): crisps glacial cirque ridges & rocky alpine terrain (Devils Postpile)
+# All other biomes remain untouched (a_told = 0.0 -> bit-identical to lv30_amount=None).
+BIOME_LV30_AMOUNT: dict[str, float] = {
+    "granite_domes": -0.60,
+    "glacial": 0.20,
+}
 
 _INTERP_U256 = (np.arange(128, 384, dtype=np.float64) + 0.5) / 8.0 - 0.5
 _INTERP_YY256, _INTERP_XX256 = np.meshgrid(_INTERP_U256, _INTERP_U256, indexing="ij")
@@ -374,6 +383,7 @@ class InfiniteTerrainStreamer:
         use_crust_beds: bool = True,
         as_trained_inputs: bool = True,
         use_strata_physics: bool = True,
+        use_biome_lv30_amount: bool = True,
     ):
         import torch
         if world is None and earth_source is None and world_store is None:
@@ -420,6 +430,7 @@ class InfiniteTerrainStreamer:
         self.river_depth_mult = float(river_depth_mult)
         self.use_crust_beds = bool(use_crust_beds)
         self.use_strata_physics = bool(use_strata_physics)
+        self.use_biome_lv30_amount = bool(use_biome_lv30_amount)
         # True: the nets below 30 m get their inputs as training built them (docs/atlas_contract.md, step 1.2):
         # the beds channel dropped, drainage upsampled on cell centres, the walk clamps of lv_walk_train.py, the
         # second walk pass told the fixed amount of its meta, and the 7.5 m net's drainage area taken from a
@@ -529,6 +540,22 @@ class InfiniteTerrainStreamer:
         if self.world_store is not None:
             return self.world_store.family_weights_at(wx_m, wy_m)
         return {self.family_at(wx_m, wy_m): 1.0}
+
+    def _earth_weight_at(self, wx_m: float, wy_m: float) -> float:
+        """Continuous bilinear Earth indicator in [0, 1] (`soft_dem_u8 == 0` -> 1.0, Mars `soft_dem_u8 > 0` -> 0.0)."""
+        ws = self.world_store
+        if ws is None:
+            return 1.0
+        vz = float(np.clip(wy_m / ws.cell7_m - 0.5 - ws.orig_z, 0.0, ws.H7 - 1.0))
+        vx = float(np.clip(wx_m / ws.cell7_m - 0.5 - ws.orig_x, 0.0, ws.W7 - 1.0))
+        z0 = min(int(math.floor(vz)), ws.H7 - 2)
+        x0 = min(int(math.floor(vx)), ws.W7 - 2)
+        fz, fx = vz - z0, vx - x0
+        e00 = 1.0 if (int(ws.soft_dem_u8[z0, x0]) == 0 and float(ws.sea_level[z0, x0]) == 0.0) else 0.0
+        e01 = 1.0 if (int(ws.soft_dem_u8[z0, x0 + 1]) == 0 and float(ws.sea_level[z0, x0 + 1]) == 0.0) else 0.0
+        e10 = 1.0 if (int(ws.soft_dem_u8[z0 + 1, x0]) == 0 and float(ws.sea_level[z0 + 1, x0]) == 0.0) else 0.0
+        e11 = 1.0 if (int(ws.soft_dem_u8[z0 + 1, x0 + 1]) == 0 and float(ws.sea_level[z0 + 1, x0 + 1]) == 0.0) else 0.0
+        return float((1.0 - fz) * ((1.0 - fx) * e00 + fx * e01) + fz * ((1.0 - fx) * e10 + fx * e11))
 
     @staticmethod
     def _fill_family_cv(cv: np.ndarray, fam_list: list[str], weights: dict[str, float]) -> None:
@@ -942,14 +969,28 @@ class InfiniteTerrainStreamer:
         zeros_w = np.zeros((TILE, TILE), dtype=np.float32)
 
         fam_list = m.get("families", L30.FAMILIES)
+        fweights = self.family_weights_at(cx_m, cy_m)
         amt_v = self.lv30_amount
+        if amt_v is not None:
+            a_val, a_told = float(np.clip(amt_v, -2.5, 2.5)), 1.0
+        elif self.use_biome_lv30_amount and self.world_store is not None:
+            ew = self._earth_weight_at(cx_m, cy_m)
+            if ew > 1e-6:
+                a_told = min(1.0, ew * sum(wt for f, wt in fweights.items() if f in BIOME_LV30_AMOUNT))
+                a_val = ew * sum(wt * BIOME_LV30_AMOUNT[f] for f, wt in fweights.items() if f in BIOME_LV30_AMOUNT)
+            else:
+                a_val, a_told = 0.0, 0.0
+        else:
+            a_val, a_told = 0.0, 0.0
         cv = L30.build_cond_vec_np(
-            amount=(0.0 if amt_v is None else float(amt_v)),
-            amount_told=(amt_v is not None),
+            amount=0.0, amount_told=False,
             fam_idx=-1, family_keep=False,
             is_lidar=1.0, lidar_keep=True,
         )
-        self._fill_family_cv(cv, fam_list, self.family_weights_at(cx_m, cy_m))
+        if a_told > 0.0:
+            cv[0] = float(np.clip(a_val, -2.5, 2.5))
+            cv[1] = float(a_told)
+        self._fill_family_cv(cv, fam_list, fweights)
         z30 = _world_randn_jit(px0, py0, TILE, TILE, np.uint64(self.seed * 1000033 + 30))
 
         # Build exact 11-ch hybrid planes (Ch 8 = phys_norm clamped [-6,6], Ch 9 = river_sdf, Ch 10 = hydro_told)
