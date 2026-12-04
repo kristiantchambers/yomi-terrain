@@ -519,6 +519,68 @@ class InfiniteTerrainStreamer:
             return self.world.family_at_world_m(wx_m, wy_m, radius_m=4000.0)
         return self.earth.family if self.earth is not None else "canyon"
 
+    def family_weights_at(self, wx_m: float, wy_m: float) -> dict[str, float]:
+        if self.world_store is not None:
+            return self.world_store.family_weights_at(wx_m, wy_m)
+        return {self.family_at(wx_m, wy_m): 1.0}
+
+    @staticmethod
+    def _fill_family_cv(cv: np.ndarray, fam_list: list[str], weights: dict[str, float]) -> None:
+        """Populate conditioning vector family slots `cv[6:25]` smoothly from bilinear biome weights."""
+        cv[6:25] = 0.0
+        total = 0.0
+        for fname, wt in weights.items():
+            if fname in fam_list and wt > 0.0:
+                idx = fam_list.index(fname)
+                if 6 + idx < 25:
+                    cv[6 + idx] += float(wt)
+                    total += float(wt)
+        if total > 0.0:
+            cv[6:25] /= total
+            cv[25] = 1.0
+        else:
+            cv[25] = 0.0
+
+    def _apply_inland_lake_level(self, h: np.ndarray, ox_m: float, oz_m: float, dx_m: float) -> np.ndarray:
+        """Level verified flat inland lakes (e.g. Crater Lake) to their exact 240 m water datum using a
+        strictly monotonic, C^1 elevation-contour soft-floor water plane (`0 <= df/dd <= 1.06` everywhere)
+        so open water is glassy flat right up to the shoreline with zero 240 m grid seams and zero scarp overshoot."""
+        if self.world_store is None:
+            return h
+        res = self.world_store.lake_level_grid(ox_m, oz_m, dx_m, h.shape[1], h.shape[0])
+        if res is None:
+            return h
+        basin_w, z_lake = res
+        h64 = h.astype(np.float64)
+        z64 = z_lake.astype(np.float64)
+        bw = np.clip(basin_w.astype(np.float64), 0.0, 1.0)
+        d = h64 - z64
+        # Exact C^1 piecewise-quadratic soft-floor water plane with slope multiplier m(x) in [0, 1 + eps]:
+        #   - d <= d0             : f = 0,          f' = 0.00 (mirror-flat water; d0 absorbs sub-meter ripples)
+        #   - x in (0, w1]        : m ramps 0 -> 1+eps linearly
+        #   - x in (w1, w1+w2]    : m = 1+eps (gentle 6% catchup -> 3.3 deg shore stays <= 3.5 deg, zero scarp!)
+        #   - x in (w1+w2, x_end] : m ramps 1+eps -> 1.0 linearly, rejoining exact h (f == d, f' == 1.0)
+        d0 = 0.65 if dx_m >= 15.0 else 0.45
+        w1 = 2.5 if dx_m >= 15.0 else 2.0
+        w3 = 4.0
+        eps = 0.06
+        w2 = (d0 + 0.5 * w1 * (1.0 - eps) - 0.5 * eps * w3) / eps
+        s_hi = 1.0 + eps
+        x = d - d0
+        f1 = 0.5 * (s_hi / w1) * (x * x)
+        y1 = 0.5 * w1 * s_hi
+        f2 = y1 + s_hi * (x - w1)
+        y2 = y1 + s_hi * w2
+        t3 = x - (w1 + w2)
+        f3 = y2 + s_hi * t3 - 0.5 * (eps / w3) * (t3 * t3)
+        x_end = w1 + w2 + w3
+        f = np.where(
+            x <= 0.0, 0.0,
+            np.where(x <= w1, f1, np.where(x <= w1 + w2, f2, np.where(x <= x_end, f3, d))),
+        )
+        h_water = z64 + f
+        return ((1.0 - bw) * h64 + bw * h_water).astype(np.float32)
+
     # ---- Lazy Model Loaders ----
 
     def _ensure_g2(self):
@@ -853,25 +915,28 @@ class InfiniteTerrainStreamer:
         dr_w = np.clip(_interp64_to_256_center(log_a) / 10.0, 0.0, 2.0).astype(np.float32)
 
         # Water/coast mask matching lv30_inputs.water_coast_mask_t (Ch 6 = blur_plane = 0.0, Ch 7 = wat_w!).
-        # On a world store with land7.npy, never treat below-sea-level dry basins (Death Valley, Mars) as ocean!
+        # On a world store with land7.npy, never treat below-sea-level dry basins (Death Valley, Mars) as ocean,
+        # and include verified flat inland lakes (e.g. Crater Lake) so shore & water stay glassy flat.
         if self.world_store is not None:
             sea240 = self.world_store.sea_mask_240(ox240, oy240, 64, 64, s240_64)
+            lake240, _ = self.world_store.inland_lake_240(ox240, oy240, 64, 64)
+            water240 = np.maximum(sea240, lake240)
         else:
-            sea240 = (s240_64 <= 0.5).astype(np.float64)
-        w240 = ndimage.gaussian_filter(sea240, 1.0, mode="mirror")
+            water240 = (s240_64 <= 0.5).astype(np.float64)
+        w240 = ndimage.gaussian_filter(water240, 1.0, mode="mirror")
         wat_w = np.clip(_interp64_to_256_center(w240), 0.0, 1.0).astype(np.float32)
         ones_w = np.ones((TILE, TILE), dtype=np.float32)
         zeros_w = np.zeros((TILE, TILE), dtype=np.float32)
 
         fam_list = m.get("families", L30.FAMILIES)
-        fam_idx = fam_list.index(fam) if fam in fam_list else -1
         amt_v = self.lv30_amount
         cv = L30.build_cond_vec_np(
             amount=(0.0 if amt_v is None else float(amt_v)),
             amount_told=(amt_v is not None),
-            fam_idx=fam_idx, family_keep=(fam_idx >= 0),
+            fam_idx=-1, family_keep=False,
             is_lidar=1.0, lidar_keep=True,
         )
+        self._fill_family_cv(cv, fam_list, self.family_weights_at(cx_m, cy_m))
         z30 = _world_randn_jit(px0, py0, TILE, TILE, np.uint64(self.seed * 1000033 + 30))
 
         # Build exact 11-ch hybrid planes (Ch 8 = phys_norm clamped [-6,6], Ch 9 = river_sdf, Ch 10 = hydro_told)
@@ -985,9 +1050,15 @@ class InfiniteTerrainStreamer:
             h30_raw = self._apply_downward_river_carve(h30_raw, h_macro, s_pad[sl, sl], px0, py0)
             h30 = h30_raw.astype(np.float32)
 
-        # Keep strictly open ocean glassy flat (never clamp dry below-sea-level basins when land7 is known)
-        sea_clamp = (h_macro <= -2.0) & (wat_w > 0.5) if self.world_store is not None else (h_macro <= -2.0)
-        h30 = np.where(sea_clamp, np.minimum(h30, -0.5), h30).astype(np.float32)
+        # Keep strictly open ocean & flat inland lakes glassy flat (never clamp dry below-sea-level basins)
+        if self.world_store is not None:
+            slvl30 = self.world_store.sea_level_grid(px0 * 30.0, py0 * 30.0, 30.0, TILE, TILE)
+            sea_g = self.world_store.is_sea_grid(px0 * 30.0, py0 * 30.0, 30.0, TILE, TILE, h_m=h_macro)
+            if sea_g.any():
+                h30 = np.where(sea_g & (h_macro <= slvl30 - 2.0), np.minimum(h30, slvl30 - 0.5), h30).astype(np.float32)
+            h30 = self._apply_inland_lake_level(h30, px0 * 30.0, py0 * 30.0, 30.0)
+        else:
+            h30 = np.where(h_macro <= -2.0, np.minimum(h30, -0.5), h30).astype(np.float32)
         dt_nn = (time.perf_counter() - t1) * 1000.0
         self.stats["neural_30_ms"].append(dt_nn)
         self.cache_30.put(key, h30)
@@ -1089,13 +1160,40 @@ class InfiniteTerrainStreamer:
         sc = a0 * (s_pad[sl, sl] ** beta)
         lsc = np.clip(np.log(np.maximum(sc, 1e-6)) / 3.0, -4.0, 4.0)
 
-        # Fast Numba Priority-Flood D8 drainage on 128x128 @ 30m (area_m2 = acc * 900 m^2)
-        _, acc30 = HH.pf_d8_acc_jit(np.ascontiguousarray(c30, dtype=np.float64))
+        # Fast Numba Priority-Flood D8 drainage on 128x128 @ 30m (area_m2 = acc * 900 m^2),
+        # fused on major valley floors with world-aligned macro 240 m trunk drainage so continent-scale rivers
+        # keep true catchment scale seamlessly across tile boundaries (zero double-counting, zero cliff bleed).
+        area_hit = self._refined_window(30.0, "log_area", ox30, oy30, c30.shape[1], c30.shape[0]) if self.as_trained_inputs else None
+        c30_c = np.ascontiguousarray(c30, dtype=np.float64)
+        _, acc30 = HH.pf_d8_acc_jit(c30_c)
         log_a = np.log10(np.maximum(acc30 * 900.0, 900.0))
+        if area_hit is None and self.world_store is not None and self.world_store.use_world_drainage:
+            H30, W30 = c30_c.shape
+            bx0, bz0 = (ox30 // 8) - 2, (oy30 // 8) - 2
+            nw = ((ox30 + W30 - 1) // 8) - bx0 + 3
+            nh = ((oy30 + H30 - 1) // 8) - bz0 + 3
+            s240_tr = self.world_store.sample_240(bx0, bz0, nw, nh)
+            a240_tr = self.world_store.area240_m2_patch(bx0, bz0, s240_tr)
+            if float(a240_tr.max()) > 5.0e6:
+                a_cor = ndimage.maximum_filter(a240_tr, size=3, mode="nearest")
+                z_cor = ndimage.minimum_filter(s240_tr.astype(np.float64), size=3, mode="nearest")
+                log_cor = np.log10(np.maximum(a_cor, 900.0))
+                tr_w240 = np.clip((log_cor - 6.7) / 0.7, 0.0, 1.0)
+                gx = (ox30 + np.arange(W30, dtype=np.float64) + 0.5) / 8.0 - bx0 - 0.5
+                gz = (oy30 + np.arange(H30, dtype=np.float64) + 0.5) / 8.0 - bz0 - 0.5
+                ZZ, XX = np.meshgrid(gz, gx, indexing="ij")
+                log_tr = ndimage.map_coordinates(log_cor, [ZZ, XX], order=1, mode="nearest")
+                tr_w = np.clip(ndimage.map_coordinates(tr_w240, [ZZ, XX], order=1, mode="nearest"), 0.0, 1.0)
+                z_tr = ndimage.map_coordinates(z_cor, [ZZ, XX], order=1, mode="nearest")
+                # Confine trunk area strictly to the 30 m valley thalweg AND near the 240 m river floor elevation
+                h_min30 = ndimage.minimum_filter(c30_c, size=9, mode="nearest")
+                w_val = np.exp(-np.maximum(c30_c - h_min30, 0.0) / 3.5)
+                w_elev = np.exp(-np.maximum(c30_c - z_tr - 15.0, 0.0) / 10.0)
+                eff = tr_w * w_val * w_elev
+                log_a = log_a + eff * np.maximum(log_tr - log_a, 0.0)
         if self.as_trained_inputs:
             # Training took the area from the whole data tile, not from a truncated patch (level_data.py), and
             # upsampled it on cell centres (level_inputs.gpu_planes).
-            area_hit = self._refined_window(30.0, "log_area", ox30, oy30, c30.shape[1], c30.shape[0])
             if area_hit is not None:
                 log_a[area_hit[1], area_hit[2]] = area_hit[0]
             dr = np.clip(_bilinear_up4_centres(log_a[pad30:pad30 + 64, pad30:pad30 + 64]) / 10.0, 0.0, 2.0)
@@ -1128,10 +1226,7 @@ class InfiniteTerrainStreamer:
         ], axis=0)[None]
 
         cv = np.zeros(int(m["cond_dim"]), dtype=np.float32)
-        fam_idx = self._lv75_ane.families.index(fam) if fam in self._lv75_ane.families else -1
-        if fam_idx >= 0:
-            cv[6 + fam_idx] = 1.0
-            cv[25] = 1.0
+        self._fill_family_cv(cv, self._lv75_ane.families, self.family_weights_at(cx_m, cy_m))
 
         y_pred = self._lv75_ane.predict(x_raw, cv[None])
         self.stats["ane_75_ms"].append(self._lv75_ane.last_ms)
@@ -1139,9 +1234,12 @@ class InfiniteTerrainStreamer:
         if self.world_store is None:
             h75 = np.where((cop7 + c_mean) <= -1.0, np.minimum(h75, -0.25), h75).astype(np.float32)
         else:
-            sea_g = self.world_store.is_sea_grid(px0 * 7.5, py0 * 7.5, 7.5, TILE, TILE)
+            base75 = cop7 + c_mean
+            slvl75 = self.world_store.sea_level_grid(px0 * 7.5, py0 * 7.5, 7.5, TILE, TILE)
+            sea_g = self.world_store.is_sea_grid(px0 * 7.5, py0 * 7.5, 7.5, TILE, TILE, h_m=base75)
             if sea_g.any():
-                h75 = np.where(sea_g & ((cop7 + c_mean) <= -1.0), np.minimum(h75, -0.25), h75).astype(np.float32)
+                h75 = np.where(sea_g & (base75 <= slvl75 - 1.0), np.minimum(h75, slvl75 - 0.25), h75).astype(np.float32)
+            h75 = self._apply_inland_lake_level(h75, px0 * 7.5, py0 * 7.5, 7.5)
         self.cache_75.put(key, h75)
         return h75
 
@@ -1196,14 +1294,14 @@ class InfiniteTerrainStreamer:
         cx_m = (px0 + TILE * 0.5) * dx_m
         cy_m = (py0 + TILE * 0.5) * dx_m
         fam = self.family_at(cx_m, cy_m)
-        fam_idx = self._lv_walk_ane.families.index(fam) if fam in self._lv_walk_ane.families else -1
         cv = LWI.build_cond_vec_np(
             dx=dx_m,
             amount=(0.0 if amount is None else float(amount)),
             amount_told=(amount is not None),
-            fam_idx=fam_idx,
-            family_keep=(fam_idx >= 0),
+            fam_idx=-1,
+            family_keep=False,
         )
+        self._fill_family_cv(cv, self._lv_walk_ane.families, self.family_weights_at(cx_m, cy_m))
         # Live Unified 3D Subsurface Crust `beds` channel (locks 1.875m & 0.469m ANE micro-ledges to exact rock beds!)
         supplied = self.beds_supply(dx_m, up4_w + c_mean, px0 * dx_m, py0 * dx_m) if (
             self.as_trained_inputs and self.beds_supply is not None) else None
@@ -1229,9 +1327,12 @@ class InfiniteTerrainStreamer:
         if self.world_store is None:
             h_fine = np.where((up4_w + c_mean) <= -0.5, np.minimum(h_fine, -0.1), h_fine).astype(np.float32)
         else:
-            sea_g = self.world_store.is_sea_grid(px0 * dx_m, py0 * dx_m, dx_m, TILE, TILE)
+            base_w = up4_w + c_mean
+            slvl_w = self.world_store.sea_level_grid(px0 * dx_m, py0 * dx_m, dx_m, TILE, TILE)
+            sea_g = self.world_store.is_sea_grid(px0 * dx_m, py0 * dx_m, dx_m, TILE, TILE, h_m=base_w)
             if sea_g.any():
-                h_fine = np.where(sea_g & ((up4_w + c_mean) <= -0.5), np.minimum(h_fine, -0.1), h_fine).astype(np.float32)
+                h_fine = np.where(sea_g & (base_w <= slvl_w - 0.5), np.minimum(h_fine, slvl_w - 0.1), h_fine).astype(np.float32)
+            h_fine = self._apply_inland_lake_level(h_fine, px0 * dx_m, py0 * dx_m, dx_m)
         return h_fine
 
     def _get_walk2_tile(self, tx: int, ty: int) -> np.ndarray:
