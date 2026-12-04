@@ -398,8 +398,9 @@ class InfiniteTerrainStreamer:
         if lv30_ane_dir is not None:
             self._lv30_ane_dir = Path(lv30_ane_dir)
         else:
-            # Prefer strongest exported 1-step v5 ANE (g1800), falling back cleanly
+            # Prefer strongest exported 1-step v5 ANE (polish g2500 -> clean_b g1800), falling back cleanly
             for cand_30 in (
+                REPO / "build/exports/lv30_v5_polish_g2500_ane",
                 REPO / "build/exports/lv30_v5_g1800_ane",
                 REPO / "build/exports/lv30_v5_s1_ane",
                 REPO / "build/exports/lv30_v2_karst_ane",
@@ -408,7 +409,7 @@ class InfiniteTerrainStreamer:
                     self._lv30_ane_dir = cand_30
                     break
             else:
-                self._lv30_ane_dir = REPO / "build/exports/lv30_v5_g1800_ane"
+                self._lv30_ane_dir = REPO / "build/exports/lv30_v5_polish_g2500_ane"
         self.g2_mode = str(g2_mode)
         if self.g2_mode == "ane" and not (self._g2_ane_dir / "g2_v2_s2_s1_ane.mlmodelc").exists():
             self.g2_mode = "torch"
@@ -503,6 +504,7 @@ class InfiniteTerrainStreamer:
         self.cache_240 = _LRUCache(maxsize=64)
         self.cache_30_raw = _LRUCache(maxsize=128)
         self.cache_30 = _LRUCache(maxsize=128)
+        self.cache_75_raw = _LRUCache(maxsize=256)
         self.cache_75 = _LRUCache(maxsize=256)
         self.cache_walk2 = _LRUCache(maxsize=256)
         self.cache_walk05 = _LRUCache(maxsize=256)
@@ -525,6 +527,7 @@ class InfiniteTerrainStreamer:
         self._packed_rivers = HH.pack_world_rivers(self.rivers_world_m)
         self.cache_30_raw.clear()
         self.cache_30.clear()
+        self.cache_75_raw.clear()
         self.cache_75.clear()
         self.cache_walk2.clear()
         self.cache_walk05.clear()
@@ -1194,7 +1197,7 @@ class InfiniteTerrainStreamer:
             "H": np.ascontiguousarray(H, dtype=np.float32), "ix0": int(round(ix0)), "iy0": int(round(iy0)),
             "log_area": None if log10_area_m2 is None else np.ascontiguousarray(log10_area_m2, dtype=np.float32),
         }
-        finer = {30.0: (self.cache_75, self.cache_walk2, self.cache_walk05), 7.5: (self.cache_walk2, self.cache_walk05),
+        finer = {30.0: (self.cache_75_raw, self.cache_75, self.cache_walk2, self.cache_walk05), 7.5: (self.cache_walk2, self.cache_walk05),
                  1.875: (self.cache_walk05,), 0.46875: ()}[key]
         for cache in finer:
             cache.clear()
@@ -1204,7 +1207,7 @@ class InfiniteTerrainStreamer:
     def set_beds_supply(self, supply) -> None:
         """Set or clear the function that fills the beds channel under as_trained_inputs; finer tiles are redrawn."""
         self.beds_supply = supply
-        for cache in (self.cache_75, self.cache_walk2, self.cache_walk05):
+        for cache in (self.cache_75_raw, self.cache_75, self.cache_walk2, self.cache_walk05):
             cache.clear()
 
     def _refined_window(self, scale_m: float, field: str, ix0: int, iy0: int, w: int, h: int):
@@ -1231,9 +1234,9 @@ class InfiniteTerrainStreamer:
 
     # ---- Stage 4: 7.5 m 100% Apple Neural Engine Core ML Tile (~47 ms/tile!) ----
 
-    def _get_75_tile(self, tx: int, ty: int) -> np.ndarray:
+    def _get_75_raw_tile(self, tx: int, ty: int) -> np.ndarray:
         key = (int(tx), int(ty))
-        hit = self.cache_75.get(key)
+        hit = self.cache_75_raw.get(key)
         if hit is not None:
             return hit
 
@@ -1350,6 +1353,41 @@ class InfiniteTerrainStreamer:
             if sea_g.any():
                 h75 = np.where(sea_g & (base75 <= slvl75 - 1.0), np.minimum(h75, slvl75 - 0.25), h75).astype(np.float32)
             h75 = self._apply_inland_lake_level(h75, px0 * 7.5, py0 * 7.5, 7.5)
+        self.cache_75_raw.put(key, h75)
+        return h75
+
+    def _get_75_tile(self, tx: int, ty: int) -> np.ndarray:
+        """Compute & cache a seamless 256x256 @ 7.5 m tile covering pixels `[tx*192 .. tx*192+256)`.
+        On Earth sedimentary canyons with 1.2 km relief > 160 m, applies tile-seamless halo-padded
+        (`HALO_75M = 20` px = 150 m) stepped sandstone ledges BEFORE `lv_walk` so walk passes fracture
+        and weather every bench naturally. All non-sedimentary/low-relief/Mars biomes bypass in O(1)."""
+        key = (int(tx), int(ty))
+        hit = self.cache_75.get(key)
+        if hit is not None:
+            return hit
+        eng = self._ensure_strata_eng()
+        if eng is None or not eng.stepped_75m_enabled:
+            return self._get_75_raw_tile(tx, ty)
+        px0, py0 = int(tx) * STRIDE, int(ty) * STRIDE
+        halo = SP.HALO_75M
+        if not eng.has_sedimentary_in_box((px0 - halo) * 7.5, (py0 - halo) * 7.5, 7.5, TILE + 2 * halo, TILE + 2 * halo):
+            return self._get_75_raw_tile(tx, ty)
+        t0 = time.perf_counter()
+        raw_pad = self._stitch_tiles(self._get_75_raw_tile, px0 - halo, py0 - halo, TILE + 2 * halo, TILE + 2 * halo)
+        out_pad = eng.apply_75m_stepped_beds_padded(raw_pad, px0 - halo, py0 - halo)
+        raw_tile = self._get_75_raw_tile(tx, ty)
+        if out_pad is raw_pad:
+            h75 = raw_tile
+        else:
+            delta = out_pad[halo:-halo, halo:-halo] - raw_pad[halo:-halo, halo:-halo]
+            h75 = (raw_tile + delta).astype(np.float32)
+            if self.world_store is not None:
+                slvl75 = self.world_store.sea_level_grid(px0 * 7.5, py0 * 7.5, 7.5, TILE, TILE)
+                sea_g = self.world_store.is_sea_grid(px0 * 7.5, py0 * 7.5, 7.5, TILE, TILE, h_m=raw_tile)
+                if sea_g.any():
+                    h75 = np.where(sea_g & (raw_tile <= slvl75 - 1.0), np.minimum(h75, slvl75 - 0.25), h75).astype(np.float32)
+                h75 = self._apply_inland_lake_level(h75, px0 * 7.5, py0 * 7.5, 7.5)
+        self.stats["strata_75_ms"].append((time.perf_counter() - t0) * 1000.0)
         self.cache_75.put(key, h75)
         return h75
 

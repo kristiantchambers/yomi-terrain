@@ -45,7 +45,7 @@ def build_world(as_trained: bool):
 
 def clear(uw) -> None:
     st = uw.streamer
-    for name in ("cache_240", "cache_30", "cache_75", "cache_walk2", "cache_walk05"):
+    for name in ("cache_240", "cache_30_raw", "cache_30", "cache_75_raw", "cache_75", "cache_walk2", "cache_walk05"):
         getattr(st, name).clear()
 
 

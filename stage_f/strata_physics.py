@@ -1,20 +1,22 @@
-"""Tile-seamless 30 m sedimentary strata bench-and-cliff physics (`stage_f/strata_physics.py`).
+"""Tile-seamless 30 m & 7.5 m sedimentary mesa, cliff, and strata physics (`stage_f/strata_physics.py`).
 
-Operates on a seamless 30 m heightfield padded by `HALO_30M = 28` cells (840 m) so adjacent 256x256
-30 m tiles agree to `0.00000000 m` across their overlap. Uses world-coordinate continuous bilinear
-geology (`geology-cells.npy` + `geology-strata.npy`) with strict gating:
+Operates on halo-padded heightfields (`HALO_30M = 28` @ 30 m = 840 m; `HALO_75M = 20` @ 7.5 m = 150 m) so
+adjacent 256x256 tiles agree to `0.00000000 m` across every overlap. Uses world-coordinate continuous
+bilinear geology (`geology-cells.npy` + `geology-strata.npy`) with strict gating:
   - Earth only (`soft_dem_u8 == 0`, excluding Mars)
-  - Rock in {"limestone", "sandstone", "shale"} AND
-  - Landform in {"canyon plateau", "sandstone pillars", "table mountains", "badlands",
-                 "karst plateau", "sandstone hills", "shale hills"}
-  - Smoothstep biome weight `[0.25 -> 0.75]` + local 330 m relief ramp `[75 m -> 190 m]` so low-relief
-    sandstone plateaus (Arches) and flat mesa interiors remain 100% untouched.
-  - Symmetric high-slope cap (`cap_lo..cap_hi`) on BOTH `v > 0` and `v < 0` prevents asymmetric shear
-    and pinched contour creases on extreme 3,000 m canyon walls.
-  - Gentle plateau-safe lower slope gate (`min_sl_deg..full_sl_deg`) keeps `< 8 deg` mesa tops flat
-    and uncorrugated while stepping `10..45 deg` canyon slopes into clean horizontal sandstone benches.
-  - Shock-only curvature limiting calibrated to real 30 m USGS LiDAR (`shock_lap_thr = 0.085 m^-1`,
-    matching real 3.84 km canyon p97 `0.082 m^-1`) keeps 30 m curvature near ~1.14x real DEM with zero waxy ridge blur.
+  - Rock in {"limestone", "sandstone", "shale"} AND sedimentary landform gate
+  - At 30 m (`apply_30m_padded`):
+      1. Zero-blur `s240`-guided Caprock-Horizon Mesa Solver (strictly restricted to dissected plateau
+         landforms × regional 240 m dissected-plateau weight `plateau_weight_240` with relief 140..240 m,
+         so low-relief sandstone like Arches and sharp tectonic/alpine V-canyons stay 100% untouched).
+         Flattens peaked rim overhangs onto the local 240 m caprock horizon and steepens upper cliff rims
+         with a smooth slope-cap guard.
+      2. Symmetric slope-capped, shock-limited differential scarp retreat PDE (Stage 3) for organic
+         geology-driven benches on 10..45 deg canyon slopes while keeping < 8 deg mesa tops flat.
+  - At 7.5 m (`apply_75m_stepped_beds_padded`, run strictly BEFORE `lv_walk`):
+      Strictly monotonic C^1 localized cliff-and-bench horizontal sandstone ledges on 9..34 deg canyon
+      talus slopes (scale-consistent `s240` relief gate 160..260 m, gully-breach attenuated, organically
+      modulated along walls) so `lv_walk` naturally fractures and weathers every ledge down to 1.875 m & 0.47 m.
 """
 from __future__ import annotations
 
@@ -25,7 +27,8 @@ import numba as nb
 import numpy as np
 from scipy import ndimage
 
-HALO_30M = 28  # 28 cells @ 30 m = 840 m > gate reach (13 px) + max PDE reach (4*n_steps)
+HALO_30M = 28  # 28 cells @ 30 m = 840 m >= max(caprock 12 px, gate 13 px) + PDE reach (4*n_steps - 2 = 14 px)
+HALO_75M = 20  # 20 cells @ 7.5 m = 150 m >= smooth (5 px) + gully lap (12 px) + grad (1 px) = 18 px
 
 SEDIMENTARY_ROCKS = ("limestone", "sandstone", "shale")
 SEDIMENTARY_LANDFORMS = frozenset({
@@ -37,6 +40,38 @@ SEDIMENTARY_LANDFORMS = frozenset({
     "sandstone hills",
     "shale hills",
 })
+PLATEAU_CAPROCK_LANDFORMS = frozenset({
+    "canyon plateau",
+    "sandstone pillars",
+    "table mountains",
+    "badlands",
+    "karst plateau",
+})
+
+
+def _smoothstep(x: np.ndarray, a: float, b: float) -> np.ndarray:
+    t = np.clip((x - a) / max(b - a, 1e-6), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def plateau_weight_240(s240: np.ndarray, rel_lo_m: float = 140.0, rel_hi_m: float = 240.0) -> np.ndarray:
+    """Regional 240 m dissected-plateau indicator in [0, 1].
+    Fires strictly where flat high plateau tops (< 6.5 deg in upper half of >= 140 m incised relief)
+    border deep canyons; evaluates to 0.000 on low-relief plains/Arches and V-shaped mountain ranges.
+    Exact stencil reach: 5 (11x11 min/max) + 18 (sigma=6.0, truncate=3.0) = 23 cells @ 240 m (< 24-cell halo)."""
+    s = np.asarray(s240, dtype=np.float64)
+    gy, gx = np.gradient(s, 240.0)
+    sl_deg = np.degrees(np.arctan(np.hypot(gx, gy)))
+    smin11 = ndimage.minimum_filter(s, size=11, mode="nearest")
+    smax11 = ndimage.maximum_filter(s, size=11, mode="nearest")
+    relief = smax11 - smin11
+    w_flat = 1.0 - _smoothstep(sl_deg, 3.0, 6.5)
+    w_incised = _smoothstep(relief, rel_lo_m, rel_hi_m)
+    rel_pos = (s - smin11) / np.maximum(relief, 1.0)
+    w_upper = _smoothstep(rel_pos, 0.45, 0.72)
+    seed_w = w_flat * w_incised * w_upper
+    den = ndimage.gaussian_filter(seed_w, sigma=6.0, mode="nearest", truncate=3.0)
+    return (_smoothstep(den, 0.015, 0.065) * w_incised).astype(np.float64)
 
 
 @nb.njit(fastmath=False)
@@ -260,7 +295,7 @@ def _run_strata_ssprk2_jit(
 
 
 class SedimentaryStrataEngine:
-    """Stateless, world-coordinate continuous 30 m sedimentary strata bench-and-cliff solver."""
+    """Stateless, world-coordinate continuous 30 m & 7.5 m sedimentary mesa, cliff, and strata solver."""
 
     def __init__(
         self,
@@ -274,6 +309,15 @@ class SedimentaryStrataEngine:
         shock_diff_ratio: float = 0.18,
         rel_lo_m: float = 75.0,
         rel_hi_m: float = 190.0,
+        caprock_enabled: bool = True,
+        cap_band_m: float = 155.0,
+        cap_u_mid: float = 0.39,
+        cap_k_steep: float = 6.5,
+        cap_snap_gain: float = 0.78,
+        cap_peak_keep: float = 0.12,
+        cap_slope_damp: float = 0.45,
+        stepped_75m_enabled: bool = True,
+        stepped_75m_strength: float = 0.92,
     ):
         self.ws = world_store
         self.retreat_m = float(retreat_m)
@@ -285,6 +329,15 @@ class SedimentaryStrataEngine:
         self.shock_diff_ratio = float(shock_diff_ratio)
         self.rel_lo_m = float(rel_lo_m)
         self.rel_hi_m = float(rel_hi_m)
+        self.caprock_enabled = bool(caprock_enabled)
+        self.cap_band_m = float(cap_band_m)
+        self.cap_u_mid = float(cap_u_mid)
+        self.cap_k_steep = float(cap_k_steep)
+        self.cap_snap_gain = float(cap_snap_gain)
+        self.cap_peak_keep = float(cap_peak_keep)
+        self.cap_slope_damp = float(cap_slope_damp)
+        self.stepped_75m_enabled = bool(stepped_75m_enabled)
+        self.stepped_75m_strength = float(stepped_75m_strength)
 
         # Precompute 3 normalized zero-mean sedimentary rock LUTs strictly clamped in [-1.0, 1.0]
         self.ws._ensure_strata()
@@ -313,23 +366,25 @@ class SedimentaryStrataEngine:
             self._luts.append(np.ascontiguousarray(v, dtype=np.float64))
             self._cycs.append(cyc)
 
-        # Precompute CFL step count & strictly assert exact stencil reach fits inside HALO_30M!
+        # Precompute CFL step count & strictly assert exact stencil reaches fit inside HALO_30M & HALO_75M!
         dx = 30.0
         shock_diff = self.shock_diff_ratio * vmax * dx
         dt_hyp = 0.35 * dx / vmax
         dt_par = 0.18 * dx * dx / max(shock_diff, 1e-6)
         self._n_steps = max(2, int(math.ceil(self.retreat_m / min(dt_hyp, dt_par))))
-        # Exact worst-case reach: morphology gate (13 px) + PDE (4 * n_steps - 2 px) <= HALO_30M
-        reach_px = 13 + max(0, 4 * self._n_steps - 2)
+        # Exact worst-case reach: max(gate 13 + PDE (4*n_steps - 2), caprock 12 + PDE 4*n_steps) <= HALO_30M
+        reach_px = max(13 + max(0, 4 * self._n_steps - 2), 12 + 4 * self._n_steps)
         assert reach_px <= HALO_30M, f"Strata stencil reach {reach_px} px exceeds HALO_30M={HALO_30M}"
+        assert 18 <= HALO_75M, f"7.5 m stepped-bed stencil reach 18 px exceeds HALO_75M={HALO_75M}"
 
-        # Precompute allowed sedimentary landform mask & dip lookup by landform index
+        # Precompute allowed sedimentary & plateau-caprock landform masks & dip lookup
         L = len(self.ws.landforms)
         self._lf_sed_ok = np.array([nm in SEDIMENTARY_LANDFORMS for nm in self.ws.landforms], dtype=bool)
+        self._lf_plat_ok = np.array([nm in PLATEAU_CAPROCK_LANDFORMS for nm in self.ws.landforms], dtype=bool)
         self._lf_tan_dip = np.array([float(tab[1 + R + i, 0]) if i < int(tab[0, 1]) else 0.0 for i in range(L)], dtype=np.float64)
 
     def _sample_geo_fields(self, ox_m: float, oz_m: float, dx_m: float, H: int, W: int):
-        """Vectorized bilinear sample of `(w_r0, w_r1, w_r2, w_geo, tan_dip)` across the 7.68 km geology grid.
+        """Vectorized bilinear sample of `(w_r0, w_r1, w_r2, w_geo, w_plat_geo, tan_dip)` across the 7.68 km geology grid.
         Returns `None` in O(1) when the entire box touches zero sedimentary canyon/mesa cells."""
         ws = self.ws
         vz = np.clip((oz_m + (np.arange(H, dtype=np.float64) + 0.5) * dx_m) / ws.cell7_m - 0.5 - ws.orig_z, 0.0, ws.H7 - 1.0)
@@ -343,13 +398,16 @@ class SedimentaryStrataEngine:
         lf_sub = np.rint(ws.geo_cells[1, cz_a:cz_b, cx_a:cx_b]).astype(np.int64)
         earth_ok = (ws.soft_dem_u8[cz_a:cz_b, cx_a:cx_b] == 0)
         valid_lf = earth_ok & (lf_sub >= 0) & (lf_sub < len(self._lf_sed_ok))
-        sed_lf = np.where(valid_lf, self._lf_sed_ok[np.clip(lf_sub, 0, len(self._lf_sed_ok) - 1)], False)
+        lf_clip = np.clip(lf_sub, 0, len(self._lf_sed_ok) - 1)
+        sed_lf = np.where(valid_lf, self._lf_sed_ok[lf_clip], False)
+        plat_lf = np.where(valid_lf, self._lf_plat_ok[lf_clip], False)
         r0_m = sed_lf & (rk_sub == self._rock_idx[0])
         r1_m = sed_lf & (rk_sub == self._rock_idx[1])
         r2_m = sed_lf & (rk_sub == self._rock_idx[2])
         sed_any = r0_m | r1_m | r2_m
         if not sed_any.any():
             return None
+        plat_any = plat_lf & sed_any
 
         dip_sub = np.where(sed_any, self._lf_tan_dip[np.clip(lf_sub, 0, len(self._lf_tan_dip) - 1)], 0.0)
         fz = (vz - z0)[:, None]
@@ -374,13 +432,13 @@ class SedimentaryStrataEngine:
         wr1 = bilerp(r1_m)
         wr2 = bilerp(r2_m)
         w_raw = wr0 + wr1 + wr2
-        tw = np.clip((w_raw - 0.25) / 0.50, 0.0, 1.0)
-        w_geo = tw * tw * (3.0 - 2.0 * tw)
+        w_geo = _smoothstep(w_raw, 0.25, 0.75)
         if float(w_geo.max()) <= 1e-5:
             return None
+        w_plat_geo = _smoothstep(bilerp(plat_any), 0.25, 0.75) if plat_any.any() else np.zeros_like(w_geo)
         tan_dip = bilerp(dip_sub) / np.maximum(w_raw, 1e-6)
         tan_dip = np.where(w_raw > 1e-6, tan_dip, 0.0)
-        return wr0, wr1, wr2, w_geo, tan_dip
+        return wr0, wr1, wr2, w_geo, w_plat_geo, tan_dip
 
     def has_sedimentary_in_box(self, ox_m: float, oz_m: float, dx_m: float, H: int, W: int) -> bool:
         """O(1) check whether any sedimentary canyon/mesa cell intersects `[ox_m..ox_m+W*dx, oz_m..oz_m+H*dx]`."""
@@ -399,32 +457,102 @@ class SedimentaryStrataEngine:
         sed_rk = (rk_sub == self._rock_idx[0]) | (rk_sub == self._rock_idx[1]) | (rk_sub == self._rock_idx[2])
         return bool((sed_lf & sed_rk).any())
 
+    def _apply_caprock_30m(
+        self,
+        h64: np.ndarray,
+        h_sm: np.ndarray,
+        w_plat_geo: np.ndarray,
+        ix30_pad: int,
+        iy30_pad: int,
+    ) -> np.ndarray:
+        """Zero-blur s240-guided caprock-horizon mesa solver (stencil reach <= 12 px on h64, 24 cells on s240)."""
+        H, W = h64.shape
+        gx0 = int(math.floor(ix30_pad / 8.0)) - 24
+        gz0 = int(math.floor(iy30_pad / 8.0)) - 24
+        gx1 = int(math.floor((ix30_pad + W) / 8.0)) + 25
+        gz1 = int(math.floor((iy30_pad + H) / 8.0)) + 25
+        s240 = self.ws.sample_240(gx0, gz0, gx1 - gx0, gz1 - gz0).astype(np.float64)
+        wp240 = plateau_weight_240(s240, rel_lo_m=140.0, rel_hi_m=240.0)
+        if float(wp240[20:-20, 20:-20].max()) <= 1e-4:
+            return h64
+
+        ux = (ix30_pad + np.arange(W, dtype=np.float64) + 0.5) / 8.0 - gx0 - 0.5
+        uz = (iy30_pad + np.arange(H, dtype=np.float64) + 0.5) / 8.0 - gz0 - 0.5
+        zz, xx = np.meshgrid(uz, ux, indexing="ij")
+        wp30 = ndimage.map_coordinates(wp240, [zz, xx], order=1, mode="nearest")
+        wg = w_plat_geo * wp30
+        if float(wg.max()) <= 1e-4:
+            return h64
+
+        rel = ndimage.maximum_filter(h64, size=11, mode="nearest") - ndimage.minimum_filter(h64, size=11, mode="nearest")
+        w_rel = _smoothstep(rel, 85.0, 190.0) * wg
+        if float(w_rel.max()) <= 1e-4:
+            return h64
+
+        smax3 = ndimage.maximum_filter(s240, size=3, mode="nearest")
+        z_cap30 = ndimage.map_coordinates(smax3, [zz, xx], order=1, mode="nearest")
+        z_roof = ndimage.gaussian_filter(z_cap30, 1.5, mode="nearest", truncate=3.0)
+
+        # Strictly monotonic C^1 vertical S-curve snapping rim shoulders onto z_roof & flattening fake spikes
+        band = self.cap_band_m
+        u_mid = self.cap_u_mid
+        k_st = self.cap_k_steep
+        d = h64 - z_roof
+        u = np.clip((d + band) / band, 0.0, 1.0)
+        sig0 = 1.0 / (1.0 + math.exp(k_st * u_mid))
+        sig1 = 1.0 / (1.0 + math.exp(-k_st * (1.0 - u_mid)))
+        s_curve = (1.0 / (1.0 + np.exp(-k_st * (u - u_mid))) - sig0) / (sig1 - sig0)
+
+        # Smooth wall-slope guard strictly on cliff-steepening below roof (prevents >50 deg rim spikes)
+        gy, gx = np.gradient(h64, 30.0)
+        sl_deg = np.degrees(np.arctan(np.hypot(gx, gy)))
+        w_sl_ok = 1.0 - self.cap_slope_damp * _smoothstep(sl_deg, 38.0, 52.0)
+
+        u_new = u + (self.cap_snap_gain * w_sl_ok) * (s_curve - u)
+        d_below = (u_new - 1.0) * band
+        d_above = self.cap_peak_keep * d
+        t0 = _smoothstep(d, -8.0, 8.0)
+        d_new = (1.0 - t0) * d_below + t0 * d_above
+        in_band = _smoothstep(d, -band - 12.0, -band + 12.0)
+
+        # Preserve drainage gullies: never lift concave valley floors (always allow peak-capping downward!)
+        lap_m = h_sm - ndimage.gaussian_filter(h_sm, 3.0, mode="nearest", truncate=3.0)
+        w_not_gully = 1.0 - 0.70 * _smoothstep(-lap_m, 6.0, 22.0)
+        delta_cap = d_new - d
+        delta_eff = np.where(delta_cap > 0.0, w_not_gully * delta_cap, delta_cap)
+        return h64 + w_rel * in_band * delta_eff
+
     def apply_30m_padded(self, h30_pad: np.ndarray, ix30_pad: int, iy30_pad: int) -> np.ndarray:
-        """Apply symmetric slope-capped, shock-limited sedimentary strata retreat to a halo-padded 30 m heightfield.
+        """Apply caprock-horizon mesa formation + symmetric slope-capped sedimentary strata retreat to a halo-padded 30 m grid.
         Returns `h30_pad` unmodified when zero sedimentary canyon/mesa relief is present."""
         H, W = h30_pad.shape
         ox_m, oz_m = ix30_pad * 30.0, iy30_pad * 30.0
         geo = self._sample_geo_fields(ox_m, oz_m, 30.0, H, W)
         if geo is None:
             return h30_pad
-        wr0, wr1, wr2, w_geo, tan_dip = geo
+        wr0, wr1, wr2, w_geo, w_plat_geo, tan_dip = geo
 
-        # 1) Local 330 m relief gate (strictly compact stencil: 3 + 5 + 5 = 13 px << HALO_30M=28 px!)
+        # 1) Shared local 330 m relief & gully gates computed once from original h64 (13 px stencil + 14 px PDE <= 28 px!)
         h64 = h30_pad.astype(np.float64)
         h_sm = ndimage.gaussian_filter(h64, 1.0, mode="nearest", truncate=3.0)
         rel = ndimage.maximum_filter(h_sm, size=11, mode="nearest") - ndimage.minimum_filter(h_sm, size=11, mode="nearest")
         rel = ndimage.gaussian_filter(rel, 1.5, mode="nearest", truncate=3.0)
-        tr = np.clip((rel - self.rel_lo_m) / max(self.rel_hi_m - self.rel_lo_m, 1.0), 0.0, 1.0)
-        g_rel = tr * tr * (3.0 - 2.0 * tr)
+        g_rel = _smoothstep(rel, self.rel_lo_m, self.rel_hi_m)
         if float((w_geo * g_rel).max()) <= 1e-5:
             return h30_pad
 
-        # 2) Concave drainage gully breach attenuation (streams cut naturally across benches; 8 px stencil << 28 px!)
-        lap_macro = h_sm - ndimage.gaussian_filter(h_sm, 2.5, mode="nearest", truncate=3.0)
-        tg = np.clip((-lap_macro - 4.0) / 16.0, 0.0, 1.0)
-        g_gully = 1.0 - 0.72 * (tg * tg * (3.0 - 2.0 * tg))
+        # 2) Zero-blur caprock-horizon mesa flattening & vertical Wingate cliff formation (strictly plateau landforms!)
+        h_work = (
+            self._apply_caprock_30m(h64, h_sm, w_plat_geo, ix30_pad, iy30_pad)
+            if (self.caprock_enabled and float(w_plat_geo.max()) > 1e-5)
+            else h64
+        )
 
-        # 3) Stateless world-coordinate stratigraphic datum & organic lateral cementation modulation
+        # 3) Concave drainage gully breach attenuation (streams cut naturally across benches; 8 px stencil)
+        lap_macro = h_sm - ndimage.gaussian_filter(h_sm, 2.5, mode="nearest", truncate=3.0)
+        g_gully = 1.0 - 0.72 * _smoothstep(-lap_macro, 4.0, 20.0)
+
+        # 4) Stateless world-coordinate stratigraphic datum & organic lateral cementation modulation
         yy = (oz_m + (np.arange(H, dtype=np.float64) + 0.5) * 30.0 - self.ws.orig_z * self.ws.cell7_m)[:, None]
         xx = (ox_m + (np.arange(W, dtype=np.float64) + 0.5) * 30.0 - self.ws.orig_x * self.ws.cell7_m)[None, :]
         datum = 8.0 * np.sin(xx / 1500.0) * np.cos(yy / 1500.0) + tan_dip * 0.25 * (xx * 0.001 + yy * 0.001)
@@ -434,7 +562,7 @@ class SedimentaryStrataEngine:
 
         gate = np.ascontiguousarray(w_geo * g_rel * g_gully * g_lat, dtype=np.float64)
         out = _run_strata_ssprk2_jit(
-            h64,
+            h_work,
             np.ascontiguousarray(datum, dtype=np.float64),
             gate,
             np.ascontiguousarray(wr0, dtype=np.float64),
@@ -457,6 +585,74 @@ class SedimentaryStrataEngine:
             self._n_steps,
         )
         return out.astype(np.float32)
+
+    def apply_75m_stepped_beds_padded(self, h75_pad: np.ndarray, ix75_pad: int, iy75_pad: int) -> np.ndarray:
+        """Apply strictly monotonic localized cliff-and-bench horizontal sandstone ledges at 7.5 m (run BEFORE `lv_walk`).
+        Active strictly on 9..34 deg Earth sedimentary canyon talus slopes with 1.2 km macro relief > 160 m;
+        attenuated across drainage gullies; leaves < 9 deg mesa tops flat, > 44 deg sheer cliffs clean, and
+        all non-sedimentary/low-relief/Mars biomes 100.000% untouched. Exact stencil reach: 18 px <= HALO_75M=20."""
+        if not self.stepped_75m_enabled or self.stepped_75m_strength <= 1e-5:
+            return h75_pad
+        H, W = h75_pad.shape
+        dx_m = 7.5
+        ox_m, oz_m = ix75_pad * dx_m, iy75_pad * dx_m
+        geo = self._sample_geo_fields(ox_m, oz_m, dx_m, H, W)
+        if geo is None:
+            return h75_pad
+        _, _, _, w_geo, _, tan_dip = geo
+
+        # Scale-consistent macro relief gate from s240 (5x5 = 1.2 km window; keeps low-relief Arches = 0.000 m untouched!)
+        gx0 = int(math.floor(ox_m / 240.0)) - 6
+        gz0 = int(math.floor(oz_m / 240.0)) - 6
+        gx1 = int(math.floor((ox_m + W * dx_m) / 240.0)) + 7
+        gz1 = int(math.floor((oz_m + H * dx_m) / 240.0)) + 7
+        s240 = self.ws.sample_240(gx0, gz0, gx1 - gx0, gz1 - gz0).astype(np.float64)
+        rel240 = ndimage.maximum_filter(s240, size=5, mode="nearest") - ndimage.minimum_filter(s240, size=5, mode="nearest")
+        w_rel240 = _smoothstep(rel240, 160.0, 260.0)
+        if float(w_rel240[4:-4, 4:-4].max()) <= 1e-4:
+            return h75_pad
+
+        ux = (ox_m + (np.arange(W, dtype=np.float64) + 0.5) * dx_m) / 240.0 - gx0 - 0.5
+        uz = (oz_m + (np.arange(H, dtype=np.float64) + 0.5) * dx_m) / 240.0 - gz0 - 0.5
+        zz, xx_u = np.meshgrid(uz, ux, indexing="ij")
+        g_rel = ndimage.map_coordinates(w_rel240, [zz, xx_u], order=1, mode="nearest")
+        if float((w_geo * g_rel).max()) <= 1e-4:
+            return h75_pad
+
+        h = h75_pad.astype(np.float64)
+        # Compact stencil: sigma=1.5 (5 px) + lap sigma=4.0 (12 px) + grad (1 px) = 18 px <= HALO_75M = 20 px!
+        h_sm = ndimage.gaussian_filter(h, 1.5, mode="nearest", truncate=3.0)
+        gy, gx = np.gradient(h_sm, dx_m)
+        sl_deg = np.degrees(np.arctan(np.hypot(gx, gy)))
+        g_sl = _smoothstep(sl_deg, 9.0, 16.0) * (1.0 - _smoothstep(sl_deg, 34.0, 44.0))
+
+        lap_m = h_sm - ndimage.gaussian_filter(h_sm, 4.0, mode="nearest", truncate=3.0)
+        g_gully = 1.0 - 0.85 * _smoothstep(-lap_m, 1.5, 7.5)
+
+        yy = (oz_m + (np.arange(H, dtype=np.float64) + 0.5) * dx_m - self.ws.orig_z * self.ws.cell7_m)[:, None]
+        xx = (ox_m + (np.arange(W, dtype=np.float64) + 0.5) * dx_m - self.ws.orig_x * self.ws.cell7_m)[None, :]
+        datum = 5.0 * np.sin(xx / 1600.0) * np.cos(yy / 1600.0) + tan_dip * 0.20 * (xx * 0.001 + yy * 0.001)
+        m1 = np.sin(xx / 280.0 + 0.8 * np.cos(yy / 360.0))
+        m2 = np.cos((0.75 * xx - 0.65 * yy) / 160.0 + 1.1)
+        g_lat = 0.65 + 0.35 * (0.6 * m1 + 0.4 * m2)
+
+        # Non-uniform natural Chinle/Moenkopi sandstone horizons per 240 m cycle: (center_m, cliff_sig_m, bench_sig_m, flat)
+        cycle_m = 240.0
+        z_mod = np.mod(h + datum, cycle_m)
+        delta = np.zeros_like(h, dtype=np.float64)
+        sqrt_e = math.sqrt(math.e)
+        s_val = self.stepped_75m_strength
+        for zc, sig_lo, sig_hi, flat in (
+            (45.0, 3.5, 9.5, 0.82),
+            (125.0, 2.8, 7.5, 0.74),
+            (195.0, 3.2, 8.5, 0.78),
+        ):
+            dz = ((z_mod - zc + 0.5 * cycle_m) % cycle_m) - 0.5 * cycle_m
+            amp = min(flat * s_val, 0.88) * sig_hi * sqrt_e
+            delta += amp * np.exp(-0.5 * (dz / np.where(dz < 0.0, sig_lo, sig_hi)) ** 2)
+
+        gate = w_geo * g_rel * g_sl * g_gully * g_lat
+        return (h + gate * delta).astype(np.float32)
 
 
 def _selftest() -> None:
@@ -488,9 +684,26 @@ def _selftest() -> None:
     t2 = time.perf_counter()
     diff = float(np.max(np.abs(a[:, 48:] - b[:, :-48])))
     changed = float(np.max(np.abs(a - h30_big[h:h + 256, h:h + 256])))
-    assert diff < 1e-6, f"Tile overlap seam too large: {diff} m"
-    assert changed > 1.0, f"Strata had no effect on Dead Horse Point: {changed} m"
-    print(f"strata_physics selftest OK | halo={h} n_steps={eng._n_steps} overlap_max_diff={diff:.8f}m | max_change={changed:.2f}m | runtime={(t2-t1)*1000:.1f}ms")
+    assert diff < 1e-6, f"30m tile overlap seam too large: {diff} m"
+    assert changed > 1.0, f"30m caprock/strata had no effect on Dead Horse Point: {changed} m"
+
+    # Also verify exact 0.00000000 m tile-overlap invariance at 7.5 m!
+    h75_big = ndimage.zoom(h30_big[:100, :100], 4.0, order=3)[:368, :368].astype(np.float32)
+    h7 = HALO_75M
+    ix75, iy75 = ix0 * 4, iy0 * 4
+    a7 = eng.apply_75m_stepped_beds_padded(h75_big[:256 + 2 * h7, :256 + 2 * h7], ix75, iy75)[h7:-h7, h7:-h7]
+    t3 = time.perf_counter()
+    b7 = eng.apply_75m_stepped_beds_padded(h75_big[:256 + 2 * h7, 48:48 + 256 + 2 * h7], ix75 + 48, iy75)[h7:-h7, h7:-h7]
+    t4 = time.perf_counter()
+    diff7 = float(np.max(np.abs(a7[:, 48:] - b7[:, :-48])))
+    ch7 = float(np.max(np.abs(a7 - h75_big[h7:h7 + 256, h7:h7 + 256])))
+    assert diff7 < 1e-6, f"7.5m tile overlap seam too large: {diff7} m"
+    assert ch7 > 1.0, f"7.5m stepped beds had no effect on Dead Horse Point: {ch7} m"
+
+    print(
+        f"strata_physics selftest OK | 30m(halo={h}, n_steps={eng._n_steps}, overlap={diff:.8f}m, chg={changed:.2f}m, {(t2-t1)*1000:.1f}ms) | "
+        f"7.5m(halo={h7}, overlap={diff7:.8f}m, chg={ch7:.2f}m, {(t4-t3)*1000:.1f}ms)"
+    )
 
 
 if __name__ == "__main__":
