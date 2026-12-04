@@ -222,7 +222,10 @@ def draw_window(net, meta, s240, area240, fam, clim, steps, dev, seed=11,
     lsc_norm = (torch.log(sc_w[0].clamp(min=1e-6)) / 3.0).clamp(-4.0, 4.0)
 
     sp_list = [skel0[0], hp_norm, lsc_norm, dr_w[0], ones[0], blur_map[0], wc_w[0]]
-    if meta.get("hybrid_hydro", False) or int(meta.get("spatial_in", 8)) >= 11:
+    if meta.get("mesa_env", False) or (int(meta.get("spatial_in", 8)) == 10 and not meta.get("hybrid_hydro", False)):
+        cap_d, flr_d = I.morph_envelope_t(s240_b - s_mean, skel_w, hp_div=hp_div)
+        sp_list.extend([cap_d[0], flr_d[0]])
+    elif meta.get("hybrid_hydro", False) or int(meta.get("spatial_in", 8)) >= 11:
         s240_b_np = s240_b[0].detach().cpu().numpy()
         h_phys, phys_res, _ = HH.compute_physics_prior_res_30(
             s240_b_np, family=fam, world_origin_240=world_origin_240, seed=hydro_seed,
@@ -576,10 +579,13 @@ def main():
             guide_net = LN.LevelUNet(cin=meta["spatial_in"], cond_dim=meta["cond_dim"], ch=tuple(meta["ch"]),
                                      blocks=tuple(meta["blocks"]), td=int(meta["td"]), attn=bool(meta["attn"]),
                                      attn_levels=al, sp_slice=sp_sl).to(dev).eval()
-            gsd = torch.load(rdir / a.guide_weights, map_location="cpu", weights_only=False)
+            gp = Path(a.guide_weights) if Path(a.guide_weights).is_file() else (rdir / a.guide_weights)
+            gsd = torch.load(gp, map_location="cpu", weights_only=False)
             if isinstance(gsd, dict) and "net" in gsd and "ema" in gsd:
                 gsd = gsd["ema"].get("0.1", gsd["ema"].get("0.05", gsd["net"])) if isinstance(gsd["ema"], dict) else gsd["ema"]
             gsd = {k.replace("_orig_mod.", ""): v for k, v in gsd.items()}
+            if gsd["inp.weight"].shape[1] < int(meta["spatial_in"]):
+                gsd, _ = LN.expand_spatial_channels_zero_init(gsd, guide_net)
             guide_net.load_state_dict(gsd, strict=True)
         rec, grounds = evaluate(net, meta, dev, steps=a.steps, quick=a.quick,
                                 guide=a.guide, guide_net=guide_net, hydro_mode=a.hydro_mode)

@@ -148,6 +148,48 @@ python3 -u stage_f/lv30_train.py \
   --push gdrive:yomi-terrain/tier_b/lv30_hybrid_pilot/teacher
 ```
 
+### 4.3c Zero-Oracle Mesa-Envelope 30 m (`lv30-mesa`, 10-ch `sp_slice=(4, 10)`) — Warm-Start Expansion + 1-Step Distillation
+*(Zero-init expands `teacher-175k-ema0.1.pt` `8 → 10` channels & multi-scale `AdaRB.sp` FiLM `(4, 8) → (4, 10)` via `LN.expand_spatial_channels_zero_init`, preserving bit-exact `0.00e+00` Step-0 identity and exact `--init-meta` geometry `hp_cells=8.0, band_cells=20.0, s_floor=0.2` while adding `+10K` params; verified `100.0%` Core ML ANE `off_ane=0` and `0.00000000 m` tile-overlap invariance. Ch 8 = `cap_delta = ((bilinear(max_3x3(s240_b)) - sk_w) / 50.0).clamp(-6, 6)` and Ch 9 = `floor_delta = ((sk_w - bilinear(min_3x3(s240_b))) / 50.0).clamp(-6, 6)` — 100% deterministic from `s240` alone (zero oracle leakage, zero precompute, exact shift & D4 invariance, identical across Earth, Mars, and procedural G2 worlds). Trains on existing commercial-clean `lv30` shards + `lv30_karst_pure.tar` + 1,202 public-domain CC0 USGS 3DEP Colorado Plateau mesa/canyon windows (`lv30_3dep_hybrid_v2.tar`), remapping Island in the Sky / Canyonlands / Colorado NM / Mesa Verde / Canyon de Chelly to `canyon`, Monument Valley to `table_mountains`, expanding `scarce_by_fam` to all 5 mesa/canyon/karst/pillar families, and strictly excluding all 7 US 1 m LiDAR benchmark sites (`half_km=10.0` + `pad_km=8.5` = `18.5 km`) plus all `exam30` boxes. 1-step distillation fixes narrow-mesa peak inflation via tighter cliff-only sharpness masking `--sharp-min-deg 14.0 --sharp-slope-sigma 0.5 --sharp-deficit-mult 1.0 --sharp-overshoot-mult 1.5 --sharp-w 0.08 --syn-sharp-w 0.05 --flat-w 0.25 --anchor-w 0.02`.)*
+```bash
+# Step 1: 10k-step Warm-Start Mesa-Envelope Teacher on A100-80GB (~10-11 u)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+python3 -u stage_f/lv30_train.py \
+  --packs '/content/lv30_mesa_data/lv30-*' \
+  --out /content/lv30_mesa_teacher \
+  --mesa-env --warm-start-expand \
+  --init-from /content/lv30_init/teacher-175k-ema0.1.pt \
+  --init-meta /content/lv30_init/meta.json \
+  --steps 10000 --batch 64 --lr 1.5e-4 --warmup 500 --lr-ref 10000 \
+  --family-balance 0.80 --scarce-share 0.25 --fine-sigma-prob 0.35 --blur-prob 0.12 --struct-w 0.0 \
+  --exam-every 5000 --exam-steps 36 \
+  --ckpt-every 2500 --milestone-every 5000 --minutes 240.0 \
+  --workers 8 --speed compile --amp \
+  --push gdrive:yomi-terrain/tier_b/lv30_mesa_v1/teacher
+
+# Step 2: Mesa-Preserving 1-Step Distillation on A100-80GB (~13-14 u with G2 v3 on-policy)
+# (First sweep guide in {1.0, 1.15, 1.25} on the verified Step 10k teacher via exam30.py + 1:1 plateau renders!)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+python3 -u stage_f/lv30_distill.py \
+  --teacher /content/lv30_mesa_teacher \
+  --teacher-ema ema-step10000-0.1.pt \
+  --guide-ema /content/lv30_init/guide-20k-ema0.1.pt \
+  --guide 1.15 \
+  --g2-onpolicy-ckpt /content/g2_v3_weights/ema-0.10.pt \
+  --g2-guide-ckpt /content/g2_v3_weights/ema-step020000.pt \
+  --g2-steps 6 --g2-guide 1.25 --onpolicy-prob 0.35 \
+  --packs '/content/lv30_mesa_data/lv30-*' \
+  --out /content/lv30_mesa_distill \
+  --ect-steps 2500 --dmd-steps 1200 --ttur 5 --d-warmup 200 --batch 16 \
+  --lr 1e-4 --fake-lr 2e-4 --disc-lr 2e-4 \
+  --gan-w 0.008 --demgrad-w 0.0 \
+  --sharp-w 0.08 --syn-sharp-w 0.05 \
+  --sharp-min-deg 14.0 --sharp-slope-sigma 0.5 --sharp-deficit-mult 1.0 --sharp-overshoot-mult 1.5 \
+  --flat-w 0.25 --anchor-w 0.02 --blur-prob 0.12 --scarce-share 0.25 \
+  --student-steps 1 --exam-every 300 --minutes 240.0 \
+  --workers 8 --speed cudnn --amp \
+  --push gdrive:yomi-terrain/tier_b/lv30_mesa_v1/distill
+```
+
 ### 4.4 7.5 m Terrain (30 m → 7.5 m) — A100-40GB / A100-80GB (Static-Shape Split-FP32 `--amp`, Strict FP32 Exams)
 *(Clean intrinsic `am_clean` computed strictly from unblurred `(res, sc_sharp)` with `keep_am=0` forced on all `do_deg_c | sm_c` rows, `85/15` soft/chatter split, non-no-op blur buckets `(0.25, 0.35, 0.45, 0.55)`, dead-flat chatter floor `1e-4`, `--coarse-deg-prob 0.28` giving `53.6% / 46.4%` clean vs degraded balance inside `keep_am=0` at `amount:0.45`, and `meta["drop"]` / `meta["coarse_deg_prob"]` refreshed on `--resume`.)*
 ```bash

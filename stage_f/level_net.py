@@ -17,6 +17,8 @@ import torch.nn.functional as F
 SMIN, SMAX = 0.002, 80.0
 SPATIAL_IN = 8            # c_in*x, cop0, cop_hp, log_scale, drain, drain_told, beds, beds_told
 SP_SLICE = (4, 8)         # [drain, drain_told, beds, beds_told] injected at every resolution
+SPATIAL_IN_MESA = 10      # lv30-mesa: + cap_delta, floor_delta (zero-oracle 3x3 s240 plateau-cap & valley-floor envelope)
+SP_SLICE_MESA = (4, 10)   # inject cap_delta & floor_delta at every UNet scale via AdaRB.sp FiLM
 SPATIAL_IN_HYBRID = 11    # + phys_prior_norm, river_sdf, hydro_told
 SP_SLICE_HYBRID = (4, 11) # inject river_sdf & phys_prior at every UNet scale via AdaRB.sp FiLM
 COND_DIM = 26             # amount_global, amount_told, climate(3), climate_told, family(19), family_told

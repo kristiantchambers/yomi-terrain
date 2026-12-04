@@ -114,9 +114,13 @@ def main():
     ap.add_argument("--disc-lr", type=float, default=2e-4)
     ap.add_argument("--gan-w", type=float, default=0.008)
     ap.add_argument("--demgrad-w", type=float, default=0.0)
-    ap.add_argument("--sharp-w", type=float, default=0.09, help="Slope-masked (>=16 deg, deficit_mult=1.5) 1-pixel edge/crest sharpness weight on real paired LiDAR")
-    ap.add_argument("--syn-sharp-w", type=float, default=0.06, help="Shift-invariant slope-masked (>=16 deg, deficit_mult=1.5) 1-px sharpness weight strictly on on-policy synthetic G2 LiDAR rows")
-    ap.add_argument("--flat-w", type=float, default=0.22, help="Disjoint dual-bucket (<2.5 deg + 2.5-7.5 deg, local 8x8 + global) flat 1-px Laplacian quietness weight (paired + unpaired G2 synthetic)")
+    ap.add_argument("--sharp-w", type=float, default=0.09, help="Slope-masked 1-pixel edge/crest sharpness weight on real paired LiDAR")
+    ap.add_argument("--syn-sharp-w", type=float, default=0.06, help="Shift-invariant slope-masked 1-px sharpness weight strictly on on-policy synthetic G2 LiDAR rows")
+    ap.add_argument("--sharp-min-deg", type=float, default=10.0, help="Slope threshold (deg) above which sharpness matching applies (14.0 keeps flat mesa tops clean)")
+    ap.add_argument("--sharp-slope-sigma", type=float, default=2.0, help="Gaussian pre-smooth sigma (cells) for slope mask (0.5 avoids bleeding cliff energy onto narrow mesa caps)")
+    ap.add_argument("--sharp-deficit-mult", type=float, default=1.5, help="Deficit multiplier in pixel_sharpness_loss (1.0 avoids peak inflation)")
+    ap.add_argument("--sharp-overshoot-mult", type=float, default=1.5, help="Overshoot multiplier in pixel_sharpness_loss")
+    ap.add_argument("--flat-w", type=float, default=0.22, help="Disjoint dual-bucket (<2.5 deg + 2.5-5.0 deg, local 8x8 + global) flat 1-px Laplacian quietness weight (paired + unpaired G2 synthetic)")
     ap.add_argument("--blur-prob", type=float, default=0.12, help="Coarse s240 degradation probability on real rows (overrides stale teacher meta blur_prob)")
     ap.add_argument("--scarce-share", type=float, default=0.25, help="Equal sub-family scarce cliffs/karst share (sandstone_pillars/karst_plateau/karst)")
     ap.add_argument("--anchor-w", type=float, default=0.002)
@@ -181,7 +185,12 @@ def main():
     guide_net = None
     if a.guide_ema and a.guide != 1.0:
         guide_net = make_net().eval()
-        guide_net.load_state_dict(load_weights(tdir / a.guide_ema))
+        gp = Path(a.guide_ema) if Path(a.guide_ema).is_file() else (tdir / a.guide_ema)
+        g_sd = load_weights(gp)
+        if g_sd["inp.weight"].shape[1] < int(tmeta["spatial_in"]):
+            g_sd, n_gexp = LN.expand_spatial_channels_zero_init(g_sd, guide_net)
+            print(f"Zero-init expanded guide_net ({n_gexp} tensors) -> cin={tmeta['spatial_in']}", flush=True)
+        guide_net.load_state_dict(g_sd)
         set_requires_grad(guide_net, False)
 
     g2_net, g2_meta, g2_scale = None, None, None
@@ -218,14 +227,14 @@ def main():
                 teacher_ema=a.teacher_ema, guide_ema=a.guide_ema, guide=a.guide,
                 student_steps=int(a.student_steps), mid_sigma=float(a.mid_sigma),
                 gan_w=a.gan_w, demgrad_w=a.demgrad_w, sharp_w=a.sharp_w, syn_sharp_w=a.syn_sharp_w,
+                sharp_min_deg=float(a.sharp_min_deg), sharp_slope_sigma=float(a.sharp_slope_sigma),
+                sharp_deficit_mult=float(a.sharp_deficit_mult), sharp_overshoot_mult=float(a.sharp_overshoot_mult),
                 flat_w=a.flat_w, anchor_w=a.anchor_w, ttur=a.ttur,
                 blur_prob=float(a.blur_prob), scarce_share=float(a.scarce_share),
                 g2_onpolicy=bool(g2_net is not None), onpolicy_prob=float(a.onpolicy_prob),
                 g2_steps=int(a.g2_steps), g2_guide=float(a.g2_guide),
                 zero_worldclim=True)
     meta_f = out / "meta.json"
-    meta_f.write_text(json.dumps(meta, indent=1) + "\n")
-
     ck = out / "ckpt.pt"
     if a.resume and a.push:
         pull_resume_distill(a.push, out)
@@ -279,6 +288,8 @@ def main():
         set_requires_grad(anchor_net, False)
         ect_done = int(a.ect_steps)
         print(f"initialized clean Phase B from ECT: {a.init_ect} (ect={ect_done}, dmd=0, d_warmed=False)", flush=True)
+    # Write authoritative current-run meta AFTER pull_resume_distill so resumed CLI updates never get overwritten!
+    meta_f.write_text(json.dumps(meta, indent=1) + "\n")
 
     student, run_s = cuda_speed(student, a.speed)
     teacher, run_t = cuda_speed(teacher, a.speed)
@@ -292,7 +303,9 @@ def main():
     gen = torch.Generator(device="cpu").manual_seed(a.seed + ect_done + dmd_done)
     t_start = time.time()
 
+    use_mesa = bool(tmeta.get("mesa_env", False) or (int(tmeta.get("spatial_in", 8)) == 10 and not tmeta.get("hybrid_hydro", False)))
     use_hybrid = bool(tmeta.get("hybrid_hydro", False) or int(tmeta.get("spatial_in", 8)) >= 11)
+    assert not (use_mesa and use_hybrid), "mesa_env and hybrid_hydro are mutually exclusive"
     if a.dry_run and not glob.glob(a.packs):
         def _fake_stream():
             while True:
@@ -314,7 +327,7 @@ def main():
                     yield base
         stream = _fake_stream()
     else:
-        packs = T30.Packs30(a.packs)
+        packs = T30.Packs30(a.packs, mesa_pools=use_mesa)
         if use_hybrid:
             HH.warmup_jit()
         stream = batch_stream(
@@ -671,8 +684,9 @@ def main():
             h_real_p = h_real_clean[lid_paired]
             if a.sharp_w > 0:
                 loss_sharp = OP.pixel_sharpness_loss(
-                    h_gen_p, h_real_p, scale_ref=0.25, deficit_mult=1.5, overshoot_mult=1.5,
-                    dx=dx_m, min_deg=10.0, slope_sigma=2.0, unpaired=False,
+                    h_gen_p, h_real_p, scale_ref=0.25,
+                    deficit_mult=float(a.sharp_deficit_mult), overshoot_mult=float(a.sharp_overshoot_mult),
+                    dx=dx_m, min_deg=float(a.sharp_min_deg), slope_sigma=float(a.sharp_slope_sigma), unpaired=False,
                 )
             if a.flat_w > 0:
                 loss_flat = (
@@ -685,8 +699,9 @@ def main():
             syn_frac = lid_syn.float().mean()
             if a.syn_sharp_w > 0:
                 loss_syn_sharp = syn_frac * OP.pixel_sharpness_loss(
-                    h_gen_s, h_real_clean[lid_syn], scale_ref=0.25, deficit_mult=1.5, overshoot_mult=1.5,
-                    dx=dx_m, min_deg=10.0, slope_sigma=2.0, unpaired=True,
+                    h_gen_s, h_real_clean[lid_syn], scale_ref=0.25,
+                    deficit_mult=float(a.sharp_deficit_mult), overshoot_mult=float(a.sharp_overshoot_mult),
+                    dx=dx_m, min_deg=float(a.sharp_min_deg), slope_sigma=float(a.sharp_slope_sigma), unpaired=True,
                 )
             if a.flat_w > 0:
                 loss_flat = loss_flat + syn_frac * (

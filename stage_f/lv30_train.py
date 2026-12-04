@@ -44,10 +44,23 @@ P_MEAN, P_STD = math.log(2.0), 1.5
 BLUR_BUCKETS = (0.20, 0.35, 0.50, 0.65, 0.75)
 
 
+# Curated 3DEP Colorado Plateau canyon-mesa regions whose raw shards were packed under `sandstone_pillars`.
+_MESA_CANYON_TOKENS = (
+    "moab_ut_island_in_the_sky",
+    "canyonlands_needles_comb_ridge",
+    "colorado_national_monument_dolores",
+    "mesa_verde_mcelmo_canyons",
+    "canyon_de_chelly_chinle_mesas",
+)
+_MESA_TABLE_TOKENS = (
+    "monument_valley_navajo_mtn_tsegi",
+)
+
+
 class Packs30:
     """Memory-mapped loader over commercial-clean lv30-* shards (zero Japan GSI, zero stereo, zero WorldClim)."""
 
-    def __init__(self, pattern):
+    def __init__(self, pattern, mesa_pools=False):
         all_dirs = sorted(Path(p) for p in glob.glob(pattern) if (Path(p) / "res0.npy").exists())
         dirs = [d for d in all_dirs if HYG.is_clean_name(d.name)]
         dropped_shards = len(all_dirs) - len(dirs)
@@ -59,6 +72,9 @@ class Packs30:
         self.pool_lid, self.pool_cop_pair, self.pool_cop_glob = [], [], []
         self.lid_by_fam = {}
         self.scarce_by_fam = {"sandstone_pillars": [], "karst_plateau": [], "karst": []}
+        if mesa_pools:
+            self.scarce_by_fam["canyon"] = []
+            self.scarce_by_fam["table_mountains"] = []
         n_fam, n_coast, dropped_wins = 0, 0, 0
         for d in dirs:
             if not ((d / "s240.npy").exists() and (d / "area240.npy").exists() and (d / "meta.json").exists()):
@@ -95,10 +111,18 @@ class Packs30:
                     lo, la = ll[0], ll[1]
                 else:
                     lo, la = m.get("lon"), m.get("lat")
-                if not HYG.is_clean_name(m.get("name", ""), lat=la, lon=lo) or HYG.in_held_boxes(la, lo, pad_km=8.5):
+                if (not HYG.is_clean_name(m.get("name", ""), lat=la, lon=lo)
+                        or HYG.in_held_boxes(la, lo, pad_km=8.5)
+                        or (la is not None and lo is not None and I.excluded_region(la, lo, margin_km=15.0))):
                     dropped_wins += 1
                     continue
                 fam = I.norm_family(m.get("family", ""))
+                nm_l = m.get("name", "").lower()
+                if mesa_pools and fam == "sandstone_pillars":
+                    if any(tok in nm_l for tok in _MESA_CANYON_TOKENS):
+                        fam = "canyon"
+                    elif any(tok in nm_l for tok in _MESA_TABLE_TOKENS):
+                        fam = "table_mountains"
                 fn[k] = fam
                 fi = I.FAMILIES.index(fam) if fam else -1
                 if fi >= 0:
@@ -112,8 +136,11 @@ class Packs30:
                     self.pool_lid.append(pair)
                     if fam:
                         self.lid_by_fam.setdefault(fam, []).append(pair)
-                    nm_l = m.get("name", "").lower()
-                    if fam == "sandstone_pillars" or "pillar" in nm_l:
+                    if fam == "canyon" and "canyon" in self.scarce_by_fam:
+                        self.scarce_by_fam["canyon"].append(pair)
+                    elif fam == "table_mountains" and "table_mountains" in self.scarce_by_fam:
+                        self.scarce_by_fam["table_mountains"].append(pair)
+                    elif fam == "sandstone_pillars" or ("pillar" in nm_l and fam not in ("canyon", "table_mountains")):
                         self.scarce_by_fam["sandstone_pillars"].append(pair)
                     elif fam == "karst_plateau":
                         self.scarce_by_fam["karst_plateau"].append(pair)
@@ -456,7 +483,10 @@ def assemble_gpu_batch_30(r0, s240, ar240, cvec_base, is_lid, meta, drop, amount
         blur_plane,
         wc,
     ]
-    if meta.get("hybrid_hydro", False) or (phys_res is not None):
+    if meta.get("mesa_env", False):
+        cap_d, flr_d = I.morph_envelope_t(s240_b, sk_w, hp_div=float(meta["hp_div"]))
+        sp_planes.extend([cap_d, flr_d])
+    elif meta.get("hybrid_hydro", False) or (phys_res is not None):
         keep_hy = keep(drop.get("hydro", 0.25))
         if phys_res is not None:
             phys_norm = (phys_res.float() / (sc_w * float(meta["y_scale"]))).clamp(-6.0, 6.0)
@@ -539,7 +569,8 @@ def main():
     ap.add_argument("--init-from", default="", help="Warm-start teacher weights (.pt) with fresh opt/EMA/step=0")
     ap.add_argument("--init-meta", default="", help="Optional meta.json to preserve exact warm-start scale law")
     ap.add_argument("--hybrid-hydro", action="store_true", help="Enable 11-ch Hybrid Physics-Prior + Vector River-SDF conditioning (sp_slice=4:11)")
-    ap.add_argument("--warm-start-expand", action="store_true", help="Zero-init expand an 8-ch warm-start checkpoint into 11-ch Hybrid LevelUNet")
+    ap.add_argument("--mesa-env", action="store_true", help="Enable 10-ch Zero-Oracle Mesa-Cap/Valley-Floor morphological envelope conditioning (sp_slice=4:10)")
+    ap.add_argument("--warm-start-expand", action="store_true", help="Zero-init expand an 8-ch warm-start checkpoint into 10-ch Mesa or 11-ch Hybrid LevelUNet")
     ap.add_argument("--hydro-drop", type=float, default=0.25, help="Dropout rate for river_sdf/hydro_told channel pair")
     ap.add_argument("--river-w", type=float, default=0.0, help="Extra Tweedie-consistent MSE weight inside active river corridors (sigma<=2.0)")
     ap.add_argument("--push", default="")
@@ -547,11 +578,13 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
 
+    if a.mesa_env and a.hybrid_hydro:
+        raise SystemExit("Cannot combine --mesa-env (10-ch) and --hybrid-hydro (11-ch); choose one path.")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     dev = device()
     torch.manual_seed(a.seed)
-    packs = Packs30(a.packs)
+    packs = Packs30(a.packs, mesa_pools=bool(a.mesa_env))
     print("PACKS30 " + json.dumps(packs.summary), flush=True)
 
     ch = tuple(int(v) for v in a.ch.split(","))
@@ -585,13 +618,21 @@ def main():
                 assert list(attn_levels or []) == list(im["attn_levels"]), f"--attn-levels {attn_levels} != {im['attn_levels']}"
         else:
             sc_info = fit_scale_30(packs, dev)
-        spatial_in = LN.SPATIAL_IN_HYBRID if a.hybrid_hydro else LN.SPATIAL_IN
-        sp_slice = list(LN.SP_SLICE_HYBRID) if a.hybrid_hydro else list(LN.SP_SLICE)
+        if a.mesa_env:
+            spatial_in = LN.SPATIAL_IN_MESA
+            sp_slice = list(LN.SP_SLICE_MESA)
+        elif a.hybrid_hydro:
+            spatial_in = LN.SPATIAL_IN_HYBRID
+            sp_slice = list(LN.SP_SLICE_HYBRID)
+        else:
+            spatial_in = LN.SPATIAL_IN
+            sp_slice = list(LN.SP_SLICE)
         meta = {
             "hp_cells": I.HP_CELLS, "band_cells": I.BAND_CELLS, "s_floor": I.S_FLOOR,
             "skel_div": I.SKEL_DIV, "hp_div": I.HP_DIV,
             **sc_info,
-            "arch": "LevelUNet-v2", "zero_worldclim": True, "hybrid_hydro": bool(a.hybrid_hydro),
+            "arch": "LevelUNet-v2", "zero_worldclim": True,
+            "hybrid_hydro": bool(a.hybrid_hydro), "mesa_env": bool(a.mesa_env),
             "ch": list(ch), "blocks": list(blocks), "td": a.td, "attn": True,
             "attn_levels": list(attn_levels) if attn_levels is not None else None,
             "spatial_in": spatial_in, "sp_slice": sp_slice, "cond_dim": I.COND_DIM, "families": I.FAMILIES,
@@ -606,8 +647,12 @@ def main():
     print("META " + json.dumps({k: meta[k] for k in ("a0", "beta", "y_scale", "hp_cells", "band_cells", "s_floor", "amount_mean_lid", "amount_mean_cop")}), flush=True)
 
     use_hybrid = bool(meta.get("hybrid_hydro", a.hybrid_hydro))
-    spatial_in = int(meta.get("spatial_in", LN.SPATIAL_IN_HYBRID if use_hybrid else LN.SPATIAL_IN))
-    sp_slice = tuple(meta["sp_slice"]) if meta.get("sp_slice") is not None else (LN.SP_SLICE_HYBRID if use_hybrid else LN.SP_SLICE)
+    use_mesa = bool(meta.get("mesa_env", a.mesa_env))
+    assert not (use_hybrid and use_mesa), "hybrid_hydro and mesa_env are mutually exclusive"
+    default_cin = LN.SPATIAL_IN_MESA if use_mesa else (LN.SPATIAL_IN_HYBRID if use_hybrid else LN.SPATIAL_IN)
+    default_sp = LN.SP_SLICE_MESA if use_mesa else (LN.SP_SLICE_HYBRID if use_hybrid else LN.SP_SLICE)
+    spatial_in = int(meta.get("spatial_in", default_cin))
+    sp_slice = tuple(meta["sp_slice"]) if meta.get("sp_slice") is not None else default_sp
     net = LN.LevelUNet(cin=spatial_in, cond_dim=I.COND_DIM, ch=ch, blocks=blocks, td=a.td,
                        attn=True, attn_levels=attn_levels, sp_slice=sp_slice).to(dev)
     unc = Uncertainty().to(dev)

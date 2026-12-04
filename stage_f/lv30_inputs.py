@@ -202,6 +202,39 @@ def water_coast_mask_t(s240):
     return w512[:, I0:I0 + WIN, I0:I0 + WIN].clamp(0.0, 1.0)
 
 
+def morph_envelope_t(s240_c, sk_w, hp_div=HP_DIV):
+    """Zero-oracle 3x3 (720 m) morphological plateau-cap & valley-floor deltas relative to cubic spline `sk_w`.
+    s240_c: [B, 64, 64] centered 240 m grid; sk_w: [B, 256, 256] centered up240_t(s240_c)[:, I0:I0+WIN, I0:I0+WIN].
+    Returns (cap_delta, floor_delta) each [B, 256, 256] in [-6, 6] (units of hp_div=50 m, exact shift & D4 invariant)."""
+    x = s240_c[:, None].float()
+    x_pad = F.pad(x, (1, 1, 1, 1), mode="replicate")
+    smax = F.max_pool2d(x_pad, kernel_size=3, stride=1, padding=0)
+    smin = -F.max_pool2d(-x_pad, kernel_size=3, stride=1, padding=0)
+    sl = slice(I0, I0 + WIN)
+    cap_up = F.interpolate(smax, size=(PAD30, PAD30), mode="bilinear", align_corners=False)[:, 0, sl, sl]
+    flr_up = F.interpolate(smin, size=(PAD30, PAD30), mode="bilinear", align_corners=False)[:, 0, sl, sl]
+    inv = 1.0 / float(hp_div)
+    cap_delta = ((cap_up - sk_w.float()) * inv).clamp(-6.0, 6.0)
+    floor_delta = ((sk_w.float() - flr_up) * inv).clamp(-6.0, 6.0)
+    return cap_delta, floor_delta
+
+
+def morph_envelope_np(s240_c, sk_w, hp_div=HP_DIV):
+    """NumPy mirror of morph_envelope_t (exact align_corners=False bilinear parity < 1e-5)."""
+    a = np.asarray(s240_c, dtype=np.float64)
+    smax = ndimage.maximum_filter(a, size=3, mode="nearest")
+    smin = ndimage.minimum_filter(a, size=3, mode="nearest")
+    u = (np.arange(I0, I0 + WIN, dtype=np.float64) + 0.5) / float(C) - 0.5
+    yy, xx = np.meshgrid(u, u, indexing="ij")
+    cap_up = ndimage.map_coordinates(smax, [yy, xx], order=1, mode="nearest")
+    flr_up = ndimage.map_coordinates(smin, [yy, xx], order=1, mode="nearest")
+    sk = np.asarray(sk_w, dtype=np.float64)
+    inv = 1.0 / float(hp_div)
+    cap_delta = np.clip((cap_up - sk) * inv, -6.0, 6.0).astype(np.float32)
+    floor_delta = np.clip((sk - flr_up) * inv, -6.0, 6.0).astype(np.float32)
+    return cap_delta, floor_delta
+
+
 def climate_at(lat, lon):
     """Commercial-clean stub: WorldClim is excluded; returns zeros."""
     return 0.0, 0.0, 0.0
@@ -262,7 +295,25 @@ def selftest():
     assert excluded_region(24.92, 110.52)       # Guilin inside HOLD
     assert not excluded_region(40.0, -105.5)    # Colorado Rockies (training)
 
-    print(f"lv30_inputs selftest OK | up240_np={d_np:.1e} up240_pt={d_pt:.1e} | reach={r_hp+r_bd}<{I0} | zero_worldclim=True")
+    # 5) Verify morph_envelope_t == morph_envelope_np parity, shift invariance, D4 equivariance, & overlap invariance
+    s240_c = s240 - s240.mean(axis=(-2, -1), keepdims=True)
+    sk_c = up240_np(s240_c)[:, I0:I0 + WIN, I0:I0 + WIN]
+    cap_pt, flr_pt = morph_envelope_t(torch.from_numpy(s240_c.astype(np.float32)), torch.from_numpy(sk_c.astype(np.float32)))
+    cap_np0, flr_np0 = morph_envelope_np(s240_c[0], sk_c[0])
+    d_cap = float(np.abs(cap_pt[0].numpy() - cap_np0).max())
+    d_flr = float(np.abs(flr_pt[0].numpy() - flr_np0).max())
+    assert d_cap < 2e-5 and d_flr < 2e-5, f"morph_envelope np/pt mismatch cap={d_cap} flr={d_flr}"
+    # Shift invariance (+3500 m Mars/Earth offset)
+    cap_sh, flr_sh = morph_envelope_t(torch.from_numpy((s240_c + 3500.0).astype(np.float32)), torch.from_numpy((sk_c + 3500.0).astype(np.float32)))
+    assert float((cap_sh - cap_pt).abs().max()) < 2e-5 and float((flr_sh - flr_pt).abs().max()) < 2e-5
+    # D4 rotation equivariance
+    s_rot = np.rot90(s240_c[0], 1).copy()
+    sk_rot = up240_np(s_rot)[I0:I0 + WIN, I0:I0 + WIN]
+    cap_r, flr_r = morph_envelope_np(s_rot, sk_rot)
+    assert float(np.abs(cap_r - np.rot90(cap_np0, 1)).max()) < 1e-5
+    assert float(np.abs(flr_r - np.rot90(flr_np0, 1)).max()) < 1e-5
+
+    print(f"lv30_inputs selftest OK | up240_np={d_np:.1e} up240_pt={d_pt:.1e} | morph_err=({d_cap:.1e},{d_flr:.1e}) | reach={r_hp+r_bd}<{I0} | zero_worldclim=True")
 
 
 if __name__ == "__main__":

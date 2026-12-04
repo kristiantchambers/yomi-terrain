@@ -484,7 +484,10 @@ def synthesize_lv30_c30_gpu(lv30_net, lv30_meta: dict, c30: torch.Tensor,
     zeros = torch.zeros_like(skel0)
     wc = I30.water_coast_mask_t(s240_64 + elev_m)
     sp_planes = [skel0, skel_hp, lsc, zeros, zeros, zeros, wc]
-    if lv30_meta.get("hybrid_hydro", False) or int(lv30_meta.get("spatial_in", 8)) >= 11:
+    if lv30_meta.get("mesa_env", False) or (int(lv30_meta.get("spatial_in", 8)) == 10 and not lv30_meta.get("hybrid_hydro", False)):
+        cap_d, flr_d = I30.morph_envelope_t(s240_64, sk_w, hp_div=float(lv30_meta.get("hp_div", I30.HP_DIV)))
+        sp_planes.extend([cap_d, flr_d])
+    elif lv30_meta.get("hybrid_hydro", False) or int(lv30_meta.get("spatial_in", 8)) >= 11:
         from concurrent.futures import ThreadPoolExecutor
         import hybrid_hydro as HH
         s_abs_np = (s240_64 + elev_m).detach().cpu().numpy()

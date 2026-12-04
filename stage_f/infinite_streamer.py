@@ -695,6 +695,8 @@ class InfiniteTerrainStreamer:
                             attn_levels=al,
                             sp_slice=sp_sl,
                         )
+                        if gsd["inp.weight"].shape[1] < int(self._lv30_meta.get("spatial_in", 8)):
+                            gsd, _ = LN.expand_spatial_channels_zero_init(gsd, gnet)
                         gnet.load_state_dict(gsd, strict=True)
                         self._lv30_guide_net = gnet.to(self.dev).eval()
 
@@ -902,6 +904,7 @@ class InfiniteTerrainStreamer:
         else:
             m = self._lv30_meta
         is_hybrid_11ch = bool(m.get("hybrid_hydro", False) or int(m.get("spatial_in", 8)) >= 11)
+        is_mesa_10ch = bool(m.get("mesa_env", False) or (int(m.get("spatial_in", 8)) == 10 and not is_hybrid_11ch))
         need_physics_prior = is_hybrid_11ch or (self.mode_30m == "hybrid_neural")
 
         h_phys = None
@@ -993,6 +996,11 @@ class InfiniteTerrainStreamer:
         self._fill_family_cv(cv, fam_list, fweights)
         z30 = _world_randn_jit(px0, py0, TILE, TILE, np.uint64(self.seed * 1000033 + 30))
 
+        # Build exact 10-ch mesa-envelope planes (Ch 8 = cap_delta, Ch 9 = floor_delta, zero-oracle 3x3 s240 envelope)
+        cap_w, flr_w = None, None
+        if is_mesa_10ch:
+            cap_w, flr_w = L30.morph_envelope_np(s240_64 - s_mean, sk_w, hp_div=hp_div)
+
         # Build exact 11-ch hybrid planes (Ch 8 = phys_norm clamped [-6,6], Ch 9 = river_sdf, Ch 10 = hydro_told)
         if is_hybrid_11ch:
             phys_norm = np.clip(phys_res / np.maximum(sc_w * y_scale, 1e-4), -6.0, 6.0).astype(np.float32)
@@ -1008,19 +1016,22 @@ class InfiniteTerrainStreamer:
 
         t1 = time.perf_counter()
         if self.mode_30m == "unified_ane":
-            # 1-step 100% Core ML ANE lv30 (Pilgrim lv30-v2-karst `~19 ms/tile`) + strictly downward zero-halo river carving!
-            x_raw = np.stack([
-                z30 * self._lv30_ane.sigma, sk0_w, hp_w, lsc_w, dr_w, ones_w, zeros_w, wat_w,
-            ], axis=0)[None]
+            # 1-step 100% Core ML ANE lv30 (8-ch or 10-ch mesa_env `~19-24 ms/tile`) + strictly downward zero-halo river carving!
+            planes = [z30 * self._lv30_ane.sigma, sk0_w, hp_w, lsc_w, dr_w, ones_w, zeros_w, wat_w]
+            if is_mesa_10ch:
+                planes.extend([cap_w, flr_w])
+            x_raw = np.stack(planes, axis=0)[None]
             y_pred = self._lv30_ane.predict(x_raw, cv[None])
             self.stats["ane_30_ms"].append(self._lv30_ane.last_ms)
             h30_raw = h_macro + y_pred * (sc_w * y_scale)
             h30_raw = self._apply_downward_river_carve(h30_raw, h_macro, s_pad[sl, sl], px0, py0)
             h30 = h30_raw.astype(np.float32)
         elif self.mode_30m == "hybrid_ane":
-            # Direct 1-step Core ML ANE execution (supports 11-ch lv30-hybrid & 8-ch lv30 exports!)
+            # Direct 1-step Core ML ANE execution (supports 11-ch lv30-hybrid, 10-ch lv30-mesa & 8-ch lv30 exports!)
             planes = [z30 * self._hybrid30_ane.sigma, sk0_w, hp_w, lsc_w, dr_w, ones_w, zeros_w, wat_w]
-            if is_hybrid_11ch:
+            if is_mesa_10ch:
+                planes.extend([cap_w, flr_w])
+            elif is_hybrid_11ch:
                 planes.extend([phys_norm, riv_sdf, htold_w])
             x_raw = np.stack(planes, axis=0)[None]
             y_pred = self._hybrid30_ane.predict(x_raw, cv[None])
@@ -1055,19 +1066,27 @@ class InfiniteTerrainStreamer:
                         noise=z_t, guide=self.lv30_guide, guide_net=self._lv30_guide_net, amp=False,
                     )[0, 0].cpu().numpy()
             h30 = (h_macro + y_pred * (sc_w * y_scale)).astype(np.float32)
-        elif self.mode_30m == "unified_neural":
-            # Locked photorealistic 8-ch lv30 teacher-175k (pure Karras Heun + auto guide-20k)
+        elif self.mode_30m == "unified_neural" or is_mesa_10ch:
+            # Direct PyTorch 8-ch or 10-ch lv30-mesa (Karras Heun teacher OR 1-step distilled student)
             # paired with strictly monotonic downward, zero-halo river-spline carving!
             import torch
-            csp = np.stack([sk0_w, hp_w, lsc_w, dr_w, ones_w, zeros_w, wat_w], axis=0).astype(np.float32)
+            csp_list = [sk0_w, hp_w, lsc_w, dr_w, ones_w, zeros_w, wat_w]
+            if is_mesa_10ch:
+                csp_list.extend([cap_w, flr_w])
+            csp = np.stack(csp_list, axis=0).astype(np.float32)
             csp_t = torch.from_numpy(csp)[None].to(self.dev)
             cv_t = torch.from_numpy(cv)[None].to(self.dev)
             z_t = torch.from_numpy(z30)[None, None].to(self.dev)
-            eff_guide = self.lv30_guide if self._lv30_guide_net is not None else 1.0
-            y_pred = LN.sample(
-                self._lv30_net, csp_t, cv_t, steps=self.lv30_steps, seed=self.seed,
-                noise=z_t, guide=eff_guide, guide_net=self._lv30_guide_net, amp=False,
-            )[0, 0].cpu().numpy()
+            with torch.no_grad():
+                if bool(m.get("distilled", False)) or self.lv30_steps <= 1:
+                    smax = torch.full((1,), LN.SMAX, device=self.dev)
+                    y_pred = LN.denoise(self._lv30_net, z_t * LN.SMAX, smax, csp_t, cv_t).float()[0, 0].cpu().numpy()
+                else:
+                    eff_guide = self.lv30_guide if self._lv30_guide_net is not None else 1.0
+                    y_pred = LN.sample(
+                        self._lv30_net, csp_t, cv_t, steps=self.lv30_steps, seed=self.seed,
+                        noise=z_t, guide=eff_guide, guide_net=self._lv30_guide_net, amp=False,
+                    )[0, 0].cpu().numpy()
             h30_raw = h_macro + y_pred * (sc_w * y_scale)
             h30_raw = self._apply_downward_river_carve(h30_raw, h_macro, s_pad[sl, sl], px0, py0)
             h30 = h30_raw.astype(np.float32)

@@ -1493,6 +1493,62 @@
    "lon": -117.1757,
    "lat": 46.8562,
    "half_km": 0.75
+  },
+  {
+   "level": "atlas_1m_benchmark",
+   "name": "atlas-dead-horse-point",
+   "family": "canyon",
+   "lon": -109.797,
+   "lat": 38.437,
+   "half_km": 10.0
+  },
+  {
+   "level": "atlas_1m_benchmark",
+   "name": "atlas-arches",
+   "family": "canyon",
+   "lon": -109.446,
+   "lat": 38.793,
+   "half_km": 10.0
+  },
+  {
+   "level": "atlas_1m_benchmark",
+   "name": "atlas-yosemite",
+   "family": "granite domes",
+   "lon": -119.552,
+   "lat": 37.695,
+   "half_km": 10.0
+  },
+  {
+   "level": "atlas_1m_benchmark",
+   "name": "atlas-crater-lake",
+   "family": "volcanic highlands",
+   "lon": -122.081,
+   "lat": 42.944,
+   "half_km": 10.0
+  },
+  {
+   "level": "atlas_1m_benchmark",
+   "name": "atlas-death-valley",
+   "family": "basin and range",
+   "lon": -116.833,
+   "lat": 36.280,
+   "half_km": 10.0
+  },
+  {
+   "level": "atlas_1m_benchmark",
+   "name": "atlas-devils-postpile",
+   "family": "glacial",
+   "lon": -119.096,
+   "lat": 37.614,
+   "half_km": 10.0
+  },
+  {
+   "level": "atlas_1m_benchmark",
+   "name": "atlas-great-sand-dunes",
+   "family": "basin and range",
+   "lon": -105.511,
+   "lat": 37.721,
+   "half_km": 10.0
   }
  ]
 }

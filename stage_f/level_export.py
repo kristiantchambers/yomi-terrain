@@ -436,7 +436,7 @@ def main():
         "mlx_parity_rms_rel": round(rms_rel, 6), "ane": ane_info, "onnx": onnx_info,
     }
     for k_am in ("amount_mean", "amount_mean_lid", "amount_mean_cop", "amount_mean_2m", "amount_mean_1m", "amount_mean_05m",
-                 "per_scale_y_std", "cascade_pass2_amount", "spatial_in", "sp_slice", "hybrid_hydro"):
+                 "per_scale_y_std", "cascade_pass2_amount", "spatial_in", "sp_slice", "hybrid_hydro", "mesa_env"):
         if k_am in meta:
             info[k_am] = meta[k_am]
     (out / "level.json").write_text(json.dumps(info, indent=1) + "\n")
