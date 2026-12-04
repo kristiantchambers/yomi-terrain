@@ -3,6 +3,7 @@
 The learnt terrain stack, spun out of Pilgrim (`~/Code/Pilgrim`) on 23 Nov 2026 to ship on its own: in Pilgrim, and as
 engine plugins. The owner's newest message outranks every note here.
 
+- **Write updates in plain English, easy to scan.** Keep chat updates short, clear, and free of internal jargon (skip raw CLI flags, script/file dumps, loss variable names, and cryptic metric abbreviations). Say plainly what's running, how far along it is, what the terrain actually looks like, and what happens next.
 - **Follow the training recipe.** Every teacher run, pre-flight audit, distillation, and export must follow
   [`docs/training_recipe.md`](docs/training_recipe.md) verbatim — never improvise batch sizes, step budgets, geometry
   constants, precision flags, or launch commands. If an exam + independent Gemini Pro Critic audit proves a change is
