@@ -320,20 +320,30 @@ def sample_split_sigma(B, n_fine, p_mean, p_std, smin, smax, split_sig, dev, gpu
 
 
 def pull_resume_distill(remote, out_dir):
-    """Compare local vs Drive distill ckpt.pt progress (ect_done + dmd_done) and pull newer ckpt.pt + meta.json."""
+    """Compare local vs Drive distill ckpt.pt progress (ect_done + dmd_done) and pull newer ckpt.pt + meta.json.
+    Supports both rclone remotes (`gdrive:...`) and local mounted Google Drive paths (`/content/drive/...`)."""
     if not remote:
         return
-    import os, subprocess
+    import os, shutil, subprocess
     from pathlib import Path
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     ck = out_p / "ckpt.pt"
     drv = out_p / "ckpt.drive.pt"
-    env = os.environ.copy()
-    if "RCLONE_CONFIG" not in env and Path("/content/.rclone.conf").is_file():
-        env["RCLONE_CONFIG"] = "/content/.rclone.conf"
-    r = subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/ckpt.pt", str(drv)],
-                       env=env, capture_output=True, text=True)
+    is_local = (":" not in str(remote))
+    ok_pull = False
+    if is_local:
+        src = Path(remote) / "ckpt.pt"
+        if src.is_file():
+            shutil.copy2(src, drv)
+            ok_pull = True
+    else:
+        env = os.environ.copy()
+        if "RCLONE_CONFIG" not in env and Path("/content/.rclone.conf").is_file():
+            env["RCLONE_CONFIG"] = "/content/.rclone.conf"
+        r = subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/ckpt.pt", str(drv)],
+                           env=env, capture_output=True, text=True)
+        ok_pull = (r.returncode == 0)
     def _prog(p):
         try:
             if not p.exists():
@@ -343,11 +353,16 @@ def pull_resume_distill(remote, out_dir):
         except Exception:
             return -1
     sp, sd = _prog(ck), _prog(drv)
-    if r.returncode == 0 and sd > sp:
+    if ok_pull and sd > sp:
         os.replace(drv, ck)
         for aux in ("meta.json", "best.pt", "student-ect.pt"):
-            subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/{aux}", str(out_p / aux)],
-                           env=env, capture_output=True, text=True)
+            if is_local:
+                saux = Path(remote) / aux
+                if saux.is_file():
+                    shutil.copy2(saux, out_p / aux)
+            else:
+                subprocess.run(["rclone", "copyto", f"{remote.rstrip('/')}/{aux}", str(out_p / aux)],
+                               env=env, capture_output=True, text=True)
         print(f"Pulled newer distill ckpt.pt + aux from {remote} (progress {sd} > local {sp})", flush=True)
     elif drv.exists():
         drv.unlink()
