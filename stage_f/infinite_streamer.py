@@ -49,6 +49,7 @@ import stage_f.level_inputs as LI  # noqa: E402
 import stage_f.level_net as LN  # noqa: E402
 import stage_f.lv30_inputs as L30  # noqa: E402
 import stage_f.lv_walk_inputs as LWI  # noqa: E402
+import stage_f.strata_physics as SP  # noqa: E402
 import stage_g.g2_net as G2N  # noqa: E402
 import stage_g.geometry as G2G  # noqa: E402
 import stage_g.world_builder as WB  # noqa: E402
@@ -372,6 +373,7 @@ class InfiniteTerrainStreamer:
         river_depth_mult: float = 1.0,
         use_crust_beds: bool = True,
         as_trained_inputs: bool = True,
+        use_strata_physics: bool = True,
     ):
         import torch
         if world is None and earth_source is None and world_store is None:
@@ -417,6 +419,7 @@ class InfiniteTerrainStreamer:
         self.sdedit_steps = int(sdedit_steps)
         self.river_depth_mult = float(river_depth_mult)
         self.use_crust_beds = bool(use_crust_beds)
+        self.use_strata_physics = bool(use_strata_physics)
         # True: the nets below 30 m get their inputs as training built them (docs/atlas_contract.md, step 1.2):
         # the beds channel dropped, drainage upsampled on cell centres, the walk clamps of lv_walk_train.py, the
         # second walk pass told the fixed amount of its meta, and the 7.5 m net's drainage area taken from a
@@ -483,9 +486,11 @@ class InfiniteTerrainStreamer:
         self._hybrid30_ane: ANELevelModel | None = None
         self._lv75_ane: ANELevelModel | None = None
         self._lv_walk_ane: ANELevelModel | None = None
+        self._strata_eng: SP.SedimentaryStrataEngine | None = None
 
         # O(1) LRU tile caches per resolution tier
         self.cache_240 = _LRUCache(maxsize=64)
+        self.cache_30_raw = _LRUCache(maxsize=128)
         self.cache_30 = _LRUCache(maxsize=128)
         self.cache_75 = _LRUCache(maxsize=256)
         self.cache_walk2 = _LRUCache(maxsize=256)
@@ -507,6 +512,7 @@ class InfiniteTerrainStreamer:
         if river_depth_mult is not None:
             self.river_depth_mult = float(river_depth_mult)
         self._packed_rivers = HH.pack_world_rivers(self.rivers_world_m)
+        self.cache_30_raw.clear()
         self.cache_30.clear()
         self.cache_75.clear()
         self.cache_walk2.clear()
@@ -819,10 +825,17 @@ class InfiniteTerrainStreamer:
         h_out = np.where(hm > 1.0, np.maximum(h_out, floor_min), h_out)
         return np.minimum(h_out, h64)
 
-    def _get_30_tile(self, tx: int, ty: int) -> np.ndarray:
-        """Compute & cache a 256x256 @ 30 m tile covering pixels `[tx*192 .. tx*192+256)`."""
+    def _ensure_strata_eng(self) -> SP.SedimentaryStrataEngine | None:
+        if not self.use_strata_physics or self.world_store is None:
+            return None
+        if self._strata_eng is None:
+            self._strata_eng = SP.SedimentaryStrataEngine(self.world_store)
+        return self._strata_eng
+
+    def _get_30_raw_tile(self, tx: int, ty: int) -> np.ndarray:
+        """Compute & cache a raw neural/physics 256x256 @ 30 m tile covering pixels `[tx*192 .. tx*192+256)`."""
         key = (int(tx), int(ty))
-        hit = self.cache_30.get(key)
+        hit = self.cache_30_raw.get(key)
         if hit is not None:
             return hit
 
@@ -850,7 +863,7 @@ class InfiniteTerrainStreamer:
             # Keep strictly open ocean glassy flat
             h_ref_c = L30.up240_np(s240.astype(np.float64))[128:384, 128:384]
             h30 = np.where(h_ref_c <= -2.0, np.minimum(h30, -0.5), h30).astype(np.float32)
-            self.cache_30.put(key, h30)
+            self.cache_30_raw.put(key, h30)
             return h30
 
         # 2) Neural 30 m Synthesis (`unified_ane` 1-step 20ms ANE, `unified_neural` 16-step teacher, `hybrid_neural`, or 11-ch ANE/PyTorch)
@@ -1061,6 +1074,43 @@ class InfiniteTerrainStreamer:
             h30 = np.where(h_macro <= -2.0, np.minimum(h30, -0.5), h30).astype(np.float32)
         dt_nn = (time.perf_counter() - t1) * 1000.0
         self.stats["neural_30_ms"].append(dt_nn)
+        self.cache_30_raw.put(key, h30)
+        return h30
+
+    def _get_30_tile(self, tx: int, ty: int) -> np.ndarray:
+        """Compute & cache a seamless 256x256 @ 30 m tile covering pixels `[tx*192 .. tx*192+256)`.
+        On sedimentary canyon/mesa landforms with local relief > 75 m, applies tile-seamless
+        halo-padded (28 px = 840 m) strata bench-and-cliff physics (`stage_f/strata_physics.py`).
+        Non-sedimentary biomes and low-relief plateaus bypass in O(1) directly to `_get_30_raw_tile`."""
+        key = (int(tx), int(ty))
+        hit = self.cache_30.get(key)
+        if hit is not None:
+            return hit
+        eng = self._ensure_strata_eng()
+        if eng is None:
+            return self._get_30_raw_tile(tx, ty)
+        px0, py0 = int(tx) * STRIDE, int(ty) * STRIDE
+        halo = SP.HALO_30M
+        if not eng.has_sedimentary_in_box((px0 - halo) * 30.0, (py0 - halo) * 30.0, 30.0, TILE + 2 * halo, TILE + 2 * halo):
+            return self._get_30_raw_tile(tx, ty)
+        t0 = time.perf_counter()
+        raw_pad = self._stitch_tiles(self._get_30_raw_tile, px0 - halo, py0 - halo, TILE + 2 * halo, TILE + 2 * halo)
+        out_pad = eng.apply_30m_padded(raw_pad, px0 - halo, py0 - halo)
+        raw_tile = self._get_30_raw_tile(tx, ty)
+        if out_pad is raw_pad:
+            h30 = raw_tile
+        else:
+            # Add exact tile-invariant PDE delta `F(S) - S` onto raw_tile so tent-stitching gives exact `F(S)`
+            # where active AND bit-identical `raw_tile` (`0.000000 m` diff, zero double-feathering) where inactive!
+            delta = out_pad[halo:-halo, halo:-halo] - raw_pad[halo:-halo, halo:-halo]
+            h30 = (raw_tile + delta).astype(np.float32)
+            if self.world_store is not None:
+                slvl30 = self.world_store.sea_level_grid(px0 * 30.0, py0 * 30.0, 30.0, TILE, TILE)
+                sea_g = self.world_store.is_sea_grid(px0 * 30.0, py0 * 30.0, 30.0, TILE, TILE, h_m=raw_tile)
+                if sea_g.any():
+                    h30 = np.where(sea_g & (raw_tile <= slvl30 - 2.0), np.minimum(h30, slvl30 - 0.5), h30).astype(np.float32)
+                h30 = self._apply_inland_lake_level(h30, px0 * 30.0, py0 * 30.0, 30.0)
+        self.stats["strata_30_ms"].append((time.perf_counter() - t0) * 1000.0)
         self.cache_30.put(key, h30)
         return h30
 
