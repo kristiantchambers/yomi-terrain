@@ -362,8 +362,8 @@ class InfiniteTerrainStreamer:
         lv30_guide_weights: Path | str | None = None,
         hydro_mode_30m: str = "auto",      # "auto" | "none" (only affects 11-ch hybrid 30 m models)
         hybrid30_ane_dir: Path | str | None = None,
-        lv75_ane_dir: Path | str = REPO / "build/exports/lv75_v5_pure_s1_dyn",
-        lv_walk_ane_dir: Path | str = REPO / "build/exports/lv_walk_v5_s1_dyn",
+        lv75_ane_dir: Path | str | None = None,
+        lv_walk_ane_dir: Path | str | None = None,
         device: str = "auto",
         g2_steps: int = 16,
         g2_guide: float = 1.25,
@@ -447,8 +447,30 @@ class InfiniteTerrainStreamer:
         self._lv30_weights = Path(lv30_weights) if lv30_weights else None
         self._lv30_guide_weights = Path(lv30_guide_weights) if lv30_guide_weights else None
         self._hybrid30_ane_dir = Path(hybrid30_ane_dir) if hybrid30_ane_dir else None
-        self._lv75_ane_dir = Path(lv75_ane_dir)
-        self._lv_walk_ane_dir = Path(lv_walk_ane_dir)
+        if lv75_ane_dir is not None:
+            self._lv75_ane_dir = Path(lv75_ane_dir)
+        else:
+            for cand_75 in (
+                REPO / "build/exports/lv75_v5_onpolicy_s1_ane",
+                REPO / "build/exports/lv75_v5_pure_s1_dyn",
+            ):
+                if (cand_75 / "level_ane_s1.mlmodelc").exists():
+                    self._lv75_ane_dir = cand_75
+                    break
+            else:
+                self._lv75_ane_dir = REPO / "build/exports/lv75_v5_onpolicy_s1_ane"
+        if lv_walk_ane_dir is not None:
+            self._lv_walk_ane_dir = Path(lv_walk_ane_dir)
+        else:
+            for cand_w in (
+                REPO / "build/exports/lv_walk_v5_onpolicy_s1_ane",
+                REPO / "build/exports/lv_walk_v5_s1_dyn",
+            ):
+                if (cand_w / "level_ane_s1.mlmodelc").exists():
+                    self._lv_walk_ane_dir = cand_w
+                    break
+            else:
+                self._lv_walk_ane_dir = REPO / "build/exports/lv_walk_v5_onpolicy_s1_ane"
 
         # Lazy-loaded models
         self._g2_ane: ANEG2Model | None = None
