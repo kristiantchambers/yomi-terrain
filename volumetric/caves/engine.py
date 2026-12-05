@@ -166,12 +166,13 @@ class CliffAlcove:
 @dataclass
 class CliffOverhangSpec:
     """Continuous 3D bedding-controlled & joint-block cliff overhang / undercut field across steep walls."""
-    style: str = "sedimentary"        # "sedimentary" | "columnar_basalt" | "coastal_notch"
+    style: str = "sedimentary"        # "sedimentary" | "columnar_basalt" | "coastal_notch" | "karst_tower"
     max_recess_m: float = 7.5         # max horizontal undercut depth into steep rock face (m)
     min_slope_deg: float = 40.0       # strictly 0.0 overhang below this slope (preserves seamless chunk seams!)
     min_drop_m: float = 18.0          # minimum local cliff relief (m) required to engage overhangs
     bed_spacing_m: float = 18.0       # primary differential-resistance strata spacing (m)
     sea_level: float = 0.0            # used when style == "coastal_notch"
+    master_bed_elevs: tuple[float, ...] = ()  # cliff-wide stratigraphic shale-contact horizons locking alcoves into host beds
     seed: int = 202
 
 
@@ -560,6 +561,22 @@ def cliff_overhang_recess(
     rng = np.random.default_rng(int(spec.seed))
     recess_max = float(spec.max_recess_m)
 
+    # Optional cliff-wide master stratigraphic shale-contact horizons (`master_bed_elevs`):
+    # Runs a continuous horizontal recessed bedding seam all the way across steep cliff walls at the exact
+    # stratigraphic horizon(s) where alcoves nucleate so alcoves lock naturally into cliff-wide geology!
+    master_bed = np.zeros((sx, sy, sz), dtype=np.float64)
+    if spec.master_bed_elevs:
+        x_mid = 0.5 * float(xs[0] + xs[-1])
+        z_mid = 0.5 * float(zs[0] + zs[-1])
+        n_mb = _rock_fbm3(X, Y * 0.15, Z, int(spec.seed) + 61, (85.0, 32.0), (1.05, 0.42))
+        dip_mb = 0.011 * (X - x_mid) - 0.008 * (Z - z_mid) + n_mb
+        for mb_y in spec.master_bed_elevs:
+            dy_mb = (Y + dip_mb) - float(mb_y)
+            up_m = np.clip((dy_mb + 2.8) / 3.4, 0.0, 1.0)
+            dn_m = np.clip((6.6 - dy_mb) / 1.9, 0.0, 1.0)
+            seam = (up_m * up_m * (3.0 - 2.0 * up_m)) * (dn_m * dn_m * (3.0 - 2.0 * dn_m))
+            master_bed = np.maximum(master_bed, 0.76 * recess_max * seam)
+
     if spec.style == "coastal_notch":
         # Authentic wave-cut basal sea-cliff notch right above waterline (`sea_level - 1 m .. +6.5 m`)
         h_sea = Y - float(spec.sea_level)
@@ -583,7 +600,7 @@ def cliff_overhang_recess(
         ph_k = ((Y + 0.012 * X - 0.009 * Z + 3.2 * n_broad) / sp_k) % 1.0
         lens_gate = np.clip((n_broad - 0.18) / 0.45, 0.0, 1.0)
         bed_ledge = np.exp(-(((ph_k - 0.35) / 0.09) ** 2)) * lens_gate
-        raw = recess_max * np.clip(0.92 * basal_notch * (0.85 + 0.30 * n_fine) + 0.38 * bed_ledge, 0.0, 1.20)
+        raw = np.maximum(recess_max * np.clip(0.92 * basal_notch * (0.85 + 0.30 * n_fine) + 0.38 * bed_ledge, 0.0, 1.20), master_bed)
         h_sm_k = ndimage.gaussian_filter(ht, sigma=max(2.0, 7.0 / dx_step), mode="nearest")
         backing_k = np.clip((h_sm_k - (ht - 9.0)) / 8.0, 0.0, 1.0)
         return raw * xz_gate[:, None, :] * backing_k[:, None, :] * near_face * rim_protect
@@ -604,7 +621,7 @@ def cliff_overhang_recess(
         # Basal lava-flow contact notch + colonnade/entablature transition bench
         flow_z = Y + 0.015 * X - 0.012 * Z
         flow_notch = np.maximum(0.0, np.sin(2.0 * math.pi * flow_z / max(float(spec.bed_spacing_m), 10.0))) ** 2.6
-        raw = recess_max * (0.65 * flow_notch + 0.35 * np.clip(col_step, -0.4, 1.2))
+        raw = np.maximum(recess_max * (0.65 * flow_notch + 0.35 * np.clip(col_step, -0.4, 1.2)), master_bed)
         return raw * xz_gate[:, None, :] * near_face * rim_protect
 
     # Default: "sedimentary" (Colorado Plateau Wingate/Kayenta/Navajo & stratified limestone karst cliff overhangs!)
@@ -630,7 +647,7 @@ def cliff_overhang_recess(
         j_mod[:, 0, :] *= 0.76 + 0.34 * (0.5 + 0.5 * np.sin(bid * 17.31 + j_i * 5.9))
     n_det = _rock_fbm3(X, Y, Z, int(spec.seed) + 37, (16.0, 7.0), (0.12, 0.06))
     # Strictly non-negative inward recess (0..recess_max) so rock never balloons outward into floating shelves
-    raw = recess_max * np.clip(soft1 * j_mod + 0.35 * n_det * soft1, 0.0, 1.05)
+    raw = np.maximum(recess_max * np.clip(soft1 * j_mod + 0.35 * n_det * soft1, 0.0, 1.05), master_bed)
     # Also suppress overhangs on thin convex ridges/spurs (`local_mean < ht - 6 m`) so narrow fins never slice through!
     h_sm_spur = ndimage.gaussian_filter(ht, sigma=max(2.0, 8.0 / max(abs(xs[1] - xs[0]), 0.5)), mode="nearest")
     backing_gate = np.clip((h_sm_spur - (ht - 8.0)) / 8.0, 0.0, 1.0)
@@ -1629,6 +1646,34 @@ class CaveTile:
             # Perimeter taper for overhang/coastal relief -> 0.000m seam vs outer terrain
             edge_f = None
             ht_base = ht
+            if alcoves:
+                # Analytical 33-deg rockfall colluvial talus apron cone (Kirkby & Statham 1975) deposited on the
+                # cliff-foot bench directly downslope (`-inward_xz`) of each alcove mouth, feathered cleanly by `w_cub`!
+                z_thal_guard = float(np.percentile(ht_g, 8)) + 1.6
+                above_thal = np.clip((ht_g - z_thal_guard) / 2.5, 0.0, 1.0)
+                rest_slope = 1.0 - np.clip((grad_ht - 0.72) / 0.36, 0.0, 1.0)
+                talus_dh = np.zeros_like(ht)
+                for alc in alcoves:
+                    acx, acy, acz = [float(v) for v in alc.center_world]
+                    aix, aiz = float(alc.inward_xz[0]), float(alc.inward_xz[1])
+                    ain = max(math.hypot(aix, aiz), 1e-9)
+                    aix, aiz = aix / ain, aiz / ain
+                    atx, atz = -aiz, aix
+                    dx_a = xx - acx
+                    dz_a = zz - acz
+                    u_out = -(dx_a * aix + dz_a * aiz)
+                    w_lat = dx_a * atx + dz_a * atz
+                    below_lip = np.clip(((acy - 2.0) - ht_g) / 5.0, 0.0, 1.0)
+                    half_fan = 0.36 * float(alc.width_m) + 0.42 * np.maximum(u_out, 0.0)
+                    u_gate = np.clip((u_out - 3.0) / 10.0, 0.0, 1.0) * np.exp(-((np.maximum(u_out - 20.0, 0.0) / 36.0) ** 2))
+                    w_gate = np.exp(-((w_lat / np.maximum(half_fan, 8.0)) ** 2))
+                    ang_f = np.arctan2(w_lat, np.maximum(u_out, 4.0))
+                    r_f = np.hypot(np.maximum(u_out, 0.0), w_lat)
+                    chute = 1.0 + 0.14 * np.sin(ang_f * 9.0 + float(alc.seed)) + 0.07 * np.sin(r_f / 2.4)
+                    amp_t = min(0.28 * float(alc.depth_m), 7.2)
+                    talus_dh = np.maximum(talus_dh, amp_t * below_lip * rest_slope * above_thal * u_gate * w_gate * chute)
+                ht_base = ht_base + talus_dh * w_cub
+
             if overhang_spec is not None:
                 ex_f = np.minimum(xs - x0, (x0 + (sx - 1) * step_m) - xs)
                 ez_f = np.minimum(zs - z0, (z0 + (sz - 1) * step_m) - zs)
@@ -1640,8 +1685,26 @@ class CaveTile:
                     vert_w = np.clip((grad_ht - 1.25) / 0.85, 0.0, 1.0)
                     vert_w = vert_w * vert_w * (3.0 - 2.0 * vert_w) * edge_f
                     if float(vert_w.max()) > 1e-4:
-                        ht_rel = ndimage.gaussian_filter(ht, sigma=max(2.5, 2.2 / max(step_m, 0.3)), mode="nearest")
-                        ht_base = (1.0 - 0.72 * vert_w) * ht + (0.72 * vert_w) * ht_rel
+                        ht_rel = ndimage.gaussian_filter(ht_base, sigma=max(2.5, 2.2 / max(step_m, 0.3)), mode="nearest")
+                        ht_base = (1.0 - 0.72 * vert_w) * ht_base + (0.72 * vert_w) * ht_rel
+                elif overhang_spec.style == "columnar_basalt":
+                    # Flood-basalt colonnade / entablature step steepening (`24 m` lava flow units): turns >= 30 deg
+                    # volcanic gorge walls into crisp vertical 65-78 deg basalt colonnade cliffs separated by flat flow-top benches!
+                    col_gate = np.clip((grad_ht - 0.56) / 0.34, 0.0, 1.0)
+                    col_gate = col_gate * col_gate * (3.0 - 2.0 * col_gate) * edge_f * w_cub
+                    if float(col_gate.max()) > 1e-4:
+                        h_flow = max(float(overhang_spec.bed_spacing_m), 22.0)
+                        ht_sm_c = ndimage.gaussian_filter(ht_base, sigma=max(1.6, 3.0 / max(step_m, 0.35)), mode="nearest")
+                        u_fl = (ht_sm_c / h_flow) - np.floor(ht_sm_c / h_flow)
+                        s_pi_c = np.sin(np.pi * u_fl)
+                        dh_col = -0.21 * h_flow * np.sin(2.0 * np.pi * u_fl) * (s_pi_c * s_pi_c)
+                        ht_base = ht_base + col_gate * dh_col
+
+            if ht_base is not ht:
+                ht_g = ndimage.gaussian_filter(ht_base, sigma=max(0.85, 1.3 / max(step_m, 0.3)), mode="nearest")
+                gz_ht, gx_ht = np.gradient(ht_g, step_m)
+                grad_ht = np.hypot(gx_ht, gz_ht)
+                invn = 1.0 / np.sqrt(1.0 + grad_ht * grad_ht)
 
             natural_sdf = (ys[None, :, None] - ht_base[:, None, :]) * invn[:, None, :]
 
@@ -1661,16 +1724,16 @@ class CaveTile:
                         outcrop_d = ndimage.gaussian_filter(outcrop_d, sigma=(sig_xz, 0.30, sig_xz), mode="nearest")
                     natural_sdf = natural_sdf + outcrop_d * (steep * w_cub)[:, None, :] * back_g[:, None, :] * near_f
 
-            # Pillar 8: Exact 3D Voronoi Polygonal Hexagonal Columnar Basalt Cooling Joints on steep basalt cliffs!
+            # Pillar 8: Exact 3D Voronoi Polygonal Hexagonal Columnar Basalt Cooling Joints strictly on steep (>= 50 deg) colonnade cliffs!
             cb_amp = float(columnar_basalt_amp_m)
             if cb_amp <= 0.0 and overhang_spec is not None and overhang_spec.style == "columnar_basalt":
-                cb_amp = 1.25
+                cb_amp = 1.30
             if cb_amp > 0.0:
-                steep_b = np.clip((grad_ht - 0.55) / 0.45, 0.0, 1.0)
-                steep_b = steep_b * steep_b * (3.0 - 2.0 * steep_b)
+                steep_b = np.clip((grad_ht - 1.18) / 0.52, 0.0, 1.0)
+                steep_b = steep_b * steep_b * (3.0 - 2.0 * steep_b) * (edge_f if edge_f is not None else w_cub)
                 if float(steep_b.max()) > 1e-4:
                     depth_b = ht_base[:, None, :] - ys[None, :, None]
-                    near_b = np.exp(-((depth_b / 10.0) ** 2))
+                    near_b = np.exp(-((depth_b / 11.0) ** 2))
                     cb_d = PH.eval_columnar_basalt_3d(
                         (sx, sy, sz), (x0, y0, z0), step_m,
                         col_dia_m=float(columnar_basalt_dia_m), amp_m=cb_amp, seed=777,
