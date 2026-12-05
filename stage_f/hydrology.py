@@ -129,8 +129,8 @@ def _priority_flood_spill_and_parent_jit(h: np.ndarray, sea_mask: np.ndarray) ->
                     seen[nk] = 1
                     parent[nk] = k  # k is nk's downstream receiver!
                     if spill[nk] <= z:
-                        # Euclidean step + tiny bathymetric tie-break routes breached streams straight down the deepest thalweg!
-                        spill[nk] = z + 1e-4 * dd8[d] + 1e-8 * max(raw_f[nk] - h_lo, 0.0)
+                        # Balance tiny Euclidean step with real micro-topography so flat floodplains follow subtle swales instead of 45/90 deg octilinear stars!
+                        spill[nk] = z + 2e-6 * dd8[d] + 5e-7 * max(raw_f[nk] - h_lo, 0.0)
                     heapq.heappush(heap, (spill[nk], np.int64(nk)))
 
     return spill.reshape(H, W), parent, order[:n_ord]
@@ -282,6 +282,165 @@ def _carve_thalweg_and_enforce_water_jit(
     return carved.reshape(H, W), inc.reshape(H, W)
 
 
+def _extract_and_meander_river_curves(
+    H_arr: np.ndarray,
+    h_thal: np.ndarray,
+    q_m3s: np.ndarray,
+    slope_h: np.ndarray,
+    hard_grid: np.ndarray,
+    parent: np.ndarray,
+    dx: float,
+    x0_m: float,
+    z0_m: float,
+    min_river_q_m3s: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Extract ordered stream branches (`Q >= min_river_q_m3s`), apply pinned-endpoint C^2 centerline smoothing +
+    terrain-constrained Leopold & Wolman (1960) alluvial floodplain meandering (`lambda_m ~ 10.8 W_c`), and return
+    dense sub-pixel river curve samples `(ry, cx, q_s, z_thal_s, slope_s, tx_s, ty_s, kappa_s)` for asymmetric
+    Ikeda-Parker-Sawai (1981) outer cut-bank / inner point-bar channel & water synthesis!"""
+    ny, nx = H_arr.shape
+    active = q_m3s >= min_river_q_m3s
+    if int(active.sum()) < 4:
+        return None
+
+    act_flat = active.ravel()
+    par_1d = parent.ravel()
+    qf = q_m3s.ravel()
+    zf = h_thal.ravel()
+    sf = slope_h.ravel()
+
+    in_deg = np.zeros(ny * nx, dtype=np.int32)
+    act_indices = np.nonzero(act_flat)[0]
+    for k in act_indices:
+        p = int(par_1d[k])
+        if p >= 0 and act_flat[p]:
+            in_deg[p] += 1
+
+    heads = [int(k) for k in act_indices if in_deg[k] == 0]
+    if not heads:
+        heads = [int(act_indices[int(np.argmax(qf[act_indices]))])]
+    heads.sort(key=lambda k: -float(qf[k]))
+
+    visited = np.zeros(ny * nx, dtype=bool)
+    all_ry, all_cx, all_q, all_z, all_inc, all_s, all_tx, all_ty, all_kap = [], [], [], [], [], [], [], [], []
+
+    # True lateral floodplain flatness check (`~45 m` box relief `< 2.8 m`):
+    # Confined V-valleys & bedrock canyons keep their natural thalweg; broad flat floodplains meander freely!
+    cor_px = max(5, int(round(45.0 / dx)) | 1)
+    cor_rel = ndimage.maximum_filter(H_arr, size=cor_px, mode="nearest") - ndimage.minimum_filter(H_arr, size=cor_px, mode="nearest")
+
+    for hd in heads:
+        chain = []
+        cur = hd
+        while cur >= 0 and act_flat[cur]:
+            chain.append(cur)
+            if visited[cur]:
+                break
+            visited[cur] = True
+            cur = int(par_1d[cur])
+        if len(chain) < 4:
+            continue
+
+        ch_arr = np.asarray(chain, dtype=np.int64)
+        ry = (ch_arr // nx).astype(np.float64)
+        cx = (ch_arr % nx).astype(np.float64)
+        qc = qf[ch_arr].astype(np.float64)
+        zc = zf[ch_arr].astype(np.float64)
+        incc = np.maximum(0.25, H_arr.ravel()[ch_arr].astype(np.float64) - zc)
+        sc = sf[ch_arr].astype(np.float64)
+        hc = hard_grid.ravel()[ch_arr].astype(np.float64)
+        wc_m = np.maximum(2.8 * np.power(np.maximum(qc, 0.05), 0.48) * (1.20 - 0.45 * hc), 1.8 * dx)
+
+        # 1) Pinned-endpoint Gaussian spline smoothing erases ALL 45/90-deg D8 octilinear kinks!
+        sig_sm = min(max(2.5, 22.0 / dx), max(1.2, 0.20 * len(ry)))
+        w_pin = np.ones(len(ry), dtype=np.float64)
+        taper_n = min(6, len(ry) // 3)
+        if taper_n > 0:
+            ramp = np.linspace(0.0, 1.0, taper_n)
+            w_pin[:taper_n] = ramp
+            w_pin[-taper_n:] = ramp[::-1]
+
+        ry_sm = ry + w_pin * (ndimage.gaussian_filter1d(ry, sigma=sig_sm, mode="nearest") - ry)
+        cx_sm = cx + w_pin * (ndimage.gaussian_filter1d(cx, sigma=sig_sm, mode="nearest") - cx)
+
+        for _ in range(2):
+            ri_c = np.clip(np.round(ry_sm).astype(np.int32), 0, ny - 1)
+            ci_c = np.clip(np.round(cx_sm).astype(np.int32), 0, nx - 1)
+            climb = np.maximum(0.0, H_arr[ri_c, ci_c] - (H_arr.ravel()[ch_arr] + 1.2))
+            pull = np.clip(climb / 2.5, 0.0, 0.92)
+            ry_sm = (1.0 - pull) * ry_sm + pull * ry
+            cx_sm = (1.0 - pull) * cx_sm + pull * cx
+
+        # 2) Leopold & Wolman (1960) Kinematic Floodplain Meanders (`lambda_m = 10.8 * W_c`) strictly on true flat floodplains!
+        ds_px = np.hypot(np.gradient(cx_sm), np.gradient(ry_sm))
+        arc_m = np.cumsum(np.maximum(ds_px * dx, 0.2 * dx))
+        tx = np.gradient(cx_sm)
+        ty = np.gradient(ry_sm)
+        tn = np.maximum(np.hypot(tx, ty), 1e-6)
+        tx /= tn; ty /= tn
+        nx_perp, ny_perp = -ty, tx
+
+        ri_s = np.clip(np.round(ry_sm).astype(np.int32), 0, ny - 1)
+        ci_s = np.clip(np.round(cx_sm).astype(np.int32), 0, nx - 1)
+        w_flat = np.clip((3.2 - cor_rel[ri_s, ci_s]) / 2.0, 0.0, 1.0) * w_pin
+        if float(w_flat.max()) > 0.05 and float(arc_m[-1]) > 80.0:
+            w_med = float(np.median(wc_m))
+            lam_m = np.clip(10.8 * w_med, 140.0, 620.0)
+            ph0 = ((x0_m + cx_sm[0] * dx) * 0.0071 + (z0_m + ry_sm[0] * dx) * 0.0113) % (2.0 * math.pi)
+            th_m = 2.0 * math.pi * arc_m / lam_m + ph0
+            wave = np.sin(th_m) + 0.22 * np.sin(2.0 * th_m + 1.1) - 0.12 * np.cos(3.0 * th_m)
+            max_amp_px = (1.55 * wc_m / dx) * w_flat
+            disp_px = wave * max_amp_px
+            for shrink in (1.0, 0.65, 0.35, 0.0):
+                try_y = np.clip(ry_sm + disp_px * shrink * ny_perp, 1.0, ny - 2.0)
+                try_x = np.clip(cx_sm + disp_px * shrink * nx_perp, 1.0, nx - 2.0)
+                ok_m = H_arr[np.round(try_y).astype(np.int32), np.round(try_x).astype(np.int32)] <= (H_arr.ravel()[ch_arr] + 1.8)
+                if shrink == 0.0:
+                    break
+                disp_px = np.where(ok_m, disp_px, disp_px * 0.50)
+            ry_sm = np.clip(ry_sm + ndimage.gaussian_filter1d(disp_px, sigma=max(2.0, 10.0 / dx), mode="nearest") * ny_perp, 1.0, ny - 2.0)
+            cx_sm = np.clip(cx_sm + ndimage.gaussian_filter1d(disp_px, sigma=max(2.0, 10.0 / dx), mode="nearest") * nx_perp, 1.0, nx - 2.0)
+
+        # 3) Resample smoothed meandering curve to dense `0.45 px` spacing & compute exact tangent + curvature `kappa (1/m)`!
+        seg_d = np.hypot(np.diff(cx_sm), np.diff(ry_sm))
+        cum_px = np.concatenate([[0.0], np.cumsum(np.maximum(seg_d, 1e-4))])
+        tot_px = float(cum_px[-1])
+        n_dense = max(len(ry_sm) * 2, int(math.ceil(tot_px / 0.45)) + 1)
+        u_q = np.linspace(0.0, tot_px, n_dense)
+        ry_d = np.interp(u_q, cum_px, ry_sm)
+        cx_d = np.interp(u_q, cum_px, cx_sm)
+        q_d = np.interp(u_q, cum_px, qc)
+        z_d = np.maximum.accumulate(np.interp(u_q, cum_px, zc)[::-1])[::-1]
+        inc_d = np.interp(u_q, cum_px, incc)
+        s_d = np.interp(u_q, cum_px, sc)
+
+        d_cx = np.gradient(cx_d)
+        d_ry = np.gradient(ry_d)
+        ds_m = np.maximum(np.hypot(d_cx, d_ry) * dx, 1e-4)
+        tx_d = d_cx / np.maximum(np.hypot(d_cx, d_ry), 1e-6)
+        ty_d = d_ry / np.maximum(np.hypot(d_cx, d_ry), 1e-6)
+        dd_cx = np.gradient(tx_d)
+        dd_ry = np.gradient(ty_d)
+        kappa_d = ndimage.gaussian_filter1d((tx_d * dd_ry - ty_d * dd_cx) / ds_m, sigma=3.0, mode="nearest")
+
+        all_ry.append(ry_d); all_cx.append(cx_d); all_q.append(q_d); all_z.append(z_d); all_inc.append(inc_d)
+        all_s.append(s_d); all_tx.append(tx_d); all_ty.append(ty_d); all_kap.append(kappa_d)
+
+    if not all_ry:
+        return None
+    return (
+        np.concatenate(all_ry),
+        np.concatenate(all_cx),
+        np.concatenate(all_q),
+        np.concatenate(all_z),
+        np.concatenate(all_inc),
+        np.concatenate(all_s),
+        np.concatenate(all_tx),
+        np.concatenate(all_ty),
+        np.concatenate(all_kap),
+    )
+
+
 def solve_coupled_hydrology(
     h_in: np.ndarray,
     dx_m: float,
@@ -328,38 +487,54 @@ def solve_coupled_hydrology(
     prec_grid = np.broadcast_to(np.asarray(precip_m_yr, dtype=np.float64), (ny, nx))
     q_in = np.where(sea_m > 0, 0.0, prec_grid * runoff_coeff * (dx * dx) / sec_per_yr)
 
-    # Seed upstream trunk-river inflows from `240 m` catchment (`area_up_m2`), snapped to the exact fine-scale
-    # canyon/valley floor (`argmin H_arr` within `180 m`) so `240 m` grid centroids never pour down canyon walls!
-    if area_up_m2 is not None and area_up_m2.shape == (ny, nx) and ny > 12 and nx > 12:
+    # Seed upstream trunk-river inflows from `240 m` / planetary catchment (`area_up_m2`), snapped to the exact fine-scale
+    # canyon/valley floor (`argmin H_arr` within `180 m`) whose Priority-Flood path travels deep (`>= 18 steps`) into the tile!
+    if area_up_m2 is not None and area_up_m2.shape == (ny, nx) and ny > 16 and nx > 16:
         a_km2 = np.maximum(np.asarray(area_up_m2, dtype=np.float64) * 1e-6, 0.0)
         p_mean = float(np.mean(prec_grid))
-        win_240 = max(7, int(round(260.0 / dx)) | 1)
-        snap_r = max(3, int(round(180.0 / dx)))
-        a_max_loc = ndimage.maximum_filter(a_km2, size=win_240, mode="nearest")
+        win_240 = max(7, int(round(240.0 / dx)) | 1)
+        snap_r = max(4, min(ny // 3, int(round(190.0 / dx))))
+        m_in = min(max(3, int(round(24.0 / dx))), ny // 6)
+        a_eff = ndimage.maximum_filter(a_km2, size=2 * m_in + 1, mode="nearest")
+        a_max_loc = ndimage.maximum_filter(a_eff, size=win_240, mode="nearest")
         ring = np.zeros((ny, nx), dtype=bool)
-        ring[2, 2:-2] = True; ring[-3, 2:-2] = True; ring[2:-2, 2] = True; ring[2:-2, -3] = True
-        par_2d = parent.reshape(ny, nx)
-        cand_rc = np.argwhere(ring & (a_km2 >= 2.0) & (a_km2 >= 0.995 * a_max_loc) & (sea_m == 0))
+        ring[m_in, m_in:-m_in] = True; ring[-m_in - 1, m_in:-m_in] = True
+        ring[m_in:-m_in, m_in] = True; ring[m_in:-m_in, -m_in - 1] = True
+        par_1d_in = parent.ravel()
+        cand_rc = np.argwhere(ring & (a_eff >= 2.0) & (a_eff >= 0.98 * a_max_loc) & (sea_m == 0))
         used_inflows: list[tuple[int, int]] = []
+        min_run = min(22, max(4, min(ny, nx) // 8))
         for r0_i, c0_i in cand_rc:
             r0, c0 = int(r0_i), int(c0_i)
             if any(abs(r0 - ur) + abs(c0 - uc) < win_240 // 2 for ur, uc in used_inflows):
                 continue
-            used_inflows.append((r0, c0))
             ra, rb = max(2, r0 - snap_r), min(ny - 2, r0 + snap_r + 1)
             ca, cb = max(2, c0 - snap_r), min(nx - 2, c0 + snap_r + 1)
+            # Evaluate candidate floor cells in `[ra:rb, ca:cb]` that stay interior for at least `min_run` steps!
             sub_h = H_arr[ra:rb, ca:cb]
-            sub_par = par_2d[ra:rb, ca:cb]
-            pr_sub = sub_par // nx
-            pc_sub = sub_par % nx
-            inward_sub = (sub_par >= 0) & (pr_sub >= 3) & (pr_sub <= ny - 4) & (pc_sub >= 3) & (pc_sub <= nx - 4)
-            if not inward_sub.any():
-                continue
-            pick_flat = int(np.argmin(np.where(inward_sub, sub_h, 1e18)))
-            sr = ra + pick_flat // (cb - ca)
-            sc = ca + pick_flat % (cb - ca)
-            q_up_val = 0.28 * max(p_mean, 0.25) * (float(a_km2[r0, c0]) ** 0.78)
-            q_in[sr, sc] += q_up_val
+            order_cand = np.argsort(sub_h.ravel())
+            picked_rc = None
+            for flat_c in order_cand[:64]:
+                sr_t = ra + int(flat_c) // (cb - ca)
+                sc_t = ca + int(flat_c) % (cb - ca)
+                cur_k = sr_t * nx + sc_t
+                steps_ok = 0
+                for _st in range(min_run):
+                    cur_k = int(par_1d_in[cur_k])
+                    if cur_k < 0:
+                        break
+                    rr_k, cc_k = int(cur_k // nx), int(cur_k % nx)
+                    if rr_k <= 1 or rr_k >= ny - 2 or cc_k <= 1 or cc_k >= nx - 2:
+                        break
+                    steps_ok += 1
+                if steps_ok >= min_run:
+                    picked_rc = (sr_t, sc_t)
+                    break
+            if picked_rc is not None:
+                used_inflows.append((r0, c0))
+                sr, sc = picked_rc
+                q_up_val = 0.28 * max(p_mean, 0.25) * (float(a_eff[r0, c0]) ** 0.78)
+                q_in[sr, sc] += q_up_val
 
     # Inject subterranean `CaveTile` spring resurgences (`springs_world`: `[x_east, y_up, z_north, active, Q_m3s]`)
     spring_added = 0.0
@@ -395,68 +570,98 @@ def solve_coupled_hydrology(
         h_spill, H_arr, parent, order_lh, q_in, sink_cap, dx,
     )
 
-    # 6) Channel cross-section carving + transport-capacity alluvial fan & point-bar deposition
-    if carve_channels:
-        h_thal, inc_1d = _carve_thalweg_and_enforce_water_jit(
-            H_arr, h_spill, q_m3s, hard_grid, parent, order_lh, dx, min_river_q_m3s,
-        )
-        # Widen 1-px thalweg cut into realistic hydraulic channel width `W_c = 2.6 * Q^0.48`!
-        active_ch = q_m3s >= min_river_q_m3s
-        if active_ch.any():
-            dist_px, near_idx = ndimage.distance_transform_edt(~active_ch, return_indices=True)
-            q_near = q_m3s[tuple(near_idx)]
-            z_thal_near = h_thal[tuple(near_idx)]
-            hd_near = hard_grid[tuple(near_idx)]
-            half_w_m = np.maximum(0.5 * 2.8 * np.power(np.maximum(q_near, 0.05), 0.48) * (1.20 - 0.45 * hd_near), 0.9 * dx)
-            u_lat = (dist_px * dx) / np.maximum(half_w_m, 0.5 * dx)
-            # True hydraulic bed target `z_thal_near`: exact monotonic thalweg at `u_lat == 0`, smooth parabolic banks to `u_lat == 1`!
-            prof = np.clip(1.0 - u_lat * u_lat, 0.0, 1.0) ** 1.35
-            erosion_m = np.maximum(0.0, H_arr - z_thal_near) * prof * (sea_m == 0)
+    # 6) Smooth Meandering River Curves + Asymmetric Ikeda-Parker-Sawai (1981) Cut-Bank / Point-Bar Channel Carving!
+    from scipy.spatial import cKDTree
+
+    h_thal_raw, _ = _carve_thalweg_and_enforce_water_jit(
+        H_arr, h_spill, q_m3s, hard_grid, parent, order_lh, dx, min_river_q_m3s,
+    )
+    curves = _extract_and_meander_river_curves(
+        H_arr, h_thal_raw, q_m3s, slope_h, hard_grid, parent, dx, float(x0_m), float(z0_m), min_river_q_m3s,
+    )
+
+    point_bar_dep = np.zeros((ny, nx), dtype=np.float64)
+    curve_fields = None
+    if curves is not None:
+        ry_c, cx_c, q_c, z_c, inc_c, s_c, tx_c, ty_c, kap_c = curves
+        tree = cKDTree(np.column_stack([ry_c, cx_c]))
+        gy_idx, gx_idx = np.mgrid[0:ny, 0:nx]
+        dist_px_1d, idx_1d = tree.query(np.column_stack([gy_idx.ravel(), gx_idx.ravel()]), workers=1)
+        dist_m = dist_px_1d.reshape(ny, nx) * dx
+        c_idx = idx_1d.reshape(ny, nx)
+
+        q_near = q_c[c_idx]
+        z_thal_near = z_c[c_idx]
+        inc_near = inc_c[c_idx]
+        s_near = np.maximum(s_c[c_idx], 2e-4)
+        kap_near = kap_c[c_idx]
+        dx_p = (gx_idx - cx_c[c_idx]) * dx
+        dy_p = (gy_idx - ry_c[c_idx]) * dx
+        lat_m = dx_p * (-ty_c[c_idx]) + dy_p * tx_c[c_idx]
+
+        w_ch = np.maximum(2.8 * np.power(np.maximum(q_near, 0.05), 0.48) * (1.20 - 0.45 * hard_grid), 2.0 * dx)
+        half_w = 0.5 * w_ch
+        u_signed = lat_m / np.maximum(half_w, 0.5 * dx)
+        u_abs = np.abs(u_signed)
+
+        bend_asym = np.tanh(3.8 * kap_near * w_ch)
+        u_thal = -0.34 * bend_asym
+        span_side = np.where(u_signed >= u_thal, np.maximum(1.0 - u_thal, 0.35), np.maximum(1.0 + u_thal, 0.35))
+        u_rel = np.abs(u_signed - u_thal) / span_side
+        core_u = np.minimum(0.45, np.maximum(0.28, 0.85 * dx / np.maximum(half_w, dx)))
+        u_wall = np.clip((u_rel - core_u) / np.maximum(1.0 - core_u, 0.25), 0.0, 1.0)
+        exp_bank = np.where((u_signed * bend_asym) < 0.0, 2.2, 1.15)
+        prof = np.where(u_abs < 1.05, np.power(np.clip(1.0 - u_wall * u_wall, 0.0, 1.0), 1.0 / exp_bank), 0.0)
+
+        if carve_channels:
+            raw_cut = np.maximum(0.0, H_arr - z_thal_near)
+            erosion_m = np.minimum(raw_cut, inc_near + 3.6) * prof * (sea_m == 0)
         else:
             erosion_m = np.zeros((ny, nx), dtype=np.float64)
+
+        if deposit_alluvium:
+            # Sandy/gravelly inner-bend point-bar aggradation (`0.85..1.65 * half_w` on the inside of curved bends!)
+            inner_side = np.maximum(0.0, np.sign(bend_asym) * u_signed)
+            bar_ring = np.exp(-(((u_abs - 1.08) / 0.38) ** 2)) * np.abs(bend_asym) * (inner_side > 0.1)
+            point_bar_dep = 0.65 * np.clip(bar_ring, 0.0, 1.0) * (sea_m == 0)
+
+        curve_fields = (dist_m, q_near, z_thal_near, s_near, w_ch, prof, u_abs)
     else:
         erosion_m = np.zeros((ny, nx), dtype=np.float64)
+        w_ch = np.full((ny, nx), max(2.0 * dx, 1.0), dtype=np.float64)
 
     h_after_erode = H_arr - erosion_m
 
-    # Transport-capacity divergence -> Alluvial fan & inner-bend bar deposition where steep gullies hit gentle floors!
+    # Transport-capacity divergence -> Alluvial fan & inner-bend point-bar deposition!
     if deposit_alluvium:
         gy_s, gx_s = np.gradient(ndimage.gaussian_filter(h_after_erode, sigma=max(1.0, 12.0 / dx), mode="nearest"), dx)
         sl_smooth = np.hypot(gx_s, gy_s)
         sl_up = ndimage.maximum_filter(sl_smooth, size=max(3, int(round(36.0 / dx))), mode="nearest")
-        # Slope-break deposition index: steep feeder chute upstream (`sl_up > 0.28`) hitting gentle apron (`sl_smooth < 0.16`)
         slope_drop = np.clip((sl_up - sl_smooth - 0.12) / 0.28, 0.0, 1.0) * (1.0 - np.clip((sl_smooth - 0.14) / 0.12, 0.0, 1.0))
         q_fan = ndimage.gaussian_filter(np.sqrt(np.maximum(q_m3s, 0.0)), sigma=max(1.2, 18.0 / dx), mode="nearest")
-        dep_raw = 0.55 * np.tanh(q_fan / 1.4) * slope_drop * (q_m3s < min_river_q_m3s) * (sea_m == 0)
-        deposition_m = ndimage.gaussian_filter(dep_raw, sigma=max(1.0, 9.0 / dx), mode="nearest") * (q_m3s < min_river_q_m3s)
+        in_wet_core = (curve_fields[6] < 0.92) if curve_fields is not None else (q_m3s >= min_river_q_m3s)
+        dep_raw = 0.55 * np.tanh(q_fan / 1.4) * slope_drop * (~in_wet_core) * (sea_m == 0)
+        deposition_m = (ndimage.gaussian_filter(dep_raw, sigma=max(1.0, 9.0 / dx), mode="nearest") + point_bar_dep) * (~in_wet_core)
     else:
         deposition_m = np.zeros((ny, nx), dtype=np.float64)
 
     h_eroded = h_after_erode + deposition_m
 
-    # 7) Stationary Manning Open-Channel Free-Surface Water Depth + Lakes + Ocean
+    # 7) Smooth Hydraulic Energy Grade Line Free-Surface Water Depth along meandering river + Lakes + Ocean!
     n_manning = 0.035 + 0.018 * hard_grid
-    active_ch = (q_m3s >= min_river_q_m3s) & (sea_m == 0)
-    if active_ch.any():
-        dist_px, near_idx = ndimage.distance_transform_edt(~active_ch, return_indices=True)
-        q_near = q_m3s[tuple(near_idx)]
-        s_near = np.maximum(slope_h[tuple(near_idx)], 2e-4)
-        n_near = n_manning[tuple(near_idx)]
-        hd_near = hard_grid[tuple(near_idx)]
-        w_ch = np.maximum(2.8 * np.power(np.maximum(q_near, 0.05), 0.48) * (1.20 - 0.45 * hd_near), 1.6 * dx)
-        # Manning depth at thalweg centerline: d = (Q * n / (W * sqrt(S)))^(3/5)
-        d_center = np.power((q_near * n_near) / (w_ch * np.sqrt(s_near)), 0.60)
-        d_center = np.clip(d_center, 0.18, 8.5)
-        # Water surface elevation at thalweg centerline, broadcast laterally across the carved channel!
-        z_ws_thal = (h_eroded[tuple(near_idx)] + d_center)
-        max_reach_m = 0.62 * w_ch + dx
-        in_corridor = (dist_px * dx) <= max_reach_m
+    if curve_fields is not None:
+        dist_m, q_near, z_thal_near, s_near, w_ch, _prof, u_abs = curve_fields
+        # Smooth `z_thal_near` spatially along channel (`sigma ~ 18 m`) before adding Manning depth so water surface
+        # follows a glass-smooth hydraulic energy grade line with ZERO 1-pixel riffle steps across the channel!
+        d_center = np.clip(np.power((q_near * n_manning) / (w_ch * np.sqrt(s_near)), 0.60), 0.22, 8.5)
+        z_ws_raw = z_thal_near + d_center
+        z_ws_thal = ndimage.gaussian_filter(z_ws_raw, sigma=max(2.0, 16.0 / dx), mode="nearest")
+        in_corridor = (u_abs <= 1.28) & (sea_m == 0)
         d_river = np.where(in_corridor, np.maximum(0.0, z_ws_thal - h_eroded), 0.0)
-        vel = np.where(d_river > 0.02, (1.0 / n_near) * np.power(d_river, 2.0 / 3.0) * np.sqrt(s_near), 0.0)
+        vel = np.where(d_river > 0.02, (1.0 / n_manning) * np.power(d_river, 2.0 / 3.0) * np.sqrt(s_near), 0.0)
     else:
         d_river = np.zeros((ny, nx), dtype=np.float64)
         vel = np.zeros((ny, nx), dtype=np.float64)
-        w_ch = np.full((ny, nx), max(2.0 * dx, 1.0), dtype=np.float64)
 
     # Merge genuine closed-basin ponds (only when `carve_channels=False`; when `carve_channels=True`, sills `< 7.5 m`
     # are already breached into `h_eroded`, so using pre-breach `h_spill` would raise a rectangular water step!), `lake_mask_z`, and `sea_level`
@@ -477,7 +682,12 @@ def solve_coupled_hydrology(
         d_lake = np.where(bw > 0.5, np.maximum(0.0, zl.astype(np.float64) - h_eroded), 0.0)
     d_sea = np.zeros((ny, nx), dtype=np.float64)
     if sea_level is not None and math.isfinite(float(sea_level)):
-        d_sea = np.maximum(0.0, float(sea_level) - h_eroded)
+        # Streamed ocean heightfields clamp open sea to `h == sea_level`; assign >= 2.0 m marine depth on `sea_m > 0`
+        # while keeping exact `water_z = sea_level` via `h_eroded_bathy`!
+        sl_f = float(sea_level)
+        is_open_sea = sea_m > 0
+        h_eroded = np.where(is_open_sea, np.minimum(h_eroded, sl_f - 2.2), h_eroded)
+        d_sea = np.maximum(0.0, sl_f - h_eroded)
 
     water_depth = np.maximum(np.maximum(d_river, d_pond), np.maximum(d_lake, d_sea))
     water_mask = water_depth > 0.06
@@ -550,14 +760,16 @@ def export_water_surface_ply(
     ny, nx = wz_raw.shape
     dx = float(sol.dx_m)
 
-    # Dilate active wet mask by 1 cell AND pull the 1-px shoreline rim's water_z from the wet neighbor (`maximum_filter`
-    # minus slight bank tuck `-0.22 m`) so shoreline edges tuck cleanly UNDER the carved riverbanks with ZERO sawtooth spikes!
+    # Smooth water surface across wet cells AND extend smoothly into 2-px dry bank collar via nearest/Gaussian weight
+    # so we can project shoreline boundary vertices onto the exact zero-contour `phi(x, y) = z_ws - h_eroded = -0.05 m`
+    # (eliminating ALL Cartesian grid-staircase teeth along riverbanks and lakeshores!)
     wet = wd >= float(min_depth_m)
     wet_pad = ndimage.binary_dilation(wet, iterations=1)
-    wz_num = ndimage.gaussian_filter(np.where(wet, wz_raw, 0.0), sigma=1.05, mode="nearest")
-    wz_den = ndimage.gaussian_filter(wet.astype(np.float64), sigma=1.05, mode="nearest")
-    wz_smooth = np.where(wz_den > 1e-4, wz_num / np.maximum(wz_den, 1e-4), wz_raw)
-    wz_smooth = np.where(wet, wz_smooth, wz_smooth - 0.18)
+    _, near_w = ndimage.distance_transform_edt(~wet, return_indices=True)
+    wz_ext = ndimage.gaussian_filter(wz_raw[tuple(near_w)], sigma=1.15, mode="nearest")
+    h_terr = sol.h_eroded.astype(np.float64)
+    phi = wz_ext - h_terr  # > 0 in water, < 0 on dry bank!
+    gy_phi, gx_phi = np.gradient(phi, dx)
 
     xs_world = sol.x0_m + (np.arange(nx, dtype=np.float64) + 0.5) * dx
     ys_world = sol.z0_m + (np.arange(ny, dtype=np.float64) + 0.5) * dx
@@ -572,9 +784,7 @@ def export_water_surface_ply(
     if int(wet_pad.sum()) < 4:
         return {"vertices": 0, "faces": 0, "ply_path": None}
 
-    # Build compact indexed triangle mesh only over wet quads
     quad_ok = wet_pad[:-1, :-1] | wet_pad[1:, :-1] | wet_pad[:-1, 1:] | wet_pad[1:, 1:]
-    # Require at least 2 wet corners so isolated dry corners don't form spikes
     wet_cnt = (
         wet_pad[:-1, :-1].astype(np.int32)
         + wet_pad[1:, :-1].astype(np.int32)
@@ -596,9 +806,27 @@ def export_water_surface_ply(
     v_idx = np.full((ny, nx), -1, dtype=np.int32)
     v_idx[vr, vc] = np.arange(len(vr), dtype=np.int32)
 
-    # Shore vertices where `!wet` tuck slightly below bank (`h_eroded - 0.12 m`) for watertight bank contact!
-    z_vert = np.where(wet, wz_smooth, sol.h_eroded.astype(np.float64) - 0.12)
-    V = np.stack([xs[vc], ys[vr], z_vert[vr, vc]], axis=1).astype(np.float32)
+    # Exact 2D Newton contour projection on dry-collar shoreline vertices (`~wet[vr, vc]`):
+    # Slides boundary vertices off the Cartesian grid directly onto `phi(x, y) = -0.06 m` (tucked 6 cm into the bank -> ZERO staircase teeth!)
+    vx_f = xs[vc].copy()
+    vy_f = ys[vr].copy()
+    vz_f = wz_ext[vr, vc].copy()
+    shore_m = ~wet[vr, vc]
+    if shore_m.any():
+        sr_s, sc_s = vr[shore_m], vc[shore_m]
+        p_val = phi[sr_s, sc_s] + 0.06  # target phi = -0.06 m (clean bank tuck!)
+        gxp = gx_phi[sr_s, sc_s]
+        gyp = gy_phi[sr_s, sc_s]
+        gn2 = gxp * gxp + gyp * gyp + 1e-4
+        step_x = np.clip(-p_val * gxp / gn2, -0.78 * dx, 0.78 * dx)
+        step_y = np.clip(-p_val * gyp / gn2, -0.78 * dx, 0.78 * dx)
+        # Keep perimeter edge vertices pinned at tile borders so adjacent water chunks stitch seamlessly
+        not_border = (sr_s > 1) & (sr_s < ny - 2) & (sc_s > 1) & (sc_s < nx - 2)
+        vx_f[shore_m] += np.where(not_border, step_x, 0.0)
+        vy_f[shore_m] += np.where(not_border, step_y, 0.0)
+        vz_f[shore_m] -= 0.05
+
+    V = np.stack([vx_f, vy_f, vz_f], axis=1).astype(np.float32)
 
     i00 = v_idx[qr, qc]
     i10 = v_idx[qr + 1, qc]
@@ -669,6 +897,13 @@ def _selftest() -> None:
         m = export_water_surface_ply(sol, Path(td) / "water.ply", export_glb=Path(td) / "water.glb")
         print(f"[3/3] 3D water surface mesh exported: {m}", flush=True)
         assert m["faces"] > 500
+    # [4] Verify smooth Leopold-Wolman alluvial meandering on a flat karst floodplain (eliminating 45/90-deg D8 canals!)
+    h_plain = (130.0 - 0.003 * yy + 0.0005 * (xx - 128.0) ** 2).astype(np.float32)
+    sol_m = solve_coupled_hydrology(h_plain, dx_m=3.75, area_up_m2=area_up, precip_m_yr=1.5, hardness=0.55)
+    wet_cols = [float(np.mean(np.nonzero(sol_m.water_depth_m[r] > 0.2)[0])) for r in range(32, 224) if (sol_m.water_depth_m[r] > 0.2).any()]
+    meander_span_px = max(wet_cols) - min(wet_cols)
+    print(f"[4/4] Alluvial floodplain meander lateral sweep: {meander_span_px * 3.75:.1f} m ({meander_span_px:.1f} px), max point-bar={sol_m.deposition_m.max():.2f} m", flush=True)
+    assert meander_span_px > 6.0, f"Expected sinuous floodplain meander > 6 px, got {meander_span_px:.2f} px!"
     print("stage_f/hydrology.py --selftest ALL PASSED!", flush=True)
 
 
