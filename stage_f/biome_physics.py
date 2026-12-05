@@ -1495,9 +1495,16 @@ class BiomePhysicsEngine:
         w_glac = self._unpack_weight(fweights_grid, ("glacial", "fjords"), shape)
         w_gran = self._unpack_weight(fweights_grid, ("granite_domes",), shape)
         w_slick = self._unpack_weight(fweights_grid, ("canyon", "sandstone_pillars", "sandstone_hills", "badlands"), shape)
+        w_pillars_raw = self._unpack_weight(fweights_grid, ("sandstone_pillars",), shape)
         w_karst = self._unpack_weight(fweights_grid, ("karst", "karst_plateau"), shape)
 
-        need_m240 = (w_br_raw is not None) or (w_slick is not None) or (w_karst is not None and dx_m >= 5.0) or has_mars_walk
+        need_m240 = (
+            (w_br_raw is not None)
+            or (w_slick is not None)
+            or (w_karst is not None and dx_m >= 5.0)
+            or (w_pillars_raw is not None and dx_m >= 5.0 and prec_w is not None)
+            or has_mars_walk
+        )
         m240 = self._macro_240_relief_and_slope(ox_m, oz_m, dx_m, H, W) if need_m240 else None
 
         w_erg_pure = np.zeros(shape, dtype=np.float64) if w_sand_sea is None else (w_sand_sea * ew)
@@ -1541,6 +1548,14 @@ class BiomePhysicsEngine:
         if w_karst is not None:
             w_karst = w_karst * ew
 
+        w_humid_pillars = None
+        if w_pillars_raw is not None and prec_w is not None and dx_m >= 5.0:
+            # Humid subtropical quartz-sandstone pillar forests (`prec >= 850..1150 mm/yr`: Zhangjiajie Wulingyuan!)
+            # Strictly 0.0 on arid Colorado Plateau (`Zion`/`Arches`/`DHP` where `prec ~ 220-390 mm/yr`)!
+            whp = (w_pillars_raw * ew) * _smoothstep_np(prec_w, 850.0, 1150.0)
+            if float(whp.max()) > 0.025:
+                w_humid_pillars = whp
+
         has_dune = float(w_dune.max()) > 0.025
         z_arr = np.zeros(shape, dtype=np.float64)
         wv_a = z_arr if w_volc is None else w_volc
@@ -1551,23 +1566,36 @@ class BiomePhysicsEngine:
         wk_a = z_arr if w_karst is None else w_karst
         has_slick = float((ws_a + wk_a).max()) > 0.025
 
-        if not (has_dune or has_twophase or has_slick):
+        if not (has_dune or has_twophase or has_slick or (w_humid_pillars is not None)):
             return h_pad
 
         h64 = np.ascontiguousarray(h_pad, dtype=np.float64)
-        # Macro 1.2 km Chinese Fenglin / Fengcong Tower Karst Evolution (`dx_m >= 5.0`, Fleurant 2008 & Monroe 1976):
-        # Strictly monotonic (`f'(t) >= 0.16 > 0`) basal lateral corrosion + calcite case-hardened cliff steepening (`2.5x` mid-wall slope)
-        # using global `240 m` floodplain (`lo240`) and tower crest (`hi240`) references -> 0.00000000 m seam!
-        if dx_m >= 5.0 and w_karst is not None and m240 is not None and float(wk_a.max()) > 0.025:
+        # Macro 1.2 km Chinese Fenglin Tower Karst & Zhangjiajie Wulingyuan Quartz-Sandstone Pillar Evolution (`dx_m >= 5.0`):
+        # Strictly monotonic (`f'(t) >= 0.16 > 0`) basal corrosion / gorge incision + vertical wall steepening (`2.5x` mid-wall slope)
+        # using global `240 m` valley-floor (`lo240`) and summit (`hi240`) references -> 0.00000000 m seam!
+        w_tower_tot = wk_a if w_humid_pillars is None else np.clip(wk_a + w_humid_pillars, 0.0, 1.0)
+        if dx_m >= 5.0 and m240 is not None and float(w_tower_tot.max()) > 0.025:
             _rg, _rrg, _sldg, lo240_g, hi240_g = m240
             tspan = np.maximum(hi240_g - lo240_g, 40.0)
-            w_t_amp = _smoothstep_np(hi240_g - lo240_g, 65.0, 145.0) * wk_a
+            w_t_amp = _smoothstep_np(hi240_g - lo240_g, 65.0, 145.0) * w_tower_tot
             if float(w_t_amp.max()) > 1e-3:
                 u_m = (h64 - lo240_g) / tspan
                 t_m = np.clip((u_m - 0.04) / 0.88, 0.0, 1.0)
                 s_pi = np.sin(np.pi * t_m)
                 du_macro = -0.21 * np.sin(2.0 * np.pi * t_m) * (s_pi * s_pi)
                 h64 = h64 + w_t_amp * tspan * du_macro
+            if w_humid_pillars is not None:
+                # Conjugate vertical tectonic joint corridors (`~54 m` spacing) separating Zhangjiajie quartz-sandstone pillars!
+                wx_2d = (ox_m + (np.arange(W, dtype=np.float64) + 0.5) * dx_m)[None, :]
+                wz_2d = (oz_m + (np.arange(H, dtype=np.float64) + 0.5) * dx_m)[:, None]
+                u_pil = np.clip((h64 - lo240_g) / tspan, 0.0, 1.0)
+                w_mid_pil = _smoothstep_np(u_pil, 0.16, 0.35) * (1.0 - _smoothstep_np(u_pil, 0.82, 0.96))
+                # Two orthogonal warped tectonic joint sets (`56 m` & `64 m` spacing)
+                warp_j = 6.5 * np.sin(wx_2d / 43.0 + 0.7) * np.cos(wz_2d / 39.0 - 0.4)
+                j1 = np.exp(-(((np.abs(((wx_2d * 0.85 + wz_2d * 0.52 + warp_j) % 56.0) - 28.0)) / 5.2) ** 2))
+                j2 = np.exp(-(((np.abs(((-wx_2d * 0.52 + wz_2d * 0.85 - warp_j) % 64.0) - 32.0)) / 5.5) ** 2))
+                chasm = np.maximum(j1, 0.82 * j2)
+                h64 = h64 - (w_humid_pillars * w_mid_pil) * np.minimum(18.0, 0.11 * tspan) * chasm
 
         h_s1, h_mid, h_broad, sl_mid, concav_ct, incoh, incoh_hp, oat_rms = _compute_morph_fields_jit(h64, float(dx_m))
         h_cur = h64
