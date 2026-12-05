@@ -1294,6 +1294,10 @@ class CaveTile:
         columnar_basalt_dia_m: float = 2.0,
         ply_stress_color: bool = False,
         use_dual_contour: bool = True,
+        open_edges_nesw: tuple[bool, bool, bool, bool] = (False, False, False, False),
+        crop_xz_box: tuple[float, float, float, float] | None = None,
+        lock_step_m: bool = False,
+        return_mesh: bool = False,
     ) -> dict:
         """Sample C++17 void field + `carve_native` CarveRock cliff-band outcrops + karst seating + springs/swallets
         + 3D Voronoi columnar basalt + 3D Voxel-FEM stress-coupled weathering & Walk-on-Spheres PDE + alcoves/arches,
@@ -1307,8 +1311,9 @@ class CaveTile:
         sy = max(4, int(math.floor((y1 - y0) / step_m)) + 1)
         sz = max(4, int(math.floor((z1 - z0) / step_m)) + 1)
         # Machine-safety voxel budget guard (`02_replacements.md` Rule 4: memory check before any voxel allocation!)
-        if sx * sy * sz > 16_000_000:
-            scale_step = ((sx * sy * sz) / 14_000_000.0) ** (1.0 / 3.0)
+        max_vox = 48_000_000 if lock_step_m else 16_000_000
+        if sx * sy * sz > max_vox:
+            scale_step = ((sx * sy * sz) / float(max_vox - 2_000_000)) ** (1.0 / 3.0)
             step_m = float(step_m) * scale_step
             sx = max(4, int(math.floor((x1 - x0) / step_m)) + 1)
             sy = max(4, int(math.floor((y1 - y0) / step_m)) + 1)
@@ -1372,8 +1377,13 @@ class CaveTile:
             c00 = H_eval[i0_c, j0_c]; c01 = H_eval[i0_c, j1_c]
             c10 = H_eval[i1_c, j0_c]; c11 = H_eval[i1_c, j1_c]
             ht_cub = np.clip(ht_cub_raw, np.minimum(np.minimum(c00, c01), np.minimum(c10, c11)), np.maximum(np.maximum(c00, c01), np.maximum(c10, c11)))
-            ex_b = np.minimum(xs - x0, (x0 + (sx - 1) * step_m) - xs)
-            ez_b = np.minimum(zs - z0, (z0 + (sz - 1) * step_m) - zs)
+            open_n, open_e, open_s, open_w = [bool(v) for v in open_edges_nesw]
+            dx_lo = np.full_like(xs, 1e6) if open_w else (xs - x0)
+            dx_hi = np.full_like(xs, 1e6) if open_e else ((x0 + (sx - 1) * step_m) - xs)
+            dz_lo = np.full_like(zs, 1e6) if open_s else (zs - z0)
+            dz_hi = np.full_like(zs, 1e6) if open_n else ((z0 + (sz - 1) * step_m) - zs)
+            ex_b = np.minimum(dx_lo, dx_hi)
+            ez_b = np.minimum(dz_lo, dz_hi)
             w_cub = np.clip((np.minimum(ex_b[:, None], ez_b[None, :]) - 2.5) / 5.5, 0.0, 1.0)
             w_cub = w_cub * w_cub * (3.0 - 2.0 * w_cub)
             ht = (1.0 - w_cub) * ht_lin + w_cub * ht_cub
@@ -1428,8 +1438,8 @@ class CaveTile:
                 ht_base = ht_base + talus_dh * w_cub
 
             if overhang_spec is not None:
-                ex_f = np.minimum(xs - x0, (x0 + (sx - 1) * step_m) - xs)
-                ez_f = np.minimum(zs - z0, (z0 + (sz - 1) * step_m) - zs)
+                ex_f = ex_b
+                ez_f = ez_b
                 edge_f = np.clip(np.minimum(ex_f[:, None], ez_f[None, :]) / 11.0, 0.0, 1.0)
                 edge_f = edge_f * edge_f * (3.0 - 2.0 * edge_f)
                 # Relax 1.875 m 2.5D heightfield grid-cell vertical comb/curtain artifacts strictly on sheer >58 deg walls
@@ -1566,10 +1576,26 @@ class CaveTile:
         # Extract sharp-featured surface via Ju et al. (2002) Dual Contouring + Hermite QEF (ZERO Taubin smoothing!)
         # With sdf < 0 inside solid and sdf > 0 in air, outward normals point into air.
         sdf_xzy = np.ascontiguousarray(np.transpose(sdf, (0, 2, 1)), dtype=np.float32)
+        if crop_xz_box is not None:
+            cx0_c, cz0_c, cx1_c, cz1_c = [float(v) for v in crop_xz_box]
+            ix_c0 = max(0, int(round((cx0_c - x0) / step_m)))
+            ix_c1 = min(sx - 1, int(round((cx1_c - x0) / step_m)))
+            iz_c0 = max(0, int(round((cz0_c - z0) / step_m)))
+            iz_c1 = min(sz - 1, int(round((cz1_c - z0) / step_m)))
+            sdf_xzy = np.ascontiguousarray(sdf_xzy[ix_c0:ix_c1 + 1, iz_c0:iz_c1 + 1, :])
+            x0 = x0 + ix_c0 * step_m
+            z0 = z0 + iz_c0 * step_m
+            sx, sz = sdf_xzy.shape[0], sdf_xzy.shape[1]
         _ = (taubin_iters, use_dual_contour)
         verts_ply, faces = extract_dual_contour_mesh(
             sdf_xzy, origin_xyz=(x0, z0, y0), step_m=step_m, iso=0.0, svd_trunc=0.22, redistance=False,
         )
+        if len(faces) == 0:
+            return {
+                "vertices": 0, "faces": 0, "empty": True, "step_m": float(step_m),
+                "shape": (sx, sy, sz), "watertight": False, "mean_fn_z": 0.0,
+                "verts_ply": verts_ply, "faces_arr": faces, "vcol": None,
+            }
         verts_local = verts_ply - np.array([[x0, z0, y0]], dtype=np.float32)
 
         vcol = None
@@ -1665,6 +1691,10 @@ class CaveTile:
         if return_sdf:
             res["sdf_xzy"] = sdf_xzy
             res["origin_xzy"] = (x0, z0, y0)
+        if return_mesh:
+            res["verts_ply"] = verts_ply
+            res["faces_arr"] = faces
+            res["vcol"] = vcol
         if mode == "carved" and stress_comp_pa is not None:
             res["max_comp_mpa"] = round(float(stress_comp_pa.max()) / 1e6, 3)
             res["stress_comp_pa"] = stress_comp_pa

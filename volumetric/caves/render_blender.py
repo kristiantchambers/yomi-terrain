@@ -796,11 +796,26 @@ def mat_terrain(spec):
         snmix.inputs[7].default_value = (0.76, 0.80, 0.86, 1.0)
         col_out = snmix.outputs[2]
 
-    # Broad terrain shading variation + crisp rock-ridge micro-bump
+    # Broad terrain shading variation + optional Rayleigh aerial perspective for multi-km in-game vistas!
     mod = nt.nodes.new("ShaderNodeMix"); mod.data_type = "RGBA"; mod.blend_type = "MULTIPLY"
     mod.inputs["Factor"].default_value = float(spec.get("mottle", 0.24))
     L.new(col_out, mod.inputs[6]); L.new(n_rock.outputs["Color"], mod.inputs[7])
-    L.new(mod.outputs[2], bsdf.inputs["Base Color"])
+    base_col_out = mod.outputs[2]
+    if float(spec.get("aerial_haze_end", 0.0)) > 0.0:
+        cd = nt.nodes.new("ShaderNodeCameraData")
+        hmr = nt.nodes.new("ShaderNodeMapRange"); hmr.interpolation_type = "SMOOTHSTEP"
+        hmr.inputs["From Min"].default_value = float(spec.get("aerial_haze_start", 550.0))
+        hmr.inputs["From Max"].default_value = float(spec.get("aerial_haze_end", 6200.0))
+        L.new(cd.outputs["View Z Depth"], hmr.inputs["Value"])
+        hmul = nt.nodes.new("ShaderNodeMath"); hmul.operation = "MULTIPLY"
+        hmul.inputs[1].default_value = float(spec.get("aerial_haze_max", 0.58))
+        L.new(hmr.outputs["Result"], hmul.inputs[0])
+        hmix = nt.nodes.new("ShaderNodeMix"); hmix.data_type = "RGBA"
+        L.new(hmul.outputs[0], hmix.inputs["Factor"])
+        L.new(base_col_out, hmix.inputs[6])
+        hmix.inputs[7].default_value = (*spec.get("aerial_haze_color", [0.66, 0.73, 0.82]), 1.0)
+        base_col_out = hmix.outputs[2]
+    L.new(base_col_out, bsdf.inputs["Base Color"])
     bsdf.inputs["Roughness"].default_value = float(spec.get("roughness", 0.88))
     bump_str = float(spec.get("bump", 0.72))
     if bump_str > 0.0:
@@ -1448,6 +1463,25 @@ def heightfield(spec, mats):
         cx_f = 0.25 * (V[F[:, 0], 0] + V[F[:, 1], 0] + V[F[:, 2], 0] + V[F[:, 3], 0])
         cy_f = 0.25 * (V[F[:, 0], 1] + V[F[:, 1], 1] + V[F[:, 2], 1] + V[F[:, 3], 1])
         keep &= ~((cx_f > hx0) & (cx_f < hx1) & (cy_f > hy0) & (cy_f < hy1))
+    if "holes" in spec and spec["holes"]:
+        cx_f = 0.25 * (V[F[:, 0], 0] + V[F[:, 1], 0] + V[F[:, 2], 0] + V[F[:, 3], 0])
+        cy_f = 0.25 * (V[F[:, 0], 1] + V[F[:, 1], 1] + V[F[:, 2], 1] + V[F[:, 3], 1])
+        in_any_hole = np.zeros(len(F), dtype=np.bool_)
+        for hx0, hy0, hx1, hy1 in spec["holes"]:
+            in_any_hole |= ((cx_f > float(hx0)) & (cx_f < float(hx1)) & (cy_f > float(hy0)) & (cy_f < float(hy1)))
+        if "hole_min_slope_deg" in spec:
+            gy_h, gx_h = np.gradient(sub, dx)
+            sl_h = np.degrees(np.arctan(np.hypot(gx_h, gy_h)))
+            rad = max(2, int(round(9.0 / max(dx, 0.5))))
+            sl_pad = np.pad(sl_h, rad, mode="edge")
+            sl_dil = sl_h.copy()
+            for dy_s in range(-rad, rad + 1, max(1, rad // 2)):
+                for dx_s in range(-rad, rad + 1, max(1, rad // 2)):
+                    sl_dil = np.maximum(sl_dil, sl_pad[rad + dy_s:rad + dy_s + ny, rad + dx_s:rad + dx_s + nx])
+            rq = np.clip(((cy_f - (oy + r0 * dx)) / dx).astype(np.int32), 0, ny - 1)
+            cq = np.clip(((cx_f - (ox + c0 * dx)) / dx).astype(np.int32), 0, nx - 1)
+            in_any_hole &= (sl_dil[rq, cq] >= float(spec["hole_min_slope_deg"]))
+        keep &= ~in_any_hole
 
     if "frustum_clip" in spec:
         # A quad's centre is projected through the camera. The quad is in the frame when its centre lands inside

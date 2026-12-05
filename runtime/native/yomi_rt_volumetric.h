@@ -542,8 +542,10 @@ inline void add_overhang_recess_3d_cpp(
         return lo + (hi - lo) * u;
     };
     double a0_col = u_rng(0.0, PI / 3.0);
-    double x_mid = x0_w + 0.5 * double(sx - 1) * step_m;
-    double z_mid = z0_w + 0.5 * double(sz - 1) * step_m;
+    // Pure world-coordinate tectonic fold (100% chunk-origin invariant across Pilgrim 32^3 chunks & multi-brick landscapes!)
+    auto eval_tectonic_dip = [](double wx, double wz) -> double {
+        return 6.5 * std::sin(wx * 0.0021 - wz * 0.0016) + 3.8 * std::cos(wx * 0.0013 + wz * 0.0019);
+    };
 
     parallel_for(sx, [&](int i0, int i1, int) {
         for (int i = i0; i < i1; ++i) {
@@ -602,9 +604,10 @@ inline void add_overhang_recess_3d_cpp(
                     double poly_rock = (p_mac + p_mes + 0.42 * n_rid) * rock_wall_g * std::max(rim_p, 0.15);
 
                     // Optional alcove-hosted master caprock overhang (joint-terminated & asymmetric!)
+                    double tec_dip = eval_tectonic_dip(X, Z);
                     double mb_val = 0.0;
                     if (n_master_beds > 0 && master_beds && style_id == 0) {
-                        double dip_mb = 0.012 * (X - x_mid) - 0.009 * (Z - z_mid) + 1.8 * n_lens;
+                        double dip_mb = tec_dip + 1.8 * n_lens;
                         double cell_m = double((mac_id >> 19) & 0xFFFFULL) * (1.0 / 65535.0);
                         double lens_mb = smoothstep(-0.12, 0.48, n_lens + 0.35 * (cell_m - 0.4));
                         for (int b = 0; b < n_master_beds; ++b) {
@@ -619,7 +622,7 @@ inline void add_overhang_recess_3d_cpp(
                         // Wave-cut intertidal coastal notch right at sea level + bold 3D polyhedral sea-cliff buttresses!
                         double h_sea = Y - sea_level;
                         double notch = smoothstep(-5.0, 0.8, h_sea) * (1.0 - smoothstep(1.8, 4.2, h_sea));
-                        double z_st = Y + 0.014 * (X - x_mid) - 0.010 * (Z - z_mid) + 1.4 * n_macro;
+                        double z_st = Y + tec_dip + 1.4 * n_macro;
                         double lens_seam = eval_aperiodic_lenticular_seam(X, Y, Z, z_st, n_lens, mac_id, uint64_t(seed + 31));
                         delta = max_recess_m * (1.05 * notch * g_xz + 0.55 * lens_seam * rock_wall_g) + 0.95 * poly_rock;
                     } else if (style_id == 2) {
@@ -636,13 +639,13 @@ inline void add_overhang_recess_3d_cpp(
                               + (0.72 * poly_rock + 1.15 * karst_flute * fl_gate) * rock_wall_g;
                     } else if (style_id == 3) {
                         // Columnar flood-basalt cliffs: crisp hexagonal basalt colonnades + rare lava-flow overhang!
-                        double flow_z = Y + 0.014 * (X - x_mid) - 0.010 * (Z - z_mid) + 1.1 * n_macro;
+                        double flow_z = Y + tec_dip + 1.1 * n_macro;
                         double flow_seam = eval_aperiodic_lenticular_seam(X, Y, Z, flow_z, n_lens, mac_id, uint64_t(seed + 59));
                         delta = (max_recess_m * (0.55 * flow_seam + 0.45 * col_step_val) + 0.55 * poly_rock) * rock_wall_g;
                     } else {
                         // Massive Canyon & Slickrock Sandstone Monoliths (Dead Horse Point / Zion / Moab):
                         // Towering sharp-edged 3D polyhedral buttress prows, deep vertical chimneys & joint-bounded overhangs!
-                        double z_st = Y + 0.015 * (X - x_mid) - 0.011 * (Z - z_mid) + 1.6 * n_macro;
+                        double z_st = Y + tec_dip + 1.6 * n_macro;
                         double lens_seam = eval_aperiodic_lenticular_seam(X, Y, Z, z_st, n_lens, mac_id, uint64_t(seed + 73));
                         double ovh = std::max(0.85 * max_recess_m * lens_seam * rock_wall_g * rim_p, mb_val);
                         delta = ovh + 1.05 * poly_rock;

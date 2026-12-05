@@ -867,6 +867,9 @@ class UnifiedWorld:
         out_dir: Path | str | None = None,
         local_origin: bool = True,
         seed: int = 505,
+        full_landscape_volumetrics: bool = False,
+        horizon_span_m: float = 0.0,
+        vol_frustum_cam: tuple[list[float], list[float]] | None = None,
     ) -> dict:
         """One-call unified landscape builder across ANY biome on `world-r77-real`, `EarthGeoTIFFSource`, or `yomi_prime`:
           1) Streams seamless `dx_m` (`1.875 m` / `0.47 m`) terrain (`ANE + SedimentaryStrataEngine + BiomePhysicsEngine`).
@@ -1003,42 +1006,80 @@ class UnifiedWorld:
         hz0 = max(base_z + 30.0, cz_f - half_v)
         hz1 = min(base_z + actual_span - 30.0, cz_f + half_v)
 
-        # Place stratigraphy-locked horizontal bedding-plane alcove(s) strictly on >= 44 deg cliff bands inside `[hx0..hx1, hz0..hz1]`,
-        # requiring >= 145 m lateral separation & distinct stratigraphic horizon (`>= 14 m` vertical offset) so twin "sunglasses" holes NEVER form!
+        # Place stratigraphy-locked horizontal bedding-plane alcove(s) strictly on >= 44 deg cliff bands,
+        # requiring >= 155 m lateral separation so twin "sunglasses" holes NEVER form!
         alcoves_f: list[CliffAlcove] = []
         if want_alc and (not has_ocean):
-            for lat_t, w_m, d_m, h_m, sd_a in [(0.0, 88.0, 25.0, 19.5, seed), (125.0, 58.0, 18.0, 14.5, seed + 102)]:
-                best_a = None
-                for du in np.linspace(-42.0, 42.0, 15):
-                    for dw in np.linspace(lat_t - 32.0, lat_t + 32.0, 13):
-                        px = cx_f + in_x * du + tan_x * dw
-                        pz = cz_f + in_z * du + tan_z * dw
-                        if not (hx0 + 48.0 <= px <= hx1 - 48.0 and hz0 + 48.0 <= pz <= hz1 - 48.0):
+            if full_landscape_volumetrics:
+                # Valley-wide alcove placement across all qualifying >= 45 deg escarpments in the full landscape!
+                rng_a = np.random.default_rng(seed + 91)
+                cand_pts = np.argwhere((sl_deg >= 45.0) & (drop >= 34.0))
+                if len(cand_pts) > 0:
+                    scores_c = sl_deg[cand_pts[:, 0], cand_pts[:, 1]] + 0.35 * np.minimum(drop[cand_pts[:, 0], cand_pts[:, 1]], 90.0)
+                    order_c = np.argsort(-scores_c)
+                    sizes_pool = [(84.0, 24.0, 18.5), (64.0, 19.0, 15.0), (74.0, 21.0, 16.5), (56.0, 17.0, 13.5), (68.0, 20.0, 15.5)]
+                    for idx_c in order_c[::4]:
+                        if len(alcoves_f) >= 5:
+                            break
+                        ri, ci = int(cand_pts[idx_c, 0]), int(cand_pts[idx_c, 1])
+                        px = base_x + (ci + 0.5) * dx
+                        pz = base_z + (ri + 0.5) * dx
+                        if not (base_x + 95.0 <= px <= base_x + actual_span - 95.0 and base_z + 95.0 <= pz <= base_z + actual_span - 95.0):
                             continue
-                        ci = int(np.clip((px - base_x) / dx, 6, N - 7))
-                        ri = int(np.clip((pz - base_z) / dx, 6, N - 7))
-                        sl_v = float(sl_deg[ri, ci])
-                        if sl_v < 44.0:
+                        if any(math.hypot(px - a0.center_world[0], pz - a0.center_world[2]) < 210.0 for a0 in alcoves_f):
                             continue
                         gni = max(math.hypot(float(gx[ri, ci]), float(gy[ri, ci])), 1e-6)
                         nxi, nzi = float(gx[ri, ci]) / gni, float(gy[ri, ci]) / gni
-                        if nxi * in_x + nzi * in_z < 0.55:
-                            continue
                         zh = float(H_er[ri, ci])
-                        ay_cand = zh - 0.35 * h_m
-                        if any(math.hypot(px - a0.center_world[0], pz - a0.center_world[2]) < 145.0 or abs((ay_cand + z_shift) - a0.center_world[1]) < 14.0 for a0 in alcoves_f):
-                            continue
                         cu = int(np.clip((px + nxi * 26.0 - base_x) / dx, 2, N - 3))
                         ru = int(np.clip((pz + nzi * 26.0 - base_z) / dx, 2, N - 3))
                         cd = int(np.clip((px - nxi * 24.0 - base_x) / dx, 2, N - 3))
                         rd = int(np.clip((pz - nzi * 24.0 - base_z) / dx, 2, N - 3))
-                        if float(H_er[ru, cu]) - zh >= 14.0 and zh - float(H_er[rd, cd]) >= 8.0:
-                            sc_a = sl_v + 0.45 * min(float(H_er[ru, cu]) - zh, 45.0)
-                            if best_a is None or sc_a > best_a[0]:
-                                best_a = (sc_a, px, ay_cand, pz, nxi, nzi)
-                if best_a is not None:
-                    _, ax, ay, az, aix, aiz = best_a
-                    alcoves_f.append(CliffAlcove(center_world=(ax, ay + z_shift, az), inward_xz=(aix, aiz), width_m=w_m, depth_m=d_m, height_m=h_m, seed=sd_a))
+                        if float(H_er[ru, cu]) - zh >= 15.0 and zh - float(H_er[rd, cd]) >= 9.0:
+                            w_m, d_m, h_m = sizes_pool[len(alcoves_f) % len(sizes_pool)]
+                            ay_cand = zh - 0.35 * h_m
+                            alcoves_f.append(
+                                CliffAlcove(
+                                    center_world=(px, ay_cand + z_shift, pz),
+                                    inward_xz=(nxi, nzi),
+                                    width_m=w_m, depth_m=d_m, height_m=h_m,
+                                    cavern_throat=bool(rng_a.random() > 0.45),
+                                    seed=seed + 101 * len(alcoves_f),
+                                )
+                            )
+            else:
+                for lat_t, w_m, d_m, h_m, sd_a in [(0.0, 88.0, 25.0, 19.5, seed), (125.0, 58.0, 18.0, 14.5, seed + 102)]:
+                    best_a = None
+                    for du in np.linspace(-42.0, 42.0, 15):
+                        for dw in np.linspace(lat_t - 32.0, lat_t + 32.0, 13):
+                            px = cx_f + in_x * du + tan_x * dw
+                            pz = cz_f + in_z * du + tan_z * dw
+                            if not (hx0 + 48.0 <= px <= hx1 - 48.0 and hz0 + 48.0 <= pz <= hz1 - 48.0):
+                                continue
+                            ci = int(np.clip((px - base_x) / dx, 6, N - 7))
+                            ri = int(np.clip((pz - base_z) / dx, 6, N - 7))
+                            sl_v = float(sl_deg[ri, ci])
+                            if sl_v < 44.0:
+                                continue
+                            gni = max(math.hypot(float(gx[ri, ci]), float(gy[ri, ci])), 1e-6)
+                            nxi, nzi = float(gx[ri, ci]) / gni, float(gy[ri, ci]) / gni
+                            if nxi * in_x + nzi * in_z < 0.55:
+                                continue
+                            zh = float(H_er[ri, ci])
+                            ay_cand = zh - 0.35 * h_m
+                            if any(math.hypot(px - a0.center_world[0], pz - a0.center_world[2]) < 145.0 or abs((ay_cand + z_shift) - a0.center_world[1]) < 14.0 for a0 in alcoves_f):
+                                continue
+                            cu = int(np.clip((px + nxi * 26.0 - base_x) / dx, 2, N - 3))
+                            ru = int(np.clip((pz + nzi * 26.0 - base_z) / dx, 2, N - 3))
+                            cd = int(np.clip((px - nxi * 24.0 - base_x) / dx, 2, N - 3))
+                            rd = int(np.clip((pz - nzi * 24.0 - base_z) / dx, 2, N - 3))
+                            if float(H_er[ru, cu]) - zh >= 14.0 and zh - float(H_er[rd, cd]) >= 8.0:
+                                sc_a = sl_v + 0.45 * min(float(H_er[ru, cu]) - zh, 45.0)
+                                if best_a is None or sc_a > best_a[0]:
+                                    best_a = (sc_a, px, ay_cand, pz, nxi, nzi)
+                    if best_a is not None:
+                        _, ax, ay, az, aix, aiz = best_a
+                        alcoves_f.append(CliffAlcove(center_world=(ax, ay + z_shift, az), inward_xz=(aix, aiz), width_m=w_m, depth_m=d_m, height_m=h_m, seed=sd_a))
 
         # Detect narrow ridge-fin / coastal-headland spot inside `[hx0..hx1, hz0..hz1]` where a `NaturalArch` pierces cleanly through to open air!
         # v0.2.0 geological integrity rules (Bruthans et al. 2014):
@@ -1048,8 +1089,12 @@ class UnifiedWorld:
         h_sm = ndimage.gaussian_filter(H_er, sigma=14.0 / dx, mode="nearest")
         prom = H_er - h_sm
         best_ar = None
-        c_lo_a, c_hi_a = int((hx0 - base_x + 42.0) / dx), int((hx1 - base_x - 42.0) / dx)
-        r_lo_a, r_hi_a = int((hz0 - base_z + 42.0) / dx), int((hz1 - base_z - 42.0) / dx)
+        ar_x0 = (base_x + 75.0) if full_landscape_volumetrics else (hx0 + 42.0)
+        ar_x1 = (base_x + actual_span - 75.0) if full_landscape_volumetrics else (hx1 - 42.0)
+        ar_z0 = (base_z + 75.0) if full_landscape_volumetrics else (hz0 + 42.0)
+        ar_z1 = (base_z + actual_span - 75.0) if full_landscape_volumetrics else (hz1 - 42.0)
+        c_lo_a, c_hi_a = int((ar_x0 - base_x) / dx), int((ar_x1 - base_x) / dx)
+        r_lo_a, r_hi_a = int((ar_z0 - base_z) / dx), int((ar_z1 - base_z) / dx)
         for ri in range(max(4, r_lo_a), min(N - 4, r_hi_a), 3):
             for ci in range(max(4, c_lo_a), min(N - 4, c_hi_a), 3):
                 if float(prom[ri, ci]) < 8.5:
@@ -1154,28 +1199,156 @@ class UnifiedWorld:
         water_ply = Path(out_dir) / "water_surface.ply" if out_dir is not None else None
         water_glb = Path(out_dir) / "water_surface.glb" if out_dir is not None else None
         terr_npz = Path(out_dir) / "terrain_eroded.npz" if out_dir is not None else None
+        hor_npz = Path(out_dir) / "terrain_horizon_7m5.npz" if (out_dir is not None and horizon_span_m > actual_span + 100.0) else None
+        hor_origin_xy = None
         if out_dir is not None:
             Path(out_dir).mkdir(parents=True, exist_ok=True)
             np.savez_compressed(terr_npz, H=H_er.astype(np.float32))
+            if hor_npz is not None:
+                dx_h = 7.5
+                nh_grid = max(128, int(round(float(horizon_span_m) / dx_h)))
+                span_h = nh_grid * dx_h
+                xh0_w = math.floor((float(cx_m) - 0.5 * span_h) / dx_h) * dx_h
+                zh0_w = math.floor((float(cy_m) - 0.5 * span_h) / dx_h) * dx_h
+                sol_h = self.query_hydrology(dx_h, xh0_w, zh0_w, nh_grid, nh_grid, attachment=None, min_river_q_m3s=2.0, halo_m=120.0)
+                np.savez_compressed(hor_npz, H=sol_h.h_eroded.astype(np.float32))
+                hor_origin_xy = (float(xh0_w - off_x), float(zh0_w - off_z), float(span_h), dx_h)
 
-        m_vol = tile.extract_mesh(
-            box_vol,
-            step_m=float(vol_step_m),
-            mode="carved",
-            alcoves=alcoves_f,
-            arches=arches_f,
-            overhang_spec=ovh_f,
-            carve_outcrop_m=outcrop_m,
-            columnar_basalt_amp_m=cb_amp_m,
-            columnar_basalt_dia_m=cb_dia_m,
-            fine_heightfield=fine_hf_tuple,
-            export_ply=vol_ply,
-            split_surface_ply=None,
-            export_glb=vol_glb,
-            taubin_iters=0,
-            surface_attrs=True,
-            watertight_export=(vol_glb is not None),
-        )
+        holes_trim_xz: list[list[float]] = []
+        if full_landscape_volumetrics:
+            from volumetric.caves.engine import _export_ply_ascii_or_binary
+
+            v_step = float(vol_step_m)
+            # Snap brick size (`~240 m`) and origin to exact integer multiples of `v_step` so shared brick planes coincide bit-exactly!
+            brick_cells = max(128, int(round(240.0 / v_step)))
+            brick_m = brick_cells * v_step
+            margin_in = math.ceil(36.0 / v_step) * v_step
+            gx0 = base_x + margin_in
+            gz0 = base_z + margin_in
+            nc_b = max(1, int(math.floor((actual_span - 2.0 * margin_in) / brick_m)))
+            nr_b = max(1, int(math.floor((actual_span - 2.0 * margin_in) / brick_m)))
+
+            active_b = np.zeros((nr_b, nc_b), dtype=bool)
+            sl_trig = 33.5 if fam_l in _KARST_FAMILIES else 36.0
+            cam_xy = None
+            fwd_xy = None
+            if vol_frustum_cam is not None:
+                c_loc, l_loc = vol_frustum_cam
+                cam_xy = (float(c_loc[0]), float(c_loc[1]))
+                fdx, fdy = float(l_loc[0] - c_loc[0]), float(l_loc[1] - c_loc[1])
+                fnm = max(math.hypot(fdx, fdy), 1e-6)
+                fwd_xy = (fdx / fnm, fdy / fnm)
+
+            for br in range(nr_b):
+                bz_a, bz_b = gz0 + br * brick_m, gz0 + (br + 1) * brick_m
+                ir0, ir1 = max(0, int((bz_a - base_z) / dx)), min(N, int(math.ceil((bz_b - base_z) / dx)))
+                for bc in range(nc_b):
+                    bx_a, bx_b = gx0 + bc * brick_m, gx0 + (bc + 1) * brick_m
+                    if cam_xy is not None and fwd_xy is not None:
+                        # Cull bricks strictly behind the player camera frustum (just like Pilgrim's in-game chunk streamer!)
+                        bcx, bcz = 0.5 * (bx_a + bx_b) - cam_xy[0], 0.5 * (bz_a + bz_b) - cam_xy[1]
+                        bdist = math.hypot(bcx, bcz)
+                        proj = bcx * fwd_xy[0] + bcz * fwd_xy[1]
+                        lat = abs(-bcx * fwd_xy[1] + bcz * fwd_xy[0])
+                        if bdist > brick_m * 0.85 and (proj < -brick_m * 0.55 or lat > 0.88 * max(proj, 0.0) + brick_m * 0.85):
+                            continue
+                    ic0, ic1 = max(0, int((bx_a - base_x) / dx)), min(N, int(math.ceil((bx_b - base_x) / dx)))
+                    sub_sl = sl_deg[ir0:ir1, ic0:ic1]
+                    sub_dr = drop[ir0:ir1, ic0:ic1]
+                    has_feat = any((bx_a - 55.0 <= a.center_world[0] <= bx_b + 55.0) and (bz_a - 55.0 <= a.center_world[2] <= bz_b + 55.0) for a in alcoves_f)
+                    has_feat = has_feat or any((bx_a - 55.0 <= a.center_world[0], bx_b + 55.0)[0] and (bx_a - 55.0 <= a.center_world[0] <= bx_b + 55.0) and (bz_a - 55.0 <= a.center_world[2] <= bz_b + 55.0) for a in arches_f)
+                    if has_feat or (sub_sl.size > 0 and float(sub_sl.max()) >= sl_trig and float(sub_dr.max()) >= 16.0):
+                        active_b[br, bc] = True
+            if not active_b.any():
+                active_b[nr_b // 2, nc_b // 2] = True
+
+            # Full-span fine heightfield tuple for seamless brick sampling (`1.875 m` or optional `walkable_dx_m` if small)
+            full_hf_tuple = (H_er + z_shift, dx, base_x, base_z)
+            pad_sh = int(round(24.0 / v_step)) * v_step
+            V_all, F_all, C_all = [], [], []
+            v_off = 0
+            for br in range(nr_b):
+                for bc in range(nc_b):
+                    if not active_b[br, bc]:
+                        continue
+                    bx_a, bx_b = gx0 + bc * brick_m, gx0 + (bc + 1) * brick_m
+                    bz_a, bz_b = gz0 + br * brick_m, gz0 + (br + 1) * brick_m
+                    open_n = bool(br + 1 < nr_b and active_b[br + 1, bc])
+                    open_e = bool(bc + 1 < nc_b and active_b[br, bc + 1])
+                    open_s = bool(br - 1 >= 0 and active_b[br - 1, bc])
+                    open_w = bool(bc - 1 >= 0 and active_b[br, bc - 1])
+
+                    ex0 = bx_a - (pad_sh if open_w else 0.0)
+                    ex1 = bx_b + (pad_sh if open_e else 0.0)
+                    ez0 = bz_a - (pad_sh if open_s else 0.0)
+                    ez1 = bz_b + (pad_sh if open_n else 0.0)
+                    ir0, ir1 = max(0, int((ez0 - base_z) / dx) - 2), min(N, int(math.ceil((ez1 - base_z) / dx)) + 2)
+                    ic0, ic1 = max(0, int((ex0 - base_x) / dx) - 2), min(N, int(math.ceil((ex1 - base_x) / dx)) + 2)
+                    sh_b = H_er[ir0:ir1, ic0:ic1]
+                    box_b = (ex0, float(sh_b.min()) - 12.0 + z_shift, ez0, ex1, float(sh_b.max()) + 14.0 + z_shift, ez1)
+
+                    # Extend crop_xz_box by +v_step on open (+X, +Z) interior brick seams so Dual Contouring cells bridge adjacent bricks with 0.000 m gap!
+                    crop_box_b = (
+                        bx_a,
+                        bz_a,
+                        bx_b + (v_step if open_e else 0.0),
+                        bz_b + (v_step if open_n else 0.0),
+                    )
+                    mb = tile.extract_mesh(
+                        box_b, step_m=v_step, mode="carved",
+                        alcoves=alcoves_f, arches=arches_f, overhang_spec=ovh_f,
+                        carve_outcrop_m=0.0, columnar_basalt_amp_m=cb_amp_m, columnar_basalt_dia_m=cb_dia_m,
+                        fine_heightfield=full_hf_tuple, export_ply=None, export_glb=None,
+                        taubin_iters=0, surface_attrs=False, watertight_export=False,
+                        open_edges_nesw=(open_n, open_e, open_s, open_w),
+                        crop_xz_box=crop_box_b,
+                        lock_step_m=True, return_mesh=True,
+                    )
+                    if not mb["empty"] and mb["faces"] > 0:
+                        vb = mb["verts_ply"].copy()
+                        if z_shift != 0.0:
+                            vb[:, 2] -= float(z_shift)
+                        V_all.append(vb)
+                        F_all.append(mb["faces_arr"] + v_off)
+                        if mb["vcol"] is not None:
+                            C_all.append(mb["vcol"])
+                        v_off += len(vb)
+                    holes_trim_xz.append([
+                        float(bx_a + (0.0 if open_w else 3.5)),
+                        float(bz_a + (0.0 if open_s else 3.5)),
+                        float(bx_b - (0.0 if open_e else 3.5)),
+                        float(bz_b - (0.0 if open_n else 3.5)),
+                    ])
+
+            if V_all:
+                V_cat = np.concatenate(V_all, axis=0)
+                F_cat = np.concatenate(F_all, axis=0)
+                C_cat = np.concatenate(C_all, axis=0) if len(C_all) == len(V_all) and C_all else None
+                if vol_ply is not None:
+                    _export_ply_ascii_or_binary(V_cat, F_cat, C_cat, vol_ply)
+                m_vol = {"faces": int(len(F_cat)), "watertight": False}
+            else:
+                m_vol = {"faces": 0, "watertight": False}
+        else:
+            m_vol = tile.extract_mesh(
+                box_vol,
+                step_m=float(vol_step_m),
+                mode="carved",
+                alcoves=alcoves_f,
+                arches=arches_f,
+                overhang_spec=ovh_f,
+                carve_outcrop_m=outcrop_m,
+                columnar_basalt_amp_m=cb_amp_m,
+                columnar_basalt_dia_m=cb_dia_m,
+                fine_heightfield=fine_hf_tuple,
+                export_ply=vol_ply,
+                split_surface_ply=None,
+                export_glb=vol_glb,
+                taubin_iters=0,
+                surface_attrs=True,
+                watertight_export=(vol_glb is not None),
+            )
+            holes_trim_xz = [[float(hx0 + 3.5), float(hz0 + 3.5), float(hx1 - 3.5), float(hz1 - 3.5)]]
         tile_stats = tile.stats
         tile.close()
 
@@ -1197,7 +1370,9 @@ class UnifiedWorld:
             "sea_level": (float(sea_lvl) if has_ocean else None),
             "cliff_focus_local": (float(cx_f), float(cz_f), float(in_x), float(in_z)),
             "volumetric_box_xz": (float(hx0), float(hz0), float(hx1), float(hz1)),
-            "hole_trim_xz": [float(hx0 + 3.5), float(hz0 + 3.5), float(hx1 - 3.5), float(hz1 - 3.5)],
+            "hole_trim_xz": holes_trim_xz[0] if holes_trim_xz else [float(hx0 + 3.5), float(hz0 + 3.5), float(hx1 - 3.5), float(hz1 - 3.5)],
+            "holes_trim_xz": holes_trim_xz,
+            "horizon_ring": hor_origin_xy,
             "alcoves": alcoves_f,
             "arches": arches_f,
             "segments_local": segs_f,
@@ -1210,6 +1385,7 @@ class UnifiedWorld:
             "water_faces": int(w_meta["faces"]),
             "paths": {
                 "terrain_npz": (str(terr_npz) if terr_npz else None),
+                "horizon_npz": (str(hor_npz) if hor_npz else None),
                 "volumetric_ply": (str(vol_ply) if vol_ply else None),
                 "volumetric_glb": (str(vol_glb) if vol_glb else None),
                 "water_ply": (str(water_ply) if water_ply else None),
