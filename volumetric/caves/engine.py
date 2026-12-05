@@ -544,32 +544,6 @@ def _export_ply_ascii_or_binary(verts: np.ndarray, faces: np.ndarray, vcol_rgb_u
     m.export(str(out_path))
 
 
-def _taubin_smooth(V: np.ndarray, F: np.ndarray, iters: int = 6, lam: float = 0.5, mu: float = -0.53) -> np.ndarray:
-    """Volume-preserving Taubin smoothing with boundary vertices pinned."""
-    if iters <= 0 or not len(F):
-        return V
-    V = np.asarray(V, dtype=np.float64).copy()
-    e_all = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]], axis=0)
-    e_sorted = np.sort(e_all, axis=1)
-    uniq, counts = np.unique(e_sorted, axis=0, return_counts=True)
-    boundary = np.zeros(len(V), dtype=bool)
-    b_edges = uniq[counts == 1]
-    if len(b_edges):
-        boundary[b_edges.ravel()] = True
-    u = np.concatenate([uniq[:, 0], uniq[:, 1]])
-    v = np.concatenate([uniq[:, 1], uniq[:, 0]])
-    deg = np.bincount(u, minlength=len(V)).astype(np.float64)
-    interior = (~boundary) & (deg > 0)
-    inv_deg = np.where(deg > 0, 1.0 / np.maximum(deg, 1.0), 0.0)
-    for _ in range(int(iters)):
-        for alpha in (lam, mu):
-            acc = np.zeros_like(V)
-            np.add.at(acc, u, V[v])
-            avg = acc * inv_deg[:, None]
-            V[interior] += alpha * (avg[interior] - V[interior])
-    return V.astype(np.float32)
-
-
 def generate_breakdown_boulders_ply(
     centers_xyz: np.ndarray,
     widths: np.ndarray,
@@ -1330,8 +1304,7 @@ class CaveTile:
     ) -> dict:
         """Sample C++17 void field + `carve_native` CarveRock cliff-band outcrops + karst seating + springs/swallets
         + 3D Voronoi columnar basalt + 3D Voxel-FEM stress-coupled weathering & Walk-on-Spheres PDE + alcoves/arches,
-        extract sharp-featured mesh via Ju et al. (2002) Hermite QEF Dual Contouring (ZERO Taubin!), and export."""
-        from skimage.measure import marching_cubes
+        extract sharp-featured manifold mesh via Pilgrim's C++17 `yomi::dual`, and export."""
         from volumetric.caves.dual_contour import extract_dual_contour_mesh
         import trimesh
         import physics as PH
@@ -1592,18 +1565,11 @@ class CaveTile:
         # Extract sharp-featured surface via Ju et al. (2002) Dual Contouring + Hermite QEF (ZERO Taubin smoothing!)
         # With sdf < 0 inside solid and sdf > 0 in air, outward normals point into air.
         sdf_xzy = np.ascontiguousarray(np.transpose(sdf, (0, 2, 1)), dtype=np.float32)
-        if use_dual_contour:
-            verts_ply, faces = extract_dual_contour_mesh(
-                sdf_xzy, origin_xyz=(x0, z0, y0), step_m=step_m, iso=0.0, svd_trunc=0.22, redistance=False,
-            )
-            verts_local = verts_ply - np.array([[x0, z0, y0]], dtype=np.float32)
-        else:
-            verts_local, faces, normals_ply, _ = marching_cubes(
-                sdf_xzy, level=0.0, spacing=(step_m, step_m, step_m), gradient_direction="descent",
-            )
-            verts_ply = verts_local + np.array([[x0, z0, y0]], dtype=np.float32)
-            if taubin_iters > 0:
-                verts_ply = _taubin_smooth(verts_ply, faces, iters=taubin_iters)
+        _ = (taubin_iters, use_dual_contour)
+        verts_ply, faces = extract_dual_contour_mesh(
+            sdf_xzy, origin_xyz=(x0, z0, y0), step_m=step_m, iso=0.0, svd_trunc=0.22, redistance=False,
+        )
+        verts_local = verts_ply - np.array([[x0, z0, y0]], dtype=np.float32)
 
         vcol = None
         if ply_stress_color and mode == "carved" and stress_comp_pa is not None:
@@ -1670,12 +1636,9 @@ class CaveTile:
                 sdf_wt[:, -1, :] = np.maximum(sdf_wt[:, -1, :], 0.25)
                 sdf_wt[:, :, 0] = np.maximum(sdf_wt[:, :, 0], 0.25)
                 sdf_wt[:, :, -1] = np.maximum(sdf_wt[:, :, -1], 0.25)
-                v_wt_loc, f_wt, _, _ = marching_cubes(
-                    sdf_wt, level=0.0, spacing=(step_m, step_m, step_m), gradient_direction="descent",
+                v_wt, f_wt = extract_dual_contour_mesh(
+                    sdf_wt, origin_xyz=(x0, z0, y0), step_m=step_m, iso=0.0, svd_trunc=0.22, redistance=False,
                 )
-                v_wt = v_wt_loc + np.array([[x0, z0, y0]], dtype=np.float32)
-                if taubin_iters > 0:
-                    v_wt = _taubin_smooth(v_wt, f_wt, iters=taubin_iters)
                 verts_yup = v_wt[:, [0, 2, 1]]
                 faces_yup = f_wt[:, [0, 2, 1]]
             else:

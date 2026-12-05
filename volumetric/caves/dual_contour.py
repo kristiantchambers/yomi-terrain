@@ -102,16 +102,16 @@ def write_ply_binary(path: Path, verts: np.ndarray, faces: np.ndarray) -> None:
 
 
 def selftest() -> None:
+    import trimesh
+
     t0 = time.perf_counter()
     # 1) Sharp 90-degree axis-aligned cube test: Marching Cubes chamfers corners by 0.5*step;
-    #    Dual Contouring with Hermite QEF MUST recover sharp corners accurately!
+    #    Pilgrim's yomi::dual recovers razor-sharp corners AND true watertight 2-manifold topology!
     N = 32
     xs = np.arange(N, dtype=np.float32)
     X, Y, Z = np.meshgrid(xs, xs, xs, indexing="ij")
-    # Non-distance-normalized box field (stretched by 2.5x) -> redistance first, then dual-contour!
     box_raw = 2.5 * np.maximum.reduce([np.abs(X - 15.5) - 6.3, np.abs(Y - 15.5) - 6.3, np.abs(Z - 15.5) - 6.3])
     box_sdf = redistance_sdf_3d(box_raw, step_m=1.0, n_sweeps=2)
-    # Check |grad phi| ~ 1 away from corners
     gx, gy, gz = np.gradient(box_sdf, 1.0)
     gmag = np.sqrt(gx * gx + gy * gy + gz * gz)
     med_grad = float(np.median(gmag[4:-4, 4:-4, 4:-4]))
@@ -119,10 +119,29 @@ def selftest() -> None:
 
     verts, faces = extract_dual_contour_mesh(box_sdf, origin_xyz=(0.0, 0.0, 0.0), step_m=1.0, svd_trunc=0.10)
     assert len(verts) > 100 and len(faces) > 200
-    # True corners are at 15.5 +/- 6.3 = 9.2 and 21.8 -> check max vertex reach approaches 21.8 (MC stops at ~21.3!)
     reach = float(np.max(np.abs(verts - 15.5)))
     assert reach >= 6.15, f"Dual Contouring chamfered sharp corner: reach={reach:.3f} (expect >= 6.15 vs 6.30)"
-    print(f"PASS Dual Contouring + Fast-Sweeping Redistance ({time.perf_counter()-t0:.2f}s): |grad|={med_grad:.3f}, V={len(verts)}, F={len(faces)}, sharp_reach={reach:.3f}/6.300")
+    m_box = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+    assert m_box.is_watertight, "Expected closed 2-manifold box mesh from yomi::dual"
+
+    # 2) Multi-block 32^3 parallel boundary welding test (96^3 spanning 3x3x3 = 27 blocks + caves/tunnels):
+    N2 = 96
+    g2 = np.linspace(-24.0, 24.0, N2, dtype=np.float32)
+    X2, Y2, Z2 = np.meshgrid(g2, g2, g2, indexing="ij")
+    torus = np.sqrt((np.sqrt(X2 * X2 + Z2 * Z2) - 13.0) ** 2 + Y2 * Y2) - 4.8
+    cross_bar = np.maximum(np.sqrt(Y2 * Y2 + Z2 * Z2) - 3.1, np.abs(X2) - 16.0)
+    phi_multi = np.minimum(torus, cross_bar).astype(np.float32)
+    t_mb0 = time.perf_counter()
+    v_mb, f_mb = extract_dual_contour_mesh(phi_multi, origin_xyz=(100.0, 50.0, -200.0), step_m=0.5, svd_trunc=0.10)
+    ms_mb = (time.perf_counter() - t_mb0) * 1000.0
+    m_mb = trimesh.Trimesh(vertices=v_mb, faces=f_mb, process=False)
+    assert m_mb.is_watertight, "Expected 0 seam cracks & 100% watertight manifold across 27 parallel 32^3 yomi::dual blocks!"
+
+    print(
+        f"PASS yomi::dual Manifold Dual Contouring + Fast-Sweeping Redistance ({time.perf_counter()-t0:.2f}s): "
+        f"|grad|={med_grad:.3f}, box(V={len(verts)}, F={len(faces)}, reach={reach:.3f}/6.300, wt={m_box.is_watertight}), "
+        f"27-block_torus(V={len(v_mb)}, F={len(f_mb)}, wt={m_mb.is_watertight}, {ms_mb:.2f}ms)"
+    )
 
 
 if __name__ == "__main__":

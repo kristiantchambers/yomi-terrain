@@ -136,6 +136,10 @@ Single source of truth for this branch as of 4 Dec 2026. Obsolete milestones (`y
     - Established semantic version `0.1.0` + `YOMI_RUNTIME_ABI_VERSION = 1` (`yomi_rt_version()`, `yomi_rt_abi_version()`, `@rpath` install names) and zero-copy APFS release bundler (`runtime/package_release.py` -> `build/releases/yomi-terrain-v0.1.0/`, `0 MB` extra physical disk).
     - Bundles `include/` (`yomi_runtime.h`, `yomi_caves.h`, `yomi_physics.h`), `lib/` (`libyomi_runtime.dylib`, `libyomi_caves.dylib`, `libyomi_physics.dylib`), Pilgrim-ready `models/` (`stage-g-240m`, `lv30`, `lv75`, `lv-walk`), `pilgrim-env.json` (`package_sha256` ground-cache identity), `manifest.json`, and `SHA256SUMS` (`47` verified files).
 
+14. **Adopted Pilgrim's `yomi::dual` Manifold Dual Contouring (`runtime/native/yomi_rt_dual.h`, `volumetric/caves/dual_contour.py`, `volumetric/caves/engine.py`, 5 Dec 2026):**
+    - Replaced and deleted `runtime/native/yomi_rt_dual_contour.h`, `skimage.measure.marching_cubes`, and `_taubin_smooth` ("one path per job") with Pilgrim's engine-free `yomi::dual` C++17 kernel (`yomi_hermite.h`, `yomi_construction_contour.h`, `yomi_dual_block.h`, `yomi_dual_refine.h`, `yomi_dual_crossing_cache.h`) driven across parallel `32³` blocks with exact integer `(cell, component)` boundary welding.
+    - Verified `100%` watertight 2-manifold extraction (`glb_watertight=True`, `6.300/6.300` sharp 90° corner reach, `27`-block `96³` torus welded in `3.29 ms` with `0` boundary/non-manifold edges).
+
 ## Next
 
 1. **Link `yomi_runtime.h` / `libyomi_runtime.dylib` into Pilgrim (`tdrt`) when ready:** Drop-in `extern "C"` ABI with `0%` GPU contention; optionally materialize the `2.15 GB` selective `.s60` DCT8+zlib layer alongside `skeleton240`.

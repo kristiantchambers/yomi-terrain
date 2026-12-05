@@ -3,7 +3,7 @@
 
 #include "yomi_runtime.h"
 #include "yomi_rt_common.h"
-#include "yomi_rt_dual_contour.h"
+#include "yomi_rt_dual.h"
 #include "yomi_rt_volumetric.h"
 #include "yomi_rt_hydrology.h"
 #include "yomi_rt_biome.h"
@@ -68,10 +68,11 @@ YomiMeshHandle* yomi_rt_dual_contour(
     double ox_m, double oy_m, double oz_m,
     double step_m, float iso, double svd_trunc, int32_t do_redistance
 ) {
-    auto res = yomi::rt::extract_dual_contour_cpp(phi_in, nx, ny, nz, ox_m, oy_m, oz_m, step_m, iso, svd_trunc, do_redistance != 0);
     auto* h = new YomiMeshHandle();
-    h->verts = std::move(res.verts);
-    h->faces = std::move(res.faces);
+    yomi::rt::extract_dual_contour_cpp(
+        phi_in, nx, ny, nz, ox_m, oy_m, oz_m, step_m, iso, svd_trunc, do_redistance != 0,
+        h->verts, h->faces
+    );
     return h;
 }
 
