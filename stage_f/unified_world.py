@@ -34,10 +34,17 @@ for _p in (str(REPO), str(REPO / "stage_f"), str(REPO / "stage_g")):
 
 import physics as PH  # noqa: E402
 import stage_g.world_builder as WB  # noqa: E402
+from stage_f.hydrology import (  # noqa: E402
+    ROCK_HARDNESS,
+    HydrologySolution,
+    export_water_surface_ply,
+    solve_coupled_hydrology,
+)
 from stage_f.infinite_streamer import (  # noqa: E402
     EarthGeoTIFFSource,
     InfiniteTerrainStreamer,
 )
+from stage_f.world_store240 import WorldStore240Source  # noqa: E402
 from volumetric.caves.engine import (  # noqa: E402
     ROCK_CRYSTALLINE,
     ROCK_LIMESTONE,
@@ -163,10 +170,14 @@ class VolumetricAttachment:
         columnar_basalt_amp_m: float = 0.0,
         columnar_basalt_dia_m: float = 2.0,
         ply_stress_color: bool = False,
+        include_water: bool = False,
+        water_ply: Path | str | None = None,
+        water_glb: Path | str | None = None,
     ) -> dict:
-        """Stream fine `1.875 m` / `0.469 m` ANE terrain over `box_world`, fuse with live C++17 caves, karst seating,
-        springs/swallets, C++17 `carve_native` CarveRock cliff outcrops, 3D Hex columnar basalt, 3D Voxel-FEM
-        stress-coupled weathering & Walk-on-Spheres PDE, overhangs & alcoves, and export watertight `.glb`."""
+        """Stream fine `1.875 m` / `0.469 m` ANE terrain over `box_world`, couple surface+subsurface hydrology,
+        fuse with live C++17 caves, karst seating, springs/swallets, C++17 `carve_native` CarveRock cliff outcrops,
+        3D Hex columnar basalt, 3D Voxel-FEM stress-coupled weathering & Walk-on-Spheres PDE, overhangs & alcoves,
+        and export watertight `.glb` (+ optional 3D river/spring/sea water mesh)."""
         import trimesh
 
         x0, y0, z0, x1, y1, z1 = [float(v) for v in box_world]
@@ -178,6 +189,41 @@ class VolumetricAttachment:
 
         t_q = time.perf_counter()
         H_fine = self._streamer.query_region(float(fine_dx_m), qx0, qz0, nx_f, nz_f).astype(np.float64)
+        hydro_info = None
+        if include_water or water_ply is not None or water_glb is not None:
+            sea_lvl = float(self.sea_level) if math.isfinite(float(self.sea_level)) else None
+            rk_names = {ROCK_LIMESTONE: "limestone", ROCK_SANDSTONE: "sandstone", ROCK_VOLCANIC: "volcanic", ROCK_CRYSTALLINE: "crystalline", ROCK_SAND: "sand"}
+            hd_val = ROCK_HARDNESS.get(rk_names.get(self.rock_id, "limestone"), 0.65)
+            ws_ref = getattr(self._streamer, "world_store", None)
+            area_up = None
+            if ws_ref is not None and hasattr(ws_ref, "area240_m2_patch"):
+                gx0 = int(math.floor(qx0 / 240.0)) - 2
+                gz0 = int(math.floor(qz0 / 240.0)) - 2
+                gx1 = int(math.floor((qx0 + nx_f * fine_dx_m) / 240.0)) + 3
+                gz1 = int(math.floor((qz0 + nz_f * fine_dx_m) / 240.0)) + 3
+                a240 = ws_ref.area240_m2_patch(gx0, gz0, gx1 - gx0, gz1 - gz0)
+                ux = (qx0 + (np.arange(nx_f, dtype=np.float64) + 0.5) * fine_dx_m) / 240.0 - gx0 - 0.5
+                uz = (qz0 + (np.arange(nz_f, dtype=np.float64) + 0.5) * fine_dx_m) / 240.0 - gz0 - 0.5
+                zz_a, xx_a = np.meshgrid(uz, ux, indexing="ij")
+                area_up = ndimage.map_coordinates(a240.astype(np.float64), [zz_a, xx_a], order=1, mode="nearest")
+            sol_w = solve_coupled_hydrology(
+                H_fine,
+                dx_m=float(fine_dx_m),
+                x0_m=qx0,
+                z0_m=qz0,
+                area_up_m2=area_up,
+                hardness=hd_val,
+                sea_level=sea_lvl,
+                sinks_world=self.sinks_world,
+                springs_world=self.springs_world,
+                carve_channels=True,
+                deposit_alluvium=True,
+            )
+            H_fine = sol_w.h_eroded.astype(np.float64)
+            w_ply_out = water_ply if water_ply is not None else (Path(out_glb).with_name(Path(out_glb).stem + "_water.ply"))
+            w_mesh = export_water_surface_ply(sol_w, w_ply_out, box_xy=(x0, z0, x1, z1), export_glb=water_glb)
+            hydro_info = {**sol_w.summary(), "water_mesh": w_mesh}
+
         # Very light anti-aliasing only when fine grid is much finer than voxel step (preserve crisp rock ridges!)
         if float(fine_dx_m) < 0.85 * float(step_m):
             aa_sig = 0.28 * float(step_m) / max(float(fine_dx_m), 1e-3)
@@ -234,6 +280,8 @@ class VolumetricAttachment:
         res["fine_dx_m"] = float(fine_dx_m)
         res["fine_query_s"] = round(dt_fine_s, 3)
         res["mesh_extract_s"] = round(dt_mesh_s, 3)
+        if hydro_info is not None:
+            res["hydrology"] = hydro_info
         return res
 
 
@@ -249,6 +297,7 @@ class UnifiedWorld:
         self,
         world: WB.World960 | None = None,
         earth_source: EarthGeoTIFFSource | None = None,
+        world_store: WorldStore240Source | None = None,
         world_rivers: list[dict] | None = None,
         seed: int = 42,
         mode_30m: str = "unified_ane",
@@ -262,10 +311,12 @@ class UnifiedWorld:
         self.name = str(name)
         self.world = world
         self.earth = earth_source
+        self.world_store = world_store
         self.seed = int(seed)
         self.streamer = InfiniteTerrainStreamer(
             world=world,
             earth_source=earth_source,
+            world_store=world_store,
             world_rivers=world_rivers,
             seed=seed,
             mode_30m=mode_30m,
@@ -276,6 +327,37 @@ class UnifiedWorld:
             **streamer_kwargs,
         )
         self._attachments: list[VolumetricAttachment] = []
+        self._coarse_precip_mmap: np.ndarray | None = None
+        if self.world_store is not None:
+            cp = self.world_store.world_dir / "coarse.npy"
+            if cp.exists():
+                self._coarse_precip_mmap = np.load(cp, mmap_mode="r")[4]
+
+    @classmethod
+    def from_world_store(
+        cls,
+        world_dir: Path | str | None = None,
+        seed: int = 42,
+        mode_30m: str = "unified_ane",
+        as_trained_inputs: bool = True,
+        enable_selective_60m: bool = True,
+        use_strata_physics: bool = True,
+        use_biome_physics: bool = True,
+        **streamer_kwargs,
+    ) -> "UnifiedWorld":
+        """Open Pilgrim's canonical planet (`world-r77-real`: Earth + South China Karst + Utah Canyons + Mars)
+        as a full Stage 1..6 UnifiedWorld with coupled surface-subsurface hydrology and 3D volumetrics."""
+        ws = WorldStore240Source(world_dir=world_dir, enable_selective_60m=enable_selective_60m) if world_dir is not None else WorldStore240Source(enable_selective_60m=enable_selective_60m)
+        return cls(
+            world_store=ws,
+            seed=seed,
+            mode_30m=mode_30m,
+            as_trained_inputs=as_trained_inputs,
+            use_strata_physics=use_strata_physics,
+            use_biome_physics=use_biome_physics,
+            name="world_r77_real",
+            **streamer_kwargs,
+        )
 
     @classmethod
     def from_preset(
@@ -389,6 +471,118 @@ class UnifiedWorld:
     def timing_summary(self) -> dict:
         return self.streamer.timing_summary()
 
+    def query_hydrology(
+        self,
+        scale_m: float,
+        x0_m: float,
+        y0_m: float,
+        width_px: int,
+        height_px: int,
+        attachment: VolumetricAttachment | None = None,
+        carve_channels: bool = True,
+        deposit_alluvium: bool = True,
+        min_river_q_m3s: float = 0.45,
+    ) -> HydrologySolution:
+        """Query seamless terrain AND solve coupled surface + karst-subsurface hydrology, fluvial bed carving,
+        knickpoint waterfalls, alluvial fan/bar deposition, and Manning water depth at `scale_m`."""
+        dx = float(scale_m)
+        W = int(width_px)
+        H = int(height_px)
+        ox = float(x0_m)
+        oz = float(y0_m)
+        h_terr = self.query_height(dx, ox, oz, W, H)
+
+        cx = ox + 0.5 * W * dx
+        cz = oz + 0.5 * H * dx
+        fam = self.family_at(cx, cz)
+
+        area_up = None
+        precip_m_yr: float | np.ndarray = 0.95
+        sea_lvl: float | None = None
+        lake_mz = None
+        strata = None
+        hardness_val: float | np.ndarray = 0.65
+
+        if self.world_store is not None:
+            ws = self.world_store
+            gx0 = int(math.floor(ox / 240.0)) - 2
+            gz0 = int(math.floor(oz / 240.0)) - 2
+            gx1 = int(math.floor((ox + W * dx) / 240.0)) + 3
+            gz1 = int(math.floor((oz + H * dx) / 240.0)) + 3
+            s240_sub = ws.sample_240(gx0, gz0, gx1 - gx0, gz1 - gz0)
+            a240 = ws.area240_m2_patch(gx0, gz0, s240_sub)
+            ux = (ox + (np.arange(W, dtype=np.float64) + 0.5) * dx) / 240.0 - gx0 - 0.5
+            uz = (oz + (np.arange(H, dtype=np.float64) + 0.5) * dx) / 240.0 - gz0 - 0.5
+            zz_a, xx_a = np.meshgrid(uz, ux, indexing="ij")
+            area_up = ndimage.map_coordinates(a240.astype(np.float64), [zz_a, xx_a], order=1, mode="nearest")
+
+            ic_z = int(np.clip(math.floor(cz / ws.cell7_m) - ws.orig_z, 0, ws.H7 - 1))
+            ic_x = int(np.clip(math.floor(cx / ws.cell7_m) - ws.orig_x, 0, ws.W7 - 1))
+            if self._coarse_precip_mmap is not None and int(ws.soft_dem_u8[ic_z, ic_x]) == 0:
+                precip_m_yr = float(np.clip(float(self._coarse_precip_mmap[ic_z, ic_x]) / 1000.0, 0.08, 3.5))
+            elif int(ws.soft_dem_u8[ic_z, ic_x]) > 0:
+                precip_m_yr = 0.0  # Dry Mars today!
+            rk_v = float(ws.geo_cells[0, ic_z, ic_x])
+            if np.isfinite(rk_v) and 0 <= int(round(rk_v)) < len(ws.rocks):
+                hardness_val = ROCK_HARDNESS.get(ws.rocks[int(round(rk_v))], 0.65)
+            # Sea level active only where non-land ocean cells exist inside box
+            sm240 = ws.sea_mask_240(gx0, gz0, gx1 - gx0, gz1 - gz0, s240_sub)
+            if float(sm240.max()) > 0.1:
+                sea_lvl = float(ws.sea_level[ic_z, ic_x])
+            lake_mz = ws.lake_level_grid(ox, oz, dx, W, H)
+            if dx <= 30.0:
+                strata = ws.sample_strata_beds(dx, h_terr, ox, oz, bed_dz=15.0)
+        elif self.world is not None:
+            w9 = self.world
+            if getattr(w9, "precip_960", None) is not None:
+                precip_m_yr = float(np.clip(w9.sample_field_world_m("precip_960", cx, cz) * 1.2, 0.15, 3.0))
+            if getattr(w9, "hardness_960", None) is not None:
+                hardness_val = float(np.clip(w9.sample_field_world_m("hardness_960", cx, cz, 0.65), 0.20, 0.95))
+            if float(h_terr.min()) <= 0.25:
+                sea_lvl = 0.0
+
+        # Auto-match overlapping VolumetricAttachment if none explicitly passed
+        att = attachment
+        if att is None:
+            for cand in self._attachments:
+                if abs(cand.cx_m - cx) <= 0.75 * (cand.span_m + W * dx) and abs(cand.cy_m - cz) <= 0.75 * (cand.span_m + H * dx):
+                    att = cand
+                    break
+
+        return solve_coupled_hydrology(
+            h_terr,
+            dx_m=dx,
+            x0_m=ox,
+            z0_m=oz,
+            area_up_m2=area_up,
+            precip_m_yr=precip_m_yr,
+            hardness=hardness_val,
+            strata_beds=strata,
+            sea_level=sea_lvl,
+            lake_mask_z=lake_mz,
+            sinks_world=(att.sinks_world if att is not None else None),
+            springs_world=(att.springs_world if att is not None else None),
+            carve_channels=carve_channels,
+            deposit_alluvium=deposit_alluvium,
+            min_river_q_m3s=min_river_q_m3s,
+        )
+
+    def query_hydrology_centered(
+        self,
+        scale_m: float,
+        cx_m: float,
+        cy_m: float,
+        width_px: int,
+        height_px: int | None = None,
+        attachment: VolumetricAttachment | None = None,
+        **kwargs,
+    ) -> HydrologySolution:
+        hp = int(width_px if height_px is None else height_px)
+        wp = int(width_px)
+        x0 = math.floor((float(cx_m) - 0.5 * wp * float(scale_m)) / float(scale_m)) * float(scale_m)
+        y0 = math.floor((float(cy_m) - 0.5 * hp * float(scale_m)) / float(scale_m)) * float(scale_m)
+        return self.query_hydrology(float(scale_m), x0, y0, wp, hp, attachment=attachment, **kwargs)
+
     def find_hero_river_canyon(
         self,
         river_idx: int = 0,
@@ -427,25 +621,44 @@ class UnifiedWorld:
             return (best[1], best[2])
         return (0.5 * W9 * dx, 0.5 * H9 * dx)
 
-    def _biome_rock_config(self, family: str, h_min: float, h_max: float) -> tuple[int, int, float, bool]:
+    def _biome_rock_config(
+        self,
+        family: str,
+        h_min: float,
+        h_max: float,
+        cx_m: float | None = None,
+        cy_m: float | None = None,
+    ) -> tuple[int, int, float, bool]:
         """Map local biome family + shoreline elevation range -> `(rock_id, coast_rock_id, sea_level, want_alcoves)`."""
         fam = str(family).strip().lower()
+        sea_lvl = 0.0
         has_coast = (h_min < -1.0) and (h_max > 8.0) and (fam != "sand_sea")
+        if self.world_store is not None and cx_m is not None and cy_m is not None:
+            ws = self.world_store
+            ic_z = int(np.clip(math.floor(cy_m / ws.cell7_m) - ws.orig_z, 0, ws.H7 - 1))
+            ic_x = int(np.clip(math.floor(cx_m / ws.cell7_m) - ws.orig_x, 0, ws.W7 - 1))
+            sea_lvl = float(ws.sea_level[ic_z, ic_x])
+            if int(ws.soft_dem_u8[ic_z, ic_x]) > 0:
+                has_coast = False  # Dry Mars!
+            else:
+                gx0, gz0 = int(math.floor(cx_m / 240.0)) - 8, int(math.floor(cy_m / 240.0)) - 8
+                s240_c = ws.sample_240(gx0, gz0, 16, 16)
+                sm_c = ws.sea_mask_240(gx0, gz0, 16, 16, s240_c)
+                has_coast = (float(sm_c.max()) > 0.1) and (h_max > sea_lvl + 8.0) and (fam != "sand_sea")
+
         if fam in _SANDSTONE_FAMILIES:
-            # Sandstone canyons/mesas get perched-aquifer undercut alcoves, continuous 3D strata overhangs & arches
-            # (strictly distinct from soluble carbonate karst — no stray limestone sinkholes in sandstone aprons!)
-            return (ROCK_SANDSTONE, ROCK_SANDSTONE if has_coast else -1, 0.0 if has_coast else float("nan"), True)
+            return (ROCK_SANDSTONE, ROCK_SANDSTONE if has_coast else -1, sea_lvl if has_coast else float("nan"), True)
         if fam in _KARST_FAMILIES:
-            return (ROCK_LIMESTONE, ROCK_LIMESTONE if has_coast else -1, 0.0 if has_coast else float("nan"), True)
+            return (ROCK_LIMESTONE, ROCK_LIMESTONE if has_coast else -1, sea_lvl if has_coast else float("nan"), True)
         if fam in _VOLCANIC_FAMILIES:
-            return (ROCK_VOLCANIC, ROCK_VOLCANIC if has_coast else -1, 0.0 if has_coast else float("nan"), False)
+            return (ROCK_VOLCANIC, ROCK_VOLCANIC if has_coast else -1, sea_lvl if has_coast else float("nan"), False)
         if fam in _COASTAL_CLIFF_FAMILIES:
-            return (-1 if has_coast else ROCK_LIMESTONE, ROCK_CRYSTALLINE if has_coast else -1, 0.0 if has_coast else float("nan"), not has_coast)
+            return (-1 if has_coast else ROCK_LIMESTONE, ROCK_CRYSTALLINE if has_coast else -1, sea_lvl if has_coast else float("nan"), not has_coast)
         if fam in _CRYSTALLINE_FAMILIES:
-            return (ROCK_CRYSTALLINE, ROCK_CRYSTALLINE if has_coast else -1, 0.0 if has_coast else float("nan"), False)
+            return (ROCK_CRYSTALLINE, ROCK_CRYSTALLINE if has_coast else -1, sea_lvl if has_coast else float("nan"), False)
         if fam == "sand_sea":
             return (ROCK_SAND, -1, float("nan"), False)
-        return (ROCK_LIMESTONE, ROCK_CRYSTALLINE if has_coast else -1, 0.0 if has_coast else float("nan"), True)
+        return (ROCK_LIMESTONE, ROCK_CRYSTALLINE if has_coast else -1, sea_lvl if has_coast else float("nan"), True)
 
     def attach_volumetric_features(
         self,
@@ -472,7 +685,7 @@ class UnifiedWorld:
 
         H_core = H_win[margin_cells:margin_cells + n_cells, margin_cells:margin_cells + n_cells]
         rock_id, coast_rock_id, sea_level, want_alcoves = self._biome_rock_config(
-            fam, float(H_core.min()), float(H_core.max()),
+            fam, float(H_core.min()), float(H_core.max()), cx_m=cx_m, cy_m=cy_m,
         )
 
         # Deterministic tile index derived from world coordinates so adjacent attachments never hash-collide
@@ -515,7 +728,10 @@ class UnifiedWorld:
             overhang_spec = CliffOverhangSpec(style="sedimentary", max_recess_m=3.2, min_slope_deg=44.0, min_drop_m=22.0, bed_spacing_m=20.0, seed=alc_seed + 13)
             carve_outcrop_m = 1.6
         elif fam_l in _KARST_FAMILIES:
-            overhang_spec = CliffOverhangSpec(style="sedimentary", max_recess_m=3.8, min_slope_deg=44.0, min_drop_m=20.0, bed_spacing_m=18.0, seed=alc_seed + 17)
+            if math.isfinite(sea_level) and coast_rock_id >= 0:
+                overhang_spec = CliffOverhangSpec(style="coastal_notch", max_recess_m=5.2, min_slope_deg=34.0, min_drop_m=14.0, sea_level=float(sea_level), seed=alc_seed + 17)
+            else:
+                overhang_spec = CliffOverhangSpec(style="karst_tower", max_recess_m=4.6, min_slope_deg=38.0, min_drop_m=18.0, bed_spacing_m=16.0, seed=alc_seed + 17)
             carve_outcrop_m = 1.4
         elif fam_l in _VOLCANIC_FAMILIES:
             overhang_spec = CliffOverhangSpec(style="columnar_basalt", max_recess_m=4.0, min_slope_deg=40.0, min_drop_m=18.0, bed_spacing_m=24.0, seed=alc_seed + 19)
@@ -531,7 +747,7 @@ class UnifiedWorld:
         if fam_l in _SANDSTONE_FAMILIES:
             arches = tile.detect_natural_arches(max_arches=2, min_ridge_prom_m=24.0, neck_dist_m=28.0, style="sandstone", seed=alc_seed + 41)
         elif fam_l in _KARST_FAMILIES:
-            arches = tile.detect_natural_arches(max_arches=2, min_ridge_prom_m=24.0, neck_dist_m=28.0, style="karst", seed=alc_seed + 41)
+            arches = tile.detect_natural_arches(max_arches=3, min_ridge_prom_m=18.0, neck_dist_m=24.0, style="karst", seed=alc_seed + 41)
 
         is_karst_active = (fam_l in _KARST_FAMILIES) and (rock_id == ROCK_LIMESTONE) and (wt is not None)
 
@@ -645,6 +861,13 @@ def selftest() -> None:
         assert att_k.cave_tile.stats.passages_km > 5.0 and att_k.water_table is not None, f"Expected karst+aquifer, got {att_k.summary()}"
         assert len(att_k.sinks_world) >= 1 and len(att_k.springs_world) >= 1
         print(f"  OK UnifiedWorld solaris_karst: {json.dumps(att_k.summary())}")
+    with UnifiedWorld.from_world_store() as uw_real:
+        # Guangxi Mingshi Chinese Fenglin Tower Karst (`world=(10671360, -2553600)`): live C++ caves + coupled hydrology + 3D notches!
+        gx_w, gz_w = 10671360.0, -2553600.0
+        att_cn = uw_real.attach_volumetric_features(gx_w, gz_w, span_m=1920.0, dx_m=7.5, max_alcoves=3, seed=505)
+        sol_cn = uw_real.query_hydrology_centered(7.5, gx_w, gz_w, 256, attachment=att_cn)
+        assert att_cn.cave_tile.stats.passages_km > 1.0 and sol_cn.max_discharge_m3s > 1.0
+        print(f"  OK UnifiedWorld Guangxi Chinese Karst: {json.dumps(att_cn.summary())} | hydro={json.dumps(sol_cn.summary())}")
     print("PASS: UnifiedWorld selftest succeeded!", flush=True)
 
 
