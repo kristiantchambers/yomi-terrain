@@ -9,8 +9,8 @@
 extern "C" {
 #endif
 
-#define YOMI_TERRAIN_VERSION "0.1.0"
-#define YOMI_RUNTIME_ABI_VERSION 1
+#define YOMI_TERRAIN_VERSION "0.2.0"
+#define YOMI_RUNTIME_ABI_VERSION 2
 
 const char* yomi_rt_version(void);
 int32_t yomi_rt_abi_version(void);
@@ -86,6 +86,25 @@ void yomi_rt_solve_hydrology(
     float* erosion_out, float* deposition_out, double* stats_out_4
 );
 
+// ABI v2 extended hydrology with live weather `rain_multiplier`, `catchment_km2_out` & `sediment_load_out`
+void yomi_rt_solve_hydrology_v2(
+    const double* h_in, int32_t ny, int32_t nx,
+    double dx_m, double x0_m, double z0_m,
+    const double* area_up_m2_opt,
+    const double* precip_grid, const double* hard_grid, const double* strata_beds_opt,
+    double sea_level, int32_t has_sea_level,
+    const uint8_t* lake_mask_opt, const double* lake_z_opt,
+    const double* sinks_5_opt, int32_t n_sinks,
+    const double* springs_5_opt, int32_t n_springs,
+    int32_t carve_channels, int32_t deposit_alluvium, double min_river_q_m3s,
+    double rain_multiplier,
+    float* h_eroded_out, float* water_depth_out, float* water_z_out, uint8_t* water_mask_out,
+    float* discharge_out, float* velocity_out, float* stream_power_out,
+    float* erosion_out, float* deposition_out,
+    float* catchment_km2_out_opt, float* sediment_load_out_opt,
+    double* stats_out_4
+);
+
 YomiMeshHandle* yomi_rt_build_water_mesh(
     const float* h_eroded, const float* water_depth, const float* water_z, const float* velocity_ms,
     int32_t ny, int32_t nx, double dx_m, double ox_loc, double oz_loc,
@@ -99,6 +118,25 @@ void yomi_rt_biome_run(
     int32_t has_dune, const double* w_dune, const double* w_erg_pure,
     int32_t has_twophase, const double* w_volc, const double* w_glac, const double* w_gran, const double* w_br,
     int32_t has_slick, const double* w_slick, const double* w_karst
+);
+
+// ---- 6) ABI v2 Physical Surface Material Splat Masks & Live Coastal/Fan/Lava Biomes ----
+void yomi_rt_surface_materials(
+    const float* h_m, int32_t H, int32_t W, double dx_m,
+    const float* hard_opt, const float* precip_mm_opt,
+    const float* water_depth_opt, const float* discharge_opt,
+    const float* erosion_opt, const float* deposition_opt,
+    double sea_level, int32_t has_sea_level,
+    float* bare_rock_out, float* talus_depth_out, float* soil_depth_out,
+    float* alluvium_out, float* wetness_out
+);
+
+void yomi_rt_biome_extras_run(
+    double* h_io, int32_t H, int32_t W,
+    int64_t ix_pad, int64_t iy_pad, double dx_m, int64_t seed,
+    int32_t has_coast, const double* w_coast, double sea_level,
+    int32_t has_fan, const double* w_fan,
+    int32_t has_lava, const double* w_lava
 );
 
 // ---- 5) 4-Tier Sedimentary Strata, Sub-Cell VOF Mesas & Walkable Cleavage/Rills ----

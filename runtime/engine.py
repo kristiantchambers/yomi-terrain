@@ -65,7 +65,7 @@ def load_runtime_lib(force_rebuild: bool = False) -> ctypes.CDLL:
                 "clang++", "-O3", "-mcpu=native", "-std=c++17", "-ffp-contract=off",
                 "-Wall", "-Wextra", "-pthread", "-shared", "-fPIC",
                 "-Wl,-install_name,@rpath/libyomi_runtime.dylib",
-                "-current_version", "0.1.0", "-compatibility_version", "0.1.0",
+                "-current_version", "0.2.0", "-compatibility_version", "0.1.0",
                 str(src), "-o", str(BUILD_LIB),
             ],
             check=True,
@@ -131,6 +131,15 @@ def load_runtime_lib(force_rebuild: bool = False) -> ctypes.CDLL:
         c_fp, c_fp, c_fp, c_u8p, c_fp, c_fp, c_fp, c_fp, c_fp, c_dp,
     ]
     lib.yomi_rt_solve_hydrology.restype = None
+
+    lib.yomi_rt_solve_hydrology_v2.argtypes = [
+        c_dp, ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        c_dp, c_dp, c_dp, c_dp, ctypes.c_double, ctypes.c_int32,
+        c_u8p, c_dp, c_dp, ctypes.c_int32, c_dp, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
+        c_fp, c_fp, c_fp, c_u8p, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_fp, c_dp,
+    ]
+    lib.yomi_rt_solve_hydrology_v2.restype = None
 
     lib.yomi_rt_build_water_mesh.argtypes = [
         c_fp, c_fp, c_fp, c_fp, ctypes.c_int32, ctypes.c_int32,
@@ -210,6 +219,22 @@ def load_runtime_lib(force_rebuild: bool = False) -> ctypes.CDLL:
         ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, c_fp,
     ]
     lib.yomi_rt_strata_walk.restype = None
+
+    lib.yomi_rt_surface_materials.argtypes = [
+        c_fp, ctypes.c_int32, ctypes.c_int32, ctypes.c_double,
+        c_fp, c_fp, c_fp, c_fp, c_fp, c_fp,
+        ctypes.c_double, ctypes.c_int32,
+        c_fp, c_fp, c_fp, c_fp, c_fp,
+    ]
+    lib.yomi_rt_surface_materials.restype = None
+
+    lib.yomi_rt_biome_extras_run.argtypes = [
+        c_dp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int64, ctypes.c_int64, ctypes.c_double, ctypes.c_int64,
+        ctypes.c_int32, c_dp, ctypes.c_double,
+        ctypes.c_int32, c_dp,
+        ctypes.c_int32, c_dp,
+    ]
+    lib.yomi_rt_biome_extras_run.restype = None
 
     _LIB = lib
     return lib

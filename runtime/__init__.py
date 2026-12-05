@@ -1,8 +1,8 @@
 """Yomi-Terrain Standalone C++17 Real-Time Gameplay Runtime (`runtime/`)."""
 from .engine import load_runtime_lib
 
-__version__ = "0.1.0"
-__abi_version__ = 1
+__version__ = "0.2.0"
+__abi_version__ = 2
 
 
 def runtime_version() -> str:

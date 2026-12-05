@@ -98,7 +98,7 @@ def build_native_libs(version: str) -> dict[str, Path]:
         [
             "clang++", "-O3", "-std=c++17", "-ffp-contract=off", "-shared", "-fPIC",
             "-Wl,-install_name,@rpath/libyomi_caves.dylib",
-            "-current_version", version, "-compatibility_version", version,
+            "-current_version", version, "-compatibility_version", "0.1.0",
             "-o", str(CAVES_LIB), str(caves_src),
         ],
         check=True,
@@ -162,10 +162,16 @@ def assemble_release(out_root: Path | None = None) -> Path:
         shutil.rmtree(pkg_dir)
     pkg_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Version & C/C++ headers
+    # 1. Version, CMakeLists.txt & C/C++ headers
     clone_file(REPO / "VERSION", pkg_dir / "VERSION")
+    clone_file(REPO / "CMakeLists.txt", pkg_dir / "CMakeLists.txt")
     headers = {
         "yomi_runtime.h": REPO / "runtime" / "native" / "yomi_runtime.h",
+        "yomi_hermite.h": REPO / "runtime" / "native" / "yomi_hermite.h",
+        "yomi_construction_contour.h": REPO / "runtime" / "native" / "yomi_construction_contour.h",
+        "yomi_dual_block.h": REPO / "runtime" / "native" / "yomi_dual_block.h",
+        "yomi_dual_refine.h": REPO / "runtime" / "native" / "yomi_dual_refine.h",
+        "yomi_dual_crossing_cache.h": REPO / "runtime" / "native" / "yomi_dual_crossing_cache.h",
         "yomi_caves.h": REPO / "volumetric" / "caves" / "native" / "yomi_caves.h",
         "yomi_physics.h": REPO / "physics" / "native" / "yomi_physics.h",
     }
@@ -211,7 +217,7 @@ def assemble_release(out_root: Path | None = None) -> Path:
         "schema": "yomi.terrain.pilgrim_package.v1",
         "package_name": "yomi-terrain",
         "version": version,
-        "abi_version": 1,
+        "abi_version": 2,
         "package_sha256": package_sha256,
         "paths_relative_to_package": {
             "include_dir": "include",
@@ -242,7 +248,7 @@ def assemble_release(out_root: Path | None = None) -> Path:
         "schema": "yomi.terrain.release.v1",
         "name": "yomi-terrain",
         "version": version,
-        "abi_version": 1,
+        "abi_version": 2,
         "package_sha256": package_sha256,
         "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git": git_head_info(),
@@ -251,7 +257,7 @@ def assemble_release(out_root: Path | None = None) -> Path:
         "total_bytes": total_bytes,
         "components": {
             "native_sdk": {
-                "abi_version": 1,
+                "abi_version": 2,
                 "headers": list(headers.keys()),
                 "libraries": list(libs.keys()),
                 "max_worker_threads": 6,
@@ -284,7 +290,7 @@ def verify_release(pkg_dir: Path) -> dict:
     expected_version = read_version()
     manifest = json.loads((pkg_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["version"] == expected_version, f"Version mismatch: {manifest['version']} != {expected_version}"
-    assert manifest["abi_version"] == 1
+    assert manifest["abi_version"] == 2
 
     # 1. Verify every SHA-256 entry in SHA256SUMS
     sums_lines = [ln.strip() for ln in (pkg_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -321,7 +327,7 @@ def verify_release(pkg_dir: Path) -> dict:
     ver_str = rt.yomi_rt_version().decode("utf-8")
     abi_ver = int(rt.yomi_rt_abi_version())
     assert ver_str == expected_version, f"C ABI version mismatch: {ver_str} != {expected_version}"
-    assert abi_ver == 1, f"C ABI int mismatch: {abi_ver}"
+    assert abi_ver == 2, f"C ABI int mismatch: {abi_ver}"
 
     # Quick 16^3 sphere Dual Contouring smoke test against staged dylib
     g = np.linspace(-4.0, 4.0, 16, dtype=np.float32)
@@ -343,6 +349,7 @@ def verify_release(pkg_dir: Path) -> dict:
         assert lvl["arch"] == "LevelUNet-v2" and lvl["steps"] == 1
         assert (pkg_dir / "models" / slot / "level_ane_s1.mlmodelc").is_dir()
         assert (pkg_dir / "models" / slot / "level_model.safetensors").is_file()
+        assert (pkg_dir / "models" / slot / "level_s1.onnx").is_file()
 
     return {
         "ok": True,

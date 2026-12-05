@@ -796,6 +796,40 @@ class WorldStore240Source:
                     self.geo_cells[0, zg0:zg1, xg0:xg1] = np.where(fix_k, rk_lim, self.geo_cells[0, zg0:zg1, xg0:xg1])
                     self.geo_cells[1, zg0:zg1, xg0:xg1] = np.where(fix_k, lf_tk, self.geo_cells[1, zg0:zg1, xg0:xg1])
 
+        # Global v0.2.0 real-Earth climate & hypsometry lithology rules (`coarse.npy`, strictly on `plains` / `shale hills`
+        # district mislabels where real Earth `weight_u8 == 255` & `soft_dem == 0`, preserving all canyon/karst/volcanic sites!):
+        coarse_p = self.world_dir / "coarse.npy"
+        if coarse_p.is_file() and "plains" in self.landforms and "shale hills" in self.landforms:
+            c7 = np.load(coarse_p, mmap_mode="r")
+            if c7.ndim == 3 and c7.shape[0] >= 5 and c7.shape[1:] == (self.H7, self.W7):
+                # Signed-square decode of coarse [mean, p5] -> macro relief proxy; ch[2] = temp_c, ch[4] = precip_m_yr
+                m_s = c7[0].astype(np.float32)
+                p5_s = c7[1].astype(np.float32)
+                z_mean = np.sign(m_s) * (m_s * m_s)
+                z_p5 = np.sign(p5_s) * (p5_s * p5_s)
+                rel7 = np.maximum(0.0, z_mean - z_p5)
+                temp_c = c7[2].astype(np.float32)
+                prec_m = c7[4].astype(np.float32)
+
+                lf_cur = np.rint(self.geo_cells[1]).astype(np.int64)
+                rk_cur = np.rint(self.geo_cells[0]).astype(np.int64)
+                real_full = (self.soft_dem_u8 == 0) & (self.weight_u8 >= 240) & (self.land7 > 0)
+                generic_lf = (lf_cur == self.landforms.index("plains")) | (lf_cur == self.landforms.index("shale hills"))
+
+                # 1) Cold high-relief alpine ranges (`temp < -2.5 C` & `rel7 > 520 m` mislabeled as plains/shale hills -> glacial / crystalline)
+                if "glacial" in self.landforms and "crystalline" in self.rocks:
+                    alp = real_full & generic_lf & (temp_c < -2.5) & (rel7 > 520.0)
+                    if alp.any():
+                        self.geo_cells[0] = np.where(alp, float(self.rocks.index("crystalline")), self.geo_cells[0])
+                        self.geo_cells[1] = np.where(alp, float(self.landforms.index("glacial")), self.geo_cells[1])
+
+                # 2) Warm humid monsoon limestone belts (`temp > 17 C`, `precip > 1.45 m/yr`, `rel7` 95..450 m on limestone plains -> tower karst)
+                if "tower karst" in self.landforms and "limestone" in self.rocks:
+                    rk_lim_i = self.rocks.index("limestone")
+                    monsoon_k = real_full & (lf_cur == self.landforms.index("plains")) & (rk_cur == rk_lim_i) & (temp_c > 17.0) & (prec_m > 1.45) & (rel7 >= 95.0) & (rel7 <= 450.0)
+                    if monsoon_k.any():
+                        self.geo_cells[1] = np.where(monsoon_k, float(self.landforms.index("tower karst")), self.geo_cells[1])
+
     def _get_block(self, layer_name: str, layer_dir: Path, bz: int, bx: int) -> dict:
         key = (layer_name, int(bz), int(bx))
         hit = self._block_cache.get(key)

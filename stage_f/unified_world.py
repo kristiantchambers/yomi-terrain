@@ -1041,38 +1041,54 @@ class UnifiedWorld:
                     alcoves_f.append(CliffAlcove(center_world=(ax, ay + z_shift, az), inward_xz=(aix, aiz), width_m=w_m, depth_m=d_m, height_m=h_m, seed=sd_a))
 
         # Detect narrow ridge-fin / coastal-headland spot inside `[hx0..hx1, hz0..hz1]` where a `NaturalArch` pierces cleanly through to open air!
+        # v0.2.0 geological integrity rules (Bruthans et al. 2014):
+        #   1) Never overlap a CliffAlcove (>= 110 m separation — zero hollowed-out eggshells!).
+        #   2) Require a true narrow fin/spur (width <= 54 m) AND at least 8.5 m of solid load-bearing caprock lintel above the arch crown!
         arches_f: list[NaturalArch] = []
         h_sm = ndimage.gaussian_filter(H_er, sigma=14.0 / dx, mode="nearest")
         prom = H_er - h_sm
         best_ar = None
-        c_lo_a, c_hi_a = int((hx0 - base_x + 36.0) / dx), int((hx1 - base_x - 36.0) / dx)
-        r_lo_a, r_hi_a = int((hz0 - base_z + 36.0) / dx), int((hz1 - base_z - 36.0) / dx)
+        c_lo_a, c_hi_a = int((hx0 - base_x + 42.0) / dx), int((hx1 - base_x - 42.0) / dx)
+        r_lo_a, r_hi_a = int((hz0 - base_z + 42.0) / dx), int((hz1 - base_z - 42.0) / dx)
         for ri in range(max(4, r_lo_a), min(N - 4, r_hi_a), 3):
             for ci in range(max(4, c_lo_a), min(N - 4, c_hi_a), 3):
-                if float(prom[ri, ci]) < 6.0:
+                if float(prom[ri, ci]) < 8.5:
                     continue
                 px, pz = base_x + (ci + 0.5) * dx, base_z + (ri + 0.5) * dx
+                if any(math.hypot(px - a0.center_world[0], pz - a0.center_world[2]) < 110.0 for a0 in alcoves_f):
+                    continue
                 zt = float(H_er[ri, ci])
                 for az_try in (0, 36, 72, 108, 144):
                     ar_r = math.radians(az_try)
                     ux_a, uz_a = math.cos(ar_r), math.sin(ar_r)
-                    cf = int(np.clip((px - ux_a * 34.0 - base_x) / dx, 2, N - 3))
-                    rf = int(np.clip((pz - uz_a * 34.0 - base_z) / dx, 2, N - 3))
-                    cb = int(np.clip((px + ux_a * 34.0 - base_x) / dx, 2, N - 3))
-                    rb = int(np.clip((pz + uz_a * 34.0 - base_z) / dx, 2, N - 3))
+                    tx_a, tz_a = -uz_a, ux_a
+                    # Check open low ground on BOTH portals (±26 m along ux_a) AND continuous ridge spine along ±18 m of tx_a!
+                    cf = int(np.clip((px - ux_a * 26.0 - base_x) / dx, 2, N - 3))
+                    rf = int(np.clip((pz - uz_a * 26.0 - base_z) / dx, 2, N - 3))
+                    cb = int(np.clip((px + ux_a * 26.0 - base_x) / dx, 2, N - 3))
+                    rb = int(np.clip((pz + uz_a * 26.0 - base_z) / dx, 2, N - 3))
+                    cs1 = int(np.clip((px - tx_a * 16.0 - base_x) / dx, 2, N - 3))
+                    rs1 = int(np.clip((pz - tz_a * 16.0 - base_z) / dx, 2, N - 3))
+                    cs2 = int(np.clip((px + tx_a * 16.0 - base_x) / dx, 2, N - 3))
+                    rs2 = int(np.clip((pz + tz_a * 16.0 - base_z) / dx, 2, N - 3))
+                    z_spine_min = min(zt, float(H_er[rs1, cs1]), float(H_er[rs2, cs2]))
                     z_base_a = max(float(H_er[rf, cf]), float(H_er[rb, cb]), sea_lvl - 0.5 if has_ocean else -1e9)
-                    if zt - z_base_a >= 14.0:
-                        sc_ar = (zt - z_base_a) + 0.6 * float(prom[ri, ci])
-                        if best_ar is None or sc_ar > best_ar[0]:
-                            best_ar = (sc_ar, px, z_base_a + 1.2, pz, zt, ux_a, uz_a)
+                    fin_drop = z_spine_min - z_base_a
+                    if fin_drop >= 20.0:
+                        arch_h = min(16.5, max(8.5, 0.46 * fin_drop))
+                        lintel_m = z_spine_min - (z_base_a + 1.2 + arch_h)
+                        if lintel_m >= 8.0:
+                            sc_ar = fin_drop + 0.65 * float(prom[ri, ci])
+                            if best_ar is None or sc_ar > best_ar[0]:
+                                best_ar = (sc_ar, px, z_base_a + 1.2, pz, arch_h, ux_a, uz_a)
         if best_ar is not None:
-            _, ax, ay_b, az, zt, ux_a, uz_a = best_ar
+            _, ax, ay_b, az, arch_h, ux_a, uz_a = best_ar
             arches_f.append(
                 NaturalArch(
                     center_world=(ax, ay_b + z_shift, az),
                     through_xz=(ux_a, uz_a),
-                    span_m=22.0,
-                    height_m=min(19.0, max(10.5, 0.54 * (zt - ay_b))),
+                    span_m=min(24.0, max(14.0, 1.35 * arch_h)),
+                    height_m=arch_h,
                     through_len_m=84.0,
                     style=("karst" if fam in _KARST_FAMILIES else "sandstone"),
                     seed=seed + 306,

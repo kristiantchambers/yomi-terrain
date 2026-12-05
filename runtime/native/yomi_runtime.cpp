@@ -8,6 +8,7 @@
 #include "yomi_rt_hydrology.h"
 #include "yomi_rt_biome.h"
 #include "yomi_rt_strata.h"
+#include "yomi_rt_materials.h"
 
 struct YomiMeshHandle {
     std::vector<float> verts;
@@ -143,6 +144,34 @@ void yomi_rt_solve_hydrology(
     );
 }
 
+void yomi_rt_solve_hydrology_v2(
+    const double* h_in, int32_t ny, int32_t nx,
+    double dx_m, double x0_m, double z0_m,
+    const double* area_up_m2_opt,
+    const double* precip_grid, const double* hard_grid, const double* strata_beds_opt,
+    double sea_level, int32_t has_sea_level,
+    const uint8_t* lake_mask_opt, const double* lake_z_opt,
+    const double* sinks_5_opt, int32_t n_sinks,
+    const double* springs_5_opt, int32_t n_springs,
+    int32_t carve_channels, int32_t deposit_alluvium, double min_river_q_m3s,
+    double rain_multiplier,
+    float* h_eroded_out, float* water_depth_out, float* water_z_out, uint8_t* water_mask_out,
+    float* discharge_out, float* velocity_out, float* stream_power_out,
+    float* erosion_out, float* deposition_out,
+    float* catchment_km2_out_opt, float* sediment_load_out_opt,
+    double* stats_out_4
+) {
+    yomi::rt::solve_coupled_hydrology_cpp(
+        h_in, ny, nx, dx_m, x0_m, z0_m, area_up_m2_opt,
+        precip_grid, hard_grid, strata_beds_opt, sea_level, has_sea_level,
+        lake_mask_opt, lake_z_opt, sinks_5_opt, n_sinks, springs_5_opt, n_springs,
+        carve_channels, deposit_alluvium, min_river_q_m3s,
+        h_eroded_out, water_depth_out, water_z_out, water_mask_out,
+        discharge_out, velocity_out, stream_power_out, erosion_out, deposition_out, stats_out_4,
+        rain_multiplier, catchment_km2_out_opt, sediment_load_out_opt
+    );
+}
+
 YomiMeshHandle* yomi_rt_build_water_mesh(
     const float* h_eroded, const float* water_depth, const float* water_z, const float* velocity_ms,
     int32_t ny, int32_t nx, double dx_m, double ox_loc, double oz_loc,
@@ -270,6 +299,35 @@ void yomi_rt_strata_walk(
     float* out_f32
 ) {
     yomi::rt::strata::run_strata_walk_cpp(h_in, g_sed, tan_dip, wr0, wr1, wr2, H, W, ox_m, oz_m, orig_x, orig_z, dx_m, out_f32);
+}
+
+void yomi_rt_surface_materials(
+    const float* h_m, int32_t H, int32_t W, double dx_m,
+    const float* hard_opt, const float* precip_mm_opt,
+    const float* water_depth_opt, const float* discharge_opt,
+    const float* erosion_opt, const float* deposition_opt,
+    double sea_level, int32_t has_sea_level,
+    float* bare_rock_out, float* talus_depth_out, float* soil_depth_out,
+    float* alluvium_out, float* wetness_out
+) {
+    yomi::rt::eval_surface_materials_cpp(
+        h_m, H, W, dx_m, hard_opt, precip_mm_opt, water_depth_opt, discharge_opt,
+        erosion_opt, deposition_opt, sea_level, has_sea_level,
+        bare_rock_out, talus_depth_out, soil_depth_out, alluvium_out, wetness_out
+    );
+}
+
+void yomi_rt_biome_extras_run(
+    double* h_io, int32_t H, int32_t W,
+    int64_t ix_pad, int64_t iy_pad, double dx_m, int64_t seed,
+    int32_t has_coast, const double* w_coast, double sea_level,
+    int32_t has_fan, const double* w_fan,
+    int32_t has_lava, const double* w_lava
+) {
+    yomi::rt::biome_extras_run_cpp(
+        h_io, H, W, ix_pad, iy_pad, dx_m, seed,
+        has_coast, w_coast, sea_level, has_fan, w_fan, has_lava, w_lava
+    );
 }
 
 }  // extern "C"

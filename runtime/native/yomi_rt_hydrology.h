@@ -91,9 +91,14 @@ inline void solve_coupled_hydrology_cpp(
     float* stream_power_out,
     float* erosion_out,
     float* deposition_out,
-    double stats_out_4[4]  // [sink_captured, spring_added, max_q, wet_frac]
+    double stats_out_4[4],  // [sink_captured, spring_added, max_q, wet_frac]
+    double rain_multiplier = 1.0,
+    float* catchment_km2_out = nullptr,
+    float* sediment_load_out = nullptr
 ) {
     const size_t N = size_t(ny) * size_t(nx);
+    const double cell_area = dx * dx;
+    const double rain_scale = std::max(rain_multiplier, 0.0);
     std::vector<double> hard_grid(N);
     for (size_t i = 0; i < N; ++i) {
         double hv = hard_grid_in[i];
@@ -207,8 +212,13 @@ inline void solve_coupled_hydrology_cpp(
         }
     }
 
-    // High-to-low discharge accumulation (Quinn 1991 MFD on un-ponded slopes + spill-tree routing) + karst sink capture
-    std::vector<double> q_m3s = q_in;
+    // High-to-low discharge & catchment accumulation (Quinn 1991 MFD on un-ponded slopes + spill-tree routing) + karst sink capture
+    std::vector<double> q_m3s(N);
+    std::vector<double> area_m2(N);
+    for (size_t k = 0; k < N; ++k) {
+        q_m3s[k] = q_in[k] * rain_scale;
+        area_m2[k] = cell_area + (area_up_m2_opt ? std::max(area_up_m2_opt[k], 0.0) : 0.0);
+    }
     std::vector<double> slope_h(N, 1e-3);
     double sink_captured = 0.0;
     static const int dr8_q[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
@@ -218,11 +228,15 @@ inline void solve_coupled_hydrology_cpp(
     for (int64_t idx = int64_t(N) - 1; idx >= 0; --idx) {
         size_t k = size_t(order_lh[size_t(idx)]);
         double qk = q_m3s[k];
-        if (qk <= 1e-9) continue;
-        if (sink_cap[k] > 0.0) {
+        double ak = area_m2[k];
+        if (qk <= 1e-9 && ak <= 0.0) continue;
+        if (sink_cap[k] > 0.0 && qk > 0.0) {
             double take = std::min(qk, sink_cap[k]);
+            double frac_keep = (qk > 1e-9) ? ((qk - take) / qk) : 0.0;
             qk -= take;
+            ak *= frac_keep;
             q_m3s[k] = qk;
+            area_m2[k] = ak;
             sink_captured += take;
             if (qk <= 1e-9) continue;
         }
@@ -250,13 +264,17 @@ inline void solve_coupled_hydrology_cpp(
             if (w_sum > 1e-12) {
                 for (int d = 0; d < 8; ++d) {
                     if (w_dn[d] > 0.0) {
-                        q_m3s[size_t(r + dr8_q[d]) * nx + (c + dc8_q[d])] += qk * (w_dn[d] / w_sum);
+                        size_t dnk = size_t(r + dr8_q[d]) * nx + (c + dc8_q[d]);
+                        double fw = w_dn[d] / w_sum;
+                        q_m3s[dnk] += qk * fw;
+                        area_m2[dnk] += ak * fw;
                     }
                 }
                 continue;
             }
         }
         q_m3s[size_t(p)] += qk;
+        area_m2[size_t(p)] += ak;
     }
     for (size_t k = 0; k < N; ++k) {
         int64_t p = parent[k];
@@ -272,12 +290,17 @@ inline void solve_coupled_hydrology_cpp(
         }
     }
 
-    // Thalweg incision + canyon sill breaching (`<= 8.5 m` pond depth, capped at `6.8 m` cut)
+    // Rock-dependent stream-power thalweg incision + resistant caprock knickpoint lips (v0.2.0):
+    // Soft shale/sandstone (`hard_grid < 0.35`) cuts deep slot canyons (`up to 8.2 m`),
+    // while hard granite/basalt/caprock ledges (`hard_grid > 0.80`) resist cutting and spill over crisp waterfall lips!
     std::vector<double> h_thal(H_arr, H_arr + N);
     for (size_t k = 0; k < N; ++k) {
         if (q_m3s[k] >= min_river_q_m3s) {
-            double erod = 1.18 - 0.65 * hard_grid[k];
-            double d_eq = std::min(6.5, 0.48 * std::pow(q_m3s[k], 0.36) * erod);
+            double hk = hard_grid[k];
+            double erod = 1.42 * std::pow(1.06 - 0.82 * hk, 1.38);
+            double sp_boost = clampd(std::pow(slope_h[k] / 0.015, 0.24), 0.72, 1.55);
+            double max_cut = 3.2 + 5.2 * (1.0 - hk);
+            double d_eq = std::min(max_cut, 0.48 * std::pow(q_m3s[k], 0.36) * erod * sp_boost);
             h_thal[k] -= d_eq;
         }
     }
@@ -286,8 +309,11 @@ inline void solve_coupled_hydrology_cpp(
         int64_t p = parent[k];
         if (p >= 0 && q_m3s[k] >= min_river_q_m3s) {
             double pond_d = std::max(h_spill[k] - H_arr[k], h_spill[size_t(p)] - H_arr[size_t(p)]);
-            if (pond_d <= 8.5) {
-                double tgt = std::max(h_thal[k] - 0.0005 * dx, H_arr[size_t(p)] - 6.8);
+            double hp = hard_grid[size_t(p)];
+            double max_breach = 9.4 - 3.6 * hp;
+            if (pond_d <= max_breach) {
+                double max_sill_cut = 8.0 - 3.8 * hp;
+                double tgt = std::max(h_thal[k] - 0.0005 * dx, H_arr[size_t(p)] - max_sill_cut);
                 if (h_thal[size_t(p)] > tgt) h_thal[size_t(p)] = tgt;
             }
         }
@@ -735,9 +761,15 @@ inline void solve_coupled_hydrology_cpp(
         water_mask_out[k] = wm;
         discharge_out[k] = float(q_m3s[k]);
         velocity_out[k] = float(clampd(vel[k], 0.0, 12.0));
-        stream_power_out[k] = float(9810.0 * q_m3s[k] * slope_h[k] / std::max(w_ch[k], dx));
+        double sp_val = 9810.0 * q_m3s[k] * slope_h[k] / std::max(w_ch[k], dx);
+        stream_power_out[k] = float(sp_val);
         erosion_out[k] = float(erosion_m[k]);
         deposition_out[k] = float(deposition_m[k]);
+        if (catchment_km2_out) catchment_km2_out[k] = float(area_m2[k] * 1e-6);
+        if (sediment_load_out) {
+            double sed_conc = clampd((0.35 * erosion_m[k] + 0.0018 * sp_val * (1.2 - 0.7 * hard_grid[k])) / (1.0 + 0.25 * q_m3s[k]), 0.0, 1.0);
+            sediment_load_out[k] = float(sed_conc);
+        }
     }
     stats_out_4[0] = sink_captured;
     stats_out_4[1] = spring_added;

@@ -65,6 +65,8 @@ class HydrologySolution:
     x0_m: float
     z0_m: float
     solve_ms: float
+    catchment_km2: np.ndarray | None = None
+    sediment_load: np.ndarray | None = None
 
     def summary(self) -> dict:
         return {
@@ -108,6 +110,8 @@ class HydrologySolution:
             x0_m=float(self.x0_m + p * self.dx_m),
             z0_m=float(self.z0_m + p * self.dx_m),
             solve_ms=self.solve_ms,
+            catchment_km2=(np.ascontiguousarray(self.catchment_km2[s]) if self.catchment_km2 is not None else None),
+            sediment_load=(np.ascontiguousarray(self.sediment_load[s]) if self.sediment_load is not None else None),
         )
 
 
@@ -165,6 +169,7 @@ def solve_coupled_hydrology(
     carve_channels: bool = True,
     deposit_alluvium: bool = True,
     min_river_q_m3s: float = 0.45,
+    rain_multiplier: float = 1.0,
 ) -> HydrologySolution:
     """Solve coupled surface + karst-subsurface hydrology, channel incision, alluvial deposition, and 3D water surface via C++17."""
     t0 = time.perf_counter()
@@ -207,9 +212,11 @@ def solve_coupled_hydrology(
     stream_power = np.empty((ny, nx), dtype=np.float32)
     erosion = np.empty((ny, nx), dtype=np.float32)
     deposition = np.empty((ny, nx), dtype=np.float32)
+    catchment_km2 = np.empty((ny, nx), dtype=np.float32)
+    sediment_load = np.empty((ny, nx), dtype=np.float32)
     stats_4 = np.zeros(4, dtype=np.float64)
 
-    load_runtime_lib().yomi_rt_solve_hydrology(
+    load_runtime_lib().yomi_rt_solve_hydrology_v2(
         ptr_f64(H_arr), int(ny), int(nx), dx, float(x0_m), float(z0_m),
         ptr_f64(area_c), ptr_f64(prec_grid), ptr_f64(hard_grid), ptr_f64(strata_c),
         sl_val, int(has_sea),
@@ -219,9 +226,12 @@ def solve_coupled_hydrology(
         1 if carve_channels else 0,
         1 if deposit_alluvium else 0,
         float(min_river_q_m3s),
+        float(rain_multiplier),
         ptr_f32(h_eroded), ptr_f32(water_depth), ptr_f32(water_z), ptr_u8(water_mask_u8),
         ptr_f32(discharge), ptr_f32(velocity), ptr_f32(stream_power),
-        ptr_f32(erosion), ptr_f32(deposition), ptr_f64(stats_4),
+        ptr_f32(erosion), ptr_f32(deposition),
+        ptr_f32(catchment_km2), ptr_f32(sediment_load),
+        ptr_f64(stats_4),
     )
     dt_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -244,7 +254,53 @@ def solve_coupled_hydrology(
         x0_m=float(x0_m),
         z0_m=float(z0_m),
         solve_ms=dt_ms,
+        catchment_km2=catchment_km2,
+        sediment_load=sediment_load,
     )
+
+
+def eval_surface_materials(
+    h_m: np.ndarray,
+    dx_m: float,
+    hardness: float | np.ndarray | None = None,
+    precip_mm_yr: float | np.ndarray | None = None,
+    sol: HydrologySolution | None = None,
+    sea_level: float | None = None,
+) -> dict[str, np.ndarray]:
+    """Compute 5 aligned gameplay ground-shader splat channels (`bare_rock`, `talus_depth`, `soil_depth`, `alluvium`, `wetness`) via C++17."""
+    hf = np.ascontiguousarray(h_m, dtype=np.float32)
+    H, W = hf.shape
+    hard_c = None
+    if hardness is not None:
+        hard_c = np.full((H, W), float(hardness), dtype=np.float32) if np.ndim(hardness) == 0 else np.ascontiguousarray(np.broadcast_to(hardness, (H, W)), dtype=np.float32)
+    prec_c = None
+    if precip_mm_yr is not None:
+        prec_c = np.full((H, W), float(precip_mm_yr), dtype=np.float32) if np.ndim(precip_mm_yr) == 0 else np.ascontiguousarray(np.broadcast_to(precip_mm_yr, (H, W)), dtype=np.float32)
+    wd_c = np.ascontiguousarray(sol.water_depth_m, dtype=np.float32) if sol is not None else None
+    qd_c = np.ascontiguousarray(sol.discharge_m3s, dtype=np.float32) if sol is not None else None
+    er_c = np.ascontiguousarray(sol.erosion_m, dtype=np.float32) if sol is not None else None
+    dp_c = np.ascontiguousarray(sol.deposition_m, dtype=np.float32) if sol is not None else None
+    has_sea = 1 if (sea_level is not None and math.isfinite(float(sea_level))) else 0
+    sl_val = float(sea_level) if has_sea else 0.0
+
+    bare = np.empty((H, W), dtype=np.float32)
+    talus = np.empty((H, W), dtype=np.float32)
+    soil = np.empty((H, W), dtype=np.float32)
+    alluv = np.empty((H, W), dtype=np.float32)
+    wet = np.empty((H, W), dtype=np.float32)
+    load_runtime_lib().yomi_rt_surface_materials(
+        ptr_f32(hf), int(H), int(W), float(dx_m),
+        ptr_f32(hard_c), ptr_f32(prec_c), ptr_f32(wd_c), ptr_f32(qd_c), ptr_f32(er_c), ptr_f32(dp_c),
+        sl_val, int(has_sea),
+        ptr_f32(bare), ptr_f32(talus), ptr_f32(soil), ptr_f32(alluv), ptr_f32(wet),
+    )
+    return {
+        "bare_rock": bare,
+        "talus_depth": talus,
+        "soil_depth": soil,
+        "alluvium": alluv,
+        "wetness": wet,
+    }
 
 
 def _write_ply_rgb(out_p: Path, V: np.ndarray, F: np.ndarray, C: np.ndarray) -> None:
@@ -380,6 +436,16 @@ def _selftest() -> None:
     meander_span_px = max(wet_cols) - min(wet_cols)
     print(f"[4/4] Alluvial floodplain meander lateral sweep: {meander_span_px * 3.75:.1f} m ({meander_span_px:.1f} px), max point-bar={sol_m.deposition_m.max():.2f} m", flush=True)
     assert meander_span_px > 6.0, f"Expected sinuous floodplain meander > 6 px, got {meander_span_px:.2f} px!"
+    # [5] Verify v0.2.0 rock-dependent incision, storm rain stage, and 5-channel surface material masks!
+    sol_soft = solve_coupled_hydrology(h_test, dx_m=7.5, area_up_m2=area_up, hardness=0.22)
+    sol_hard = solve_coupled_hydrology(h_test, dx_m=7.5, area_up_m2=area_up, hardness=0.92)
+    assert float(sol_soft.erosion_m.max()) > float(sol_hard.erosion_m.max()) * 1.35, "Expected deeper incision in soft shale vs hard granite!"
+    sol_storm = solve_coupled_hydrology(h_test, dx_m=7.5, area_up_m2=area_up, hardness=0.65, rain_multiplier=2.5)
+    assert sol_storm.max_discharge_m3s > sol.max_discharge_m3s * 1.10, "Expected storm rain_multiplier to raise discharge!"
+    h_canyon = (sol.h_eroded + 85.0 * np.clip((np.abs(xx - 128.0) - 24.0) / 18.0, 0.0, 1.0) ** 1.8).astype(np.float32)
+    mats = eval_surface_materials(h_canyon, dx_m=7.5, hardness=0.65, precip_mm_yr=950.0, sol=sol)
+    assert 0.0 <= float(mats["bare_rock"].min()) and float(mats["bare_rock"].max()) <= 1.0 and float(mats["bare_rock"].max()) > 0.5
+    assert float(mats["talus_depth"].max()) > 0.2 and float(mats["wetness"].max()) > 0.9
     print("stage_f/hydrology.py --selftest ALL PASSED!", flush=True)
 
 

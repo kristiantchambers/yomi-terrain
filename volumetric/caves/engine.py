@@ -59,7 +59,7 @@ def load_lib() -> ctypes.CDLL:
             [
                 "clang++", "-O3", "-std=c++17", "-ffp-contract=off", "-shared", "-fPIC",
                 "-Wl,-install_name,@rpath/libyomi_caves.dylib",
-                "-current_version", "0.1.0", "-compatibility_version", "0.1.0",
+                "-current_version", "0.2.0", "-compatibility_version", "0.1.0",
                 "-o", str(LIB_PATH), str(src),
             ],
             check=True,
@@ -1467,6 +1467,13 @@ class CaveTile:
                 invn = 1.0 / np.sqrt(1.0 + grad_ht * grad_ht)
 
             natural_sdf = (ys[None, :, None] - ht_base[:, None, :]) * invn[:, None, :]
+            # True 3D Euclidean Eikonal redistance on steep cliffs (`max(grad_ht) > 1.05`) so 80-88 deg monoliths
+            # have exact |grad natural_sdf| = 1.0 from valley floor to rim, while pinning outer border for 0.000 m seam!
+            if float(grad_ht.max()) > 1.05:
+                from volumetric.caves.dual_contour import redistance_sdf_3d
+                nat_eik = redistance_sdf_3d(natural_sdf.astype(np.float32), step_m=float(step_m), n_sweeps=2).astype(np.float64)
+                w_eik = (edge_f if edge_f is not None else w_cub)[:, None, :]
+                natural_sdf = (1.0 - w_eik) * natural_sdf + w_eik * nat_eik
 
             # Authentic C++17 `carve_native` CarveRock undulating cliff-band outcrops on sheer cliffs only
             # (pre-smoothed slope gate + continuous smooth outcrop -> zero pinhole dimples or waffle grids!)
@@ -1519,8 +1526,8 @@ class CaveTile:
                         crag_3d = coastal_stratified_rock_delta(xs, ys, zs, x_ref=x_ref, z_ref=z_ref)
                         natural_sdf = natural_sdf + crag_3d * (rock_w * edge_f)[:, None, :] * near_c * above_sea
 
-            # Organically weathered cave/archway intersection (crisp fractured brow on coastal caves too!)
-            k_smax = 1.25
+            # Crisp fracture-plane cave/alcove/arch intersection (`k_smax = 0.18 m` preserves sharp rock brows & bedding lips!)
+            k_smax = 0.18
             sdf = _smax(natural_sdf, -void, k=k_smax)
 
             # Pillar 6 + Pillar 1 + Pillar 10: Real 3D Voxel-FEM Linear Elasticity Gravity Stress + Bruthans Lock-In
