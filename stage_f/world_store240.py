@@ -782,6 +782,19 @@ class WorldStore240Source:
                     if stray.any():
                         self.geo_cells[0, zy0:zy1, xy0:xy1] = np.where(stray, rk_crys, self.geo_cells[0, zy0:zy1, xy0:xy1])
                         self.geo_cells[1, zy0:zy1, xy0:xy1] = np.where(stray, lf_gd, self.geo_cells[1, zy0:zy1, xy0:xy1])
+        # Guilin / Yangshuo Lijiang River fenglin tower karst (`rc=(1310..1319, 1415..1422)`): fix coarse `plains` label -> `(limestone, tower karst)`
+        if "limestone" in self.rocks and "tower karst" in self.landforms and "plains" in self.landforms:
+            rk_lim = float(self.rocks.index("limestone"))
+            lf_tk = float(self.landforms.index("tower karst"))
+            lf_pl = int(self.landforms.index("plains"))
+            zg0, zg1 = 1310, min(1320, self.H7)
+            xg0, xg1 = 1415, min(1423, self.W7)
+            if zg0 < zg1 and xg0 < xg1:
+                sub_g = np.rint(self.geo_cells[1, zg0:zg1, xg0:xg1]).astype(np.int64)
+                fix_k = (sub_g == lf_pl) & (self.soft_dem_u8[zg0:zg1, xg0:xg1] == 0) & (self.weight_u8[zg0:zg1, xg0:xg1] > 128)
+                if fix_k.any():
+                    self.geo_cells[0, zg0:zg1, xg0:xg1] = np.where(fix_k, rk_lim, self.geo_cells[0, zg0:zg1, xg0:xg1])
+                    self.geo_cells[1, zg0:zg1, xg0:xg1] = np.where(fix_k, lf_tk, self.geo_cells[1, zg0:zg1, xg0:xg1])
 
     def _get_block(self, layer_name: str, layer_dir: Path, bz: int, bx: int) -> dict:
         key = (layer_name, int(bz), int(bx))
