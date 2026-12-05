@@ -17,6 +17,14 @@ struct YomiMeshHandle {
 
 extern "C" {
 
+const char* yomi_rt_version(void) {
+    return YOMI_TERRAIN_VERSION;
+}
+
+int32_t yomi_rt_abi_version(void) {
+    return YOMI_RUNTIME_ABI_VERSION;
+}
+
 int32_t yomi_rt_mesh_num_verts(const YomiMeshHandle* h) {
     return h ? int32_t(h->verts.size() / 3u) : 0;
 }

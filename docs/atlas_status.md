@@ -132,6 +132,10 @@ Single source of truth for this branch as of 4 Dec 2026. Obsolete milestones (`y
       - Coupled surface-subsurface hydrology + meanders + plunge pools (`256×256`): **`36.5–54.9 ms -> 26.56 ms` (`17.34 ms` 4-core CPU; 3D water mesh = `2.24 ms`)**
       - Streamed 100% ANE + C++17 local passes: `ANE` = `23.7–24.0 ms/tile` (`0%` GPU); `biome_physics` = `3.9 ms` (`1.88 m` / `0.47 m`), `8.9 ms` (`7.5 m`); `strata_physics` = `16.3 ms` (`30 m`), `21.9 ms` (`7.5 m`), `11.1 ms` (`1.88 m`), `14.7 ms` (`0.47 m`).
 
+13. **Baseline Versioned Release Package `v0.1.0` (`VERSION`, `pyproject.toml`, `runtime/package_release.py`, 5 Dec 2026):**
+    - Established semantic version `0.1.0` + `YOMI_RUNTIME_ABI_VERSION = 1` (`yomi_rt_version()`, `yomi_rt_abi_version()`, `@rpath` install names) and zero-copy APFS release bundler (`runtime/package_release.py` -> `build/releases/yomi-terrain-v0.1.0/`, `0 MB` extra physical disk).
+    - Bundles `include/` (`yomi_runtime.h`, `yomi_caves.h`, `yomi_physics.h`), `lib/` (`libyomi_runtime.dylib`, `libyomi_caves.dylib`, `libyomi_physics.dylib`), Pilgrim-ready `models/` (`stage-g-240m`, `lv30`, `lv75`, `lv-walk`), `pilgrim-env.json` (`package_sha256` ground-cache identity), `manifest.json`, and `SHA256SUMS` (`47` verified files).
+
 ## Next
 
 1. **Link `yomi_runtime.h` / `libyomi_runtime.dylib` into Pilgrim (`tdrt`) when ready:** Drop-in `extern "C"` ABI with `0%` GPU contention; optionally materialize the `2.15 GB` selective `.s60` DCT8+zlib layer alongside `skeleton240`.

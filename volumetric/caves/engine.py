@@ -56,7 +56,12 @@ def load_lib() -> ctypes.CDLL:
     if not LIB_PATH.exists() or LIB_PATH.stat().st_mtime < max(d.stat().st_mtime for d in deps):
         BUILD_DIR.mkdir(parents=True, exist_ok=True)
         subprocess.run(
-            ["clang++", "-O3", "-std=c++17", "-ffp-contract=off", "-shared", "-fPIC", "-o", str(LIB_PATH), str(src)],
+            [
+                "clang++", "-O3", "-std=c++17", "-ffp-contract=off", "-shared", "-fPIC",
+                "-Wl,-install_name,@rpath/libyomi_caves.dylib",
+                "-current_version", "0.1.0", "-compatibility_version", "0.1.0",
+                "-o", str(LIB_PATH), str(src),
+            ],
             check=True,
         )
 

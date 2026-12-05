@@ -63,12 +63,20 @@ def load_runtime_lib(force_rebuild: bool = False) -> ctypes.CDLL:
         subprocess.run(
             [
                 "clang++", "-O3", "-mcpu=native", "-std=c++17", "-ffp-contract=off",
-                "-Wall", "-Wextra", "-pthread", "-shared", "-fPIC", str(src), "-o", str(BUILD_LIB),
+                "-Wall", "-Wextra", "-pthread", "-shared", "-fPIC",
+                "-Wl,-install_name,@rpath/libyomi_runtime.dylib",
+                "-current_version", "0.1.0", "-compatibility_version", "0.1.0",
+                str(src), "-o", str(BUILD_LIB),
             ],
             check=True,
         )
 
     lib = ctypes.CDLL(str(BUILD_LIB))
+
+    lib.yomi_rt_version.argtypes = []
+    lib.yomi_rt_version.restype = ctypes.c_char_p
+    lib.yomi_rt_abi_version.argtypes = []
+    lib.yomi_rt_abi_version.restype = ctypes.c_int32
 
     lib.yomi_rt_mesh_num_verts.argtypes = [ctypes.c_void_p]
     lib.yomi_rt_mesh_num_verts.restype = ctypes.c_int32

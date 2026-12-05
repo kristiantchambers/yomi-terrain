@@ -9,6 +9,12 @@
 extern "C" {
 #endif
 
+#define YOMI_TERRAIN_VERSION "0.1.0"
+#define YOMI_RUNTIME_ABI_VERSION 1
+
+const char* yomi_rt_version(void);
+int32_t yomi_rt_abi_version(void);
+
 typedef struct YomiMeshHandle YomiMeshHandle;
 
 // ---- Mesh Buffer Lifecycle (Dual Contouring & 3D Water Surfaces) ----
