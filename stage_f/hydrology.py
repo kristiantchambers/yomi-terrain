@@ -82,6 +82,35 @@ class HydrologySolution:
             "solve_ms": round(float(self.solve_ms), 2),
         }
 
+    def crop(self, pad_px: int) -> "HydrologySolution":
+        """Crop a solved halo collar of `pad_px` pixels from all 4 borders for seamless tile-boundary hydrology."""
+        p = int(pad_px)
+        if p <= 0:
+            return self
+        s = (slice(p, -p), slice(p, -p))
+        wm = self.water_mask[s]
+        qd = self.discharge_m3s[s]
+        return HydrologySolution(
+            h_in=np.ascontiguousarray(self.h_in[s]),
+            h_eroded=np.ascontiguousarray(self.h_eroded[s]),
+            water_depth_m=np.ascontiguousarray(self.water_depth_m[s]),
+            water_z=np.ascontiguousarray(self.water_z[s]),
+            water_mask=np.ascontiguousarray(wm),
+            discharge_m3s=np.ascontiguousarray(qd),
+            velocity_ms=np.ascontiguousarray(self.velocity_ms[s]),
+            stream_power=np.ascontiguousarray(self.stream_power[s]),
+            erosion_m=np.ascontiguousarray(self.erosion_m[s]),
+            deposition_m=np.ascontiguousarray(self.deposition_m[s]),
+            sink_captured_m3s=self.sink_captured_m3s,
+            spring_added_m3s=self.spring_added_m3s,
+            max_discharge_m3s=float(qd.max()) if qd.size else 0.0,
+            wet_area_fraction=float(wm.mean()) if wm.size else 0.0,
+            dx_m=self.dx_m,
+            x0_m=float(self.x0_m + p * self.dx_m),
+            z0_m=float(self.z0_m + p * self.dx_m),
+            solve_ms=self.solve_ms,
+        )
+
 
 @nb.njit(cache=True)
 def _priority_flood_spill_and_parent_jit(h: np.ndarray, sea_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -267,16 +296,19 @@ def _carve_thalweg_and_enforce_water_jit(
                 d_eq = 6.5
             carved[k] -= d_eq
 
-    # 2) High-to-low pass on `carved`: breach all reverse-slope dams (< 7.5 m pond depth) so thalweg is 100% monotonic!
+    # 2) High-to-low pass on `carved`: breach reverse-slope canyon channel plugs (`<= 8.5 m` pond depth, capped at `6.8 m` cut)
     for i in range(len(order_low_to_high) - 1, -1, -1):
         k = order_low_to_high[i]
         p = parent[k]
         if p >= 0 and qf[k] >= q_stream_min:
             pond_d = max(sp[k] - bed[k], sp[p] - bed[p])
-            if pond_d < 7.5:
+            if pond_d <= 8.5:
                 min_drop = 0.0005 * dx_m
-                if carved[p] > carved[k] - min_drop:
-                    carved[p] = carved[k] - min_drop
+                tgt = carved[k] - min_drop
+                if tgt < bed[p] - 6.8:
+                    tgt = bed[p] - 6.8
+                if carved[p] > tgt:
+                    carved[p] = tgt
 
     inc = np.maximum(0.0, bed - carved)
     return carved.reshape(H, W), inc.reshape(H, W)
@@ -284,6 +316,7 @@ def _carve_thalweg_and_enforce_water_jit(
 
 def _extract_and_meander_river_curves(
     H_arr: np.ndarray,
+    h_spill: np.ndarray,
     h_thal: np.ndarray,
     q_m3s: np.ndarray,
     slope_h: np.ndarray,
@@ -293,13 +326,14 @@ def _extract_and_meander_river_curves(
     x0_m: float,
     z0_m: float,
     min_river_q_m3s: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list] | None:
     """Extract ordered stream branches (`Q >= min_river_q_m3s`), apply pinned-endpoint C^2 centerline smoothing +
     terrain-constrained Leopold & Wolman (1960) alluvial floodplain meandering (`lambda_m ~ 10.8 W_c`), and return
     dense sub-pixel river curve samples `(ry, cx, q_s, z_thal_s, slope_s, tx_s, ty_s, kappa_s)` for asymmetric
     Ikeda-Parker-Sawai (1981) outer cut-bank / inner point-bar channel & water synthesis!"""
     ny, nx = H_arr.shape
-    active = q_m3s >= min_river_q_m3s
+    # Exclude deep enclosed lakes/calderas (`h_spill - H_arr > 8.5 m`) while keeping canyon channel plugs continuous!
+    active = (q_m3s >= min_river_q_m3s) & ((h_spill - H_arr) <= 8.5)
     if int(active.sum()) < 4:
         return None
 
@@ -323,6 +357,7 @@ def _extract_and_meander_river_curves(
 
     visited = np.zeros(ny * nx, dtype=bool)
     all_ry, all_cx, all_q, all_z, all_inc, all_s, all_tx, all_ty, all_kap = [], [], [], [], [], [], [], [], []
+    plunge_pools: list[tuple[float, float, float, float]] = []  # (ry_px, cx_px, q_m3s, w_ch_m)
 
     # True lateral floodplain flatness check (`~45 m` box relief `< 2.8 m`):
     # Confined V-valleys & bedrock canyons keep their natural thalweg; broad flat floodplains meander freely!
@@ -426,6 +461,27 @@ def _extract_and_meander_river_curves(
         all_ry.append(ry_d); all_cx.append(cx_d); all_q.append(q_d); all_z.append(z_d); all_inc.append(inc_d)
         all_s.append(s_d); all_tx.append(tx_d); all_ty.append(ty_d); all_kap.append(kappa_d)
 
+        # Detect bedrock waterfall / cascade knickpoint toes along this branch (`dz >= 3.2 m` over `~22 m` reach)
+        # for circular hydraulic jet plunge-pool excavation (Whipple et al. 2000; Scheingross & Lamb 2017)!
+        step_k = max(3, int(round((22.0 / dx) / 0.45)))
+        min_sep_k = max(6, int(round((48.0 / dx) / 0.45)))
+        last_pool_k = -min_sep_k * 2
+        if len(z_d) > step_k + 4:
+            hc_d = np.interp(u_q, cum_px, hc)
+            for kk in range(2, len(z_d) - step_k - 2):
+                if kk - last_pool_k < min_sep_k:
+                    continue
+                dz_drop = float(z_d[kk] - z_d[kk + step_k])
+                if dz_drop >= 3.2 and float(q_d[kk + step_k]) >= max(min_river_q_m3s, 0.75) and float(np.max(s_d[kk:kk + step_k])) >= 0.22:
+                    # Walk slightly downstream to the exact cascade toe where local bed slope relaxes
+                    k_toe = kk + step_k
+                    while k_toe + 3 < len(z_d) and (z_d[k_toe] - z_d[k_toe + 3]) > 0.28 * (1.35 * dx):
+                        k_toe += 1
+                    qt = float(q_d[k_toe])
+                    wt = max(2.8 * (max(qt, 0.05) ** 0.48) * (1.20 - 0.45 * float(hc_d[k_toe])), 2.0 * dx)
+                    plunge_pools.append((float(ry_d[k_toe]), float(cx_d[k_toe]), qt, wt))
+                    last_pool_k = k_toe
+
     if not all_ry:
         return None
     return (
@@ -438,6 +494,7 @@ def _extract_and_meander_river_curves(
         np.concatenate(all_tx),
         np.concatenate(all_ty),
         np.concatenate(all_kap),
+        plunge_pools,
     )
 
 
@@ -501,7 +558,7 @@ def solve_coupled_hydrology(
         ring[m_in, m_in:-m_in] = True; ring[-m_in - 1, m_in:-m_in] = True
         ring[m_in:-m_in, m_in] = True; ring[m_in:-m_in, -m_in - 1] = True
         par_1d_in = parent.ravel()
-        cand_rc = np.argwhere(ring & (a_eff >= 2.0) & (a_eff >= 0.98 * a_max_loc) & (sea_m == 0))
+        cand_rc = np.argwhere(ring & (a_eff >= 6.0) & (a_eff >= 0.98 * a_max_loc) & (sea_m == 0))
         used_inflows: list[tuple[int, int]] = []
         min_run = min(22, max(4, min(ny, nx) // 8))
         for r0_i, c0_i in cand_rc:
@@ -577,13 +634,14 @@ def solve_coupled_hydrology(
         H_arr, h_spill, q_m3s, hard_grid, parent, order_lh, dx, min_river_q_m3s,
     )
     curves = _extract_and_meander_river_curves(
-        H_arr, h_thal_raw, q_m3s, slope_h, hard_grid, parent, dx, float(x0_m), float(z0_m), min_river_q_m3s,
+        H_arr, h_spill, h_thal_raw, q_m3s, slope_h, hard_grid, parent, dx, float(x0_m), float(z0_m), min_river_q_m3s,
     )
 
     point_bar_dep = np.zeros((ny, nx), dtype=np.float64)
+    plunge_scour = np.zeros((ny, nx), dtype=np.float64)
     curve_fields = None
     if curves is not None:
-        ry_c, cx_c, q_c, z_c, inc_c, s_c, tx_c, ty_c, kap_c = curves
+        ry_c, cx_c, q_c, z_c, inc_c, s_c, tx_c, ty_c, kap_c, plunge_pools = curves
         tree = cKDTree(np.column_stack([ry_c, cx_c]))
         gy_idx, gx_idx = np.mgrid[0:ny, 0:nx]
         dist_px_1d, idx_1d = tree.query(np.column_stack([gy_idx.ravel(), gx_idx.ravel()]), workers=1)
@@ -601,13 +659,16 @@ def solve_coupled_hydrology(
 
         w_ch = np.maximum(2.8 * np.power(np.maximum(q_near, 0.05), 0.48) * (1.20 - 0.45 * hard_grid), 2.0 * dx)
         half_w = 0.5 * w_ch
-        u_signed = lat_m / np.maximum(half_w, 0.5 * dx)
-        u_abs = np.abs(u_signed)
+        hw_safe = np.maximum(half_w, 0.5 * dx)
+        u_signed = lat_m / hw_safe
+        # Cap `u_abs` by true Euclidean `dist_m / half_w` so branch endpoints round off cleanly instead of projecting infinite tangent rays!
+        u_end_cap = dist_m / hw_safe
+        u_abs = np.maximum(np.abs(u_signed), u_end_cap)
 
         bend_asym = np.tanh(3.8 * kap_near * w_ch)
         u_thal = -0.34 * bend_asym
         span_side = np.where(u_signed >= u_thal, np.maximum(1.0 - u_thal, 0.35), np.maximum(1.0 + u_thal, 0.35))
-        u_rel = np.abs(u_signed - u_thal) / span_side
+        u_rel = np.maximum(np.abs(u_signed - u_thal) / span_side, u_end_cap)
         core_u = np.minimum(0.45, np.maximum(0.28, 0.85 * dx / np.maximum(half_w, dx)))
         u_wall = np.clip((u_rel - core_u) / np.maximum(1.0 - core_u, 0.25), 0.0, 1.0)
         exp_bank = np.where((u_signed * bend_asym) < 0.0, 2.2, 1.15)
@@ -616,6 +677,13 @@ def solve_coupled_hydrology(
         if carve_channels:
             raw_cut = np.maximum(0.0, H_arr - z_thal_near)
             erosion_m = np.minimum(raw_cut, inc_near + 3.6) * prof * (sea_m == 0)
+            for py_p, px_p, q_p, w_p in plunge_pools:
+                r_pool = float(np.clip(1.15 * w_p, max(6.5, 2.2 * dx), 26.0))
+                d_scour = float(np.clip(1.25 * (q_p ** 0.33), 1.1, 5.2))
+                d2_p = ((gx_idx - px_p) * dx) ** 2 + ((gy_idx - py_p) * dx) ** 2
+                bowl = np.power(np.clip(1.0 - d2_p / (r_pool * r_pool), 0.0, 1.0), 1.45)
+                plunge_scour = np.maximum(plunge_scour, d_scour * bowl * (sea_m == 0))
+            erosion_m = erosion_m + plunge_scour
         else:
             erosion_m = np.zeros((ny, nx), dtype=np.float64)
 
@@ -639,7 +707,7 @@ def solve_coupled_hydrology(
         sl_up = ndimage.maximum_filter(sl_smooth, size=max(3, int(round(36.0 / dx))), mode="nearest")
         slope_drop = np.clip((sl_up - sl_smooth - 0.12) / 0.28, 0.0, 1.0) * (1.0 - np.clip((sl_smooth - 0.14) / 0.12, 0.0, 1.0))
         q_fan = ndimage.gaussian_filter(np.sqrt(np.maximum(q_m3s, 0.0)), sigma=max(1.2, 18.0 / dx), mode="nearest")
-        in_wet_core = (curve_fields[6] < 0.92) if curve_fields is not None else (q_m3s >= min_river_q_m3s)
+        in_wet_core = ((curve_fields[6] < 0.92) | (plunge_scour > 0.05)) if curve_fields is not None else (q_m3s >= min_river_q_m3s)
         dep_raw = 0.55 * np.tanh(q_fan / 1.4) * slope_drop * (~in_wet_core) * (sea_m == 0)
         deposition_m = (ndimage.gaussian_filter(dep_raw, sigma=max(1.0, 9.0 / dx), mode="nearest") + point_bar_dep) * (~in_wet_core)
     else:
@@ -656,7 +724,7 @@ def solve_coupled_hydrology(
         d_center = np.clip(np.power((q_near * n_manning) / (w_ch * np.sqrt(s_near)), 0.60), 0.22, 8.5)
         z_ws_raw = z_thal_near + d_center
         z_ws_thal = ndimage.gaussian_filter(z_ws_raw, sigma=max(2.0, 16.0 / dx), mode="nearest")
-        in_corridor = (u_abs <= 1.28) & (sea_m == 0)
+        in_corridor = ((u_abs <= 1.28) | (plunge_scour > 0.06)) & (sea_m == 0)
         d_river = np.where(in_corridor, np.maximum(0.0, z_ws_thal - h_eroded), 0.0)
         vel = np.where(d_river > 0.02, (1.0 / n_manning) * np.power(d_river, 2.0 / 3.0) * np.sqrt(s_near), 0.0)
     else:
@@ -889,6 +957,9 @@ def _selftest() -> None:
     assert sol.sink_captured_m3s > 1.0, "Karst ponor swallow-hole capture failed!"
     assert sol.spring_added_m3s >= 6.5, "Karst spring resurgence injection failed!"
     assert float(sol.erosion_m[136:144, 125:132].max()) > 2.2, "Artificial channel dam was not breached/carved!"
+    assert float(sol.water_depth_m[92:104, 124:133].max()) > 3.0, "Waterfall knickpoint plunge-pool excavation failed!"
+    sol_crop = sol.crop(16)
+    assert sol_crop.h_eroded.shape == (224, 224) and abs(sol_crop.x0_m - 120.0) < 1e-5
     thalweg_min_row = np.min(sol.h_eroded[125:148, 125:132], axis=1)
     assert bool(np.all(np.diff(thalweg_min_row) < 1e-3)), f"River thalweg still has reverse-slope dam: {np.diff(thalweg_min_row).max()}"
 
