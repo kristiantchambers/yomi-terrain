@@ -1308,13 +1308,6 @@ def _solve_slickrock_and_karst_jit(
                         flute_rib = min(0.11, 0.065 * dx_m) * math.sin(fl_phase)
                         bed_part = -min(0.08, 0.05 * dx_m) * _smoothstep_scalar(math.sin(2.0 * math.pi * h_mid[r, j] / 6.8), 0.65, 0.96)
                         delta += wk * w_face_k * (flute_rib + bed_part)
-                if upland > 1e-3:
-                    k_sp = 24.0
-                    k_hw = max(1.4 * dx_m, 3.6)
-                    grike = _entrada_parallel_fins(wx - 1700.0, wz + 3100.0, k_sp, k_hw, 0.22, seed + 853)
-                    w_crown = upland * (1.0 - _smoothstep_scalar(sm, 0.42, 0.68))
-                    k_depth = 2.10 if dx_m >= 5.0 else (0.30 if dx_m >= 1.2 else 0.14)
-                    delta -= wk * w_crown * w_rescue * min(max(0.55 * prom_wash, 0.35 * k_depth), k_depth) * grike
 
             # (C) Incised Ephemeral Sandy Washes ONLY in genuine macro drainage thalwegs (`h_broad - h_mid > 0` & `concav_ct > 0`)
             qv = float(q_cur[r, j])
@@ -1576,13 +1569,18 @@ class BiomePhysicsEngine:
         w_tower_tot = wk_a if w_humid_pillars is None else np.clip(wk_a + w_humid_pillars, 0.0, 1.0)
         if dx_m >= 5.0 and m240 is not None and float(w_tower_tot.max()) > 0.025:
             _rg, _rrg, _sldg, lo240_g, hi240_g = m240
-            tspan = np.maximum(hi240_g - lo240_g, 40.0)
-            w_t_amp = _smoothstep_np(hi240_g - lo240_g, 65.0, 145.0) * w_tower_tot
+            tspan = np.maximum(hi240_g - lo240_g, 28.0)
+            # Marine/coastal archipelago karst (`lo240_g <= 3.0 m`, e.g. Ha Long Bay) forms sheer wave-undercut
+            # limestone sea-stacks even on 28-85 m islets (`smoothstep(24, 72)` vs inland `65..145`)!
+            w_marine_k = (1.0 - _smoothstep_np(lo240_g, 1.5, 6.0)) * wk_a
+            w_inland_t = _smoothstep_np(hi240_g - lo240_g, 65.0, 145.0) * w_tower_tot
+            w_coastal_t = _smoothstep_np(hi240_g - lo240_g, 24.0, 72.0) * w_marine_k
+            w_t_amp = np.maximum(w_inland_t, w_coastal_t)
             if float(w_t_amp.max()) > 1e-3:
                 u_m = (h64 - lo240_g) / tspan
                 t_m = np.clip((u_m - 0.04) / 0.88, 0.0, 1.0)
                 s_pi = np.sin(np.pi * t_m)
-                du_macro = -0.21 * np.sin(2.0 * np.pi * t_m) * (s_pi * s_pi)
+                du_macro = -0.22 * np.sin(2.0 * np.pi * t_m) * (s_pi * s_pi)
                 h64 = h64 + w_t_amp * tspan * du_macro
             if w_humid_pillars is not None:
                 # Conjugate vertical tectonic joint corridors (`~54 m` spacing) separating Zhangjiajie quartz-sandstone pillars!
