@@ -525,10 +525,13 @@ class UnifiedWorld:
             rk_v = float(ws.geo_cells[0, ic_z, ic_x])
             if np.isfinite(rk_v) and 0 <= int(round(rk_v)) < len(ws.rocks):
                 hardness_val = ROCK_HARDNESS.get(ws.rocks[int(round(rk_v))], 0.65)
-            # Sea level active only where non-land ocean cells exist inside box
+            # Sea level active where non-land ocean cells exist OR coastal bays/archipelagos sit right at `ws.sea_level` (`abs(s240 - sl) < 0.25`, protecting -73m Death Valley!)
             sm240 = ws.sea_mask_240(gx0, gz0, gx1 - gx0, gz1 - gz0, s240_sub)
-            if float(sm240.max()) > 0.1:
-                sea_lvl = float(ws.sea_level[ic_z, ic_x])
+            sl_cell = float(ws.sea_level[ic_z, ic_x])
+            is_sea_px = ws.is_sea_grid(ox, oz, dx, W, H, h_terr)
+            coastal_bay = (float((np.abs(s240_sub - sl_cell) < 0.25).mean()) >= 0.05) and (float(s240_sub.min()) >= sl_cell - 1.5)
+            if int(ws.soft_dem_u8[ic_z, ic_x]) == 0 and (float(sm240.max()) > 0.05 or bool(is_sea_px.any()) or coastal_bay):
+                sea_lvl = sl_cell
             lake_mz = ws.lake_level_grid(ox, oz, dx, W, H)
             if dx <= 30.0:
                 strata = ws.sample_strata_beds(dx, h_terr, ox, oz, bed_dz=15.0)
@@ -540,6 +543,30 @@ class UnifiedWorld:
                 hardness_val = float(np.clip(w9.sample_field_world_m("hardness_960", cx, cz, 0.65), 0.20, 0.95))
             if float(h_terr.min()) <= 0.25:
                 sea_lvl = 0.0
+            # Automatically project planetary Stage-1 trunk river polylines (`self.rivers_world_m`) into `area_up`!
+            if self.rivers_world_m:
+                area_up = np.zeros((H, W), dtype=np.float64)
+                pad_r = 260.0
+                for rv in self.rivers_world_m:
+                    pts = np.asarray(rv.get("points_world_m", []), dtype=np.float64)
+                    if len(pts) < 2:
+                        continue
+                    in_b = (
+                        (pts[:, 0] >= ox - pad_r) & (pts[:, 0] <= ox + W * dx + pad_r)
+                        & (pts[:, 1] >= oz - pad_r) & (pts[:, 1] <= oz + H * dx + pad_r)
+                    )
+                    if not in_b.any():
+                        continue
+                    n_tot = max(len(pts) - 1, 1)
+                    for idx_p in np.nonzero(in_b)[0]:
+                        frac_d = float(idx_p) / float(n_tot)
+                        a_est_m2 = (120.0 + 1850.0 * (frac_d ** 1.15)) * 1e6
+                        ci_p = int(np.clip((pts[idx_p, 0] - ox) / dx, 0, W - 1))
+                        ri_p = int(np.clip((pts[idx_p, 1] - oz) / dx, 0, H - 1))
+                        r_rad = max(2, int(round(36.0 / dx)))
+                        r_lo, r_hi = max(0, ri_p - r_rad), min(H, ri_p + r_rad + 1)
+                        c_lo, c_hi = max(0, ci_p - r_rad), min(W, ci_p + r_rad + 1)
+                        area_up[r_lo:r_hi, c_lo:c_hi] = np.maximum(area_up[r_lo:r_hi, c_lo:c_hi], a_est_m2)
 
         # Auto-match overlapping VolumetricAttachment if none explicitly passed
         att = attachment
@@ -644,7 +671,8 @@ class UnifiedWorld:
                 gx0, gz0 = int(math.floor(cx_m / 240.0)) - 8, int(math.floor(cy_m / 240.0)) - 8
                 s240_c = ws.sample_240(gx0, gz0, 16, 16)
                 sm_c = ws.sea_mask_240(gx0, gz0, 16, 16, s240_c)
-                has_coast = (float(sm_c.max()) > 0.1) and (h_max > sea_lvl + 8.0) and (fam != "sand_sea")
+                coastal_bay_c = (float((np.abs(s240_c - sea_lvl) < 0.25).mean()) >= 0.05) and (float(s240_c.min()) >= sea_lvl - 1.5)
+                has_coast = (float(sm_c.max()) > 0.05 or coastal_bay_c) and (h_max > sea_lvl + 8.0) and (fam != "sand_sea")
 
         if fam in _SANDSTONE_FAMILIES:
             return (ROCK_SANDSTONE, ROCK_SANDSTONE if has_coast else -1, sea_lvl if has_coast else float("nan"), True)
@@ -705,9 +733,9 @@ class UnifiedWorld:
                     min_slope_deg=min_sl,
                     min_drop_m=min_dr,
                     max_alcoves=int(max_alcoves),
-                    depth_range=(24.0, 30.0),
-                    width_range=(54.0, 66.0),
-                    height_range=(23.0, 29.0),
+                    depth_range=(22.0, 29.0),
+                    width_range=(68.0, 96.0),
+                    height_range=(17.0, 24.0),
                     seed=alc_seed,
                 )
                 if alcoves:
@@ -821,6 +849,309 @@ class UnifiedWorld:
         )
         self._attachments.append(att)
         return att
+
+    def build_unified_landscape(
+        self,
+        cx_m: float,
+        cy_m: float,
+        span_m: float = 1140.0,
+        dx_m: float = 1.875,
+        vol_span_m: float = 330.0,
+        vol_step_m: float = 0.95,
+        ensure_valley_river_q: float = 0.0,
+        out_dir: Path | str | None = None,
+        local_origin: bool = True,
+        seed: int = 505,
+    ) -> dict:
+        """One-call unified landscape builder across ANY biome on `world-r77-real`, `EarthGeoTIFFSource`, or `yomi_prime`:
+          1) Streams seamless `dx_m` (`1.875 m` / `0.47 m`) terrain (`ANE + SedimentaryStrataEngine + BiomePhysicsEngine`).
+          2) Grows deterministic C++17 `CaveTile` caves, stoping halls, sea-caves, lava tubes, sinks & springs.
+          3) Solves coupled surface↔subsurface hydrology with Leopold-Wolman meandering, point-bars, cut-banks,
+             canyon dam breaching, alluvial fans, lakes & ocean, exporting a sub-pixel smooth 3D water mesh (`.ply`/`.glb`).
+          4) Automatically selects the most dramatic cliff/tower/island wall facing the river/coast and extracts a
+             C^2 facet-free watertight 3D Dual-Contoured volumetric chunk (`.glb`/`.ply`) with horizontal bedding alcoves,
+             cantilevered overhangs, basal karst/coastal notches, daylight-pierced stone arches & cave mouths!
+        """
+        from stage_f.hydrology import _priority_flood_spill_and_parent_jit
+
+        dx = float(dx_m)
+        N = max(64, int(round(float(span_m) / dx)))
+        actual_span = N * dx
+        x0_w = math.floor((float(cx_m) - 0.5 * actual_span) / dx) * dx
+        z0_w = math.floor((float(cy_m) - 0.5 * actual_span) / dx) * dx
+        off_x = x0_w if local_origin else 0.0
+        off_z = z0_w if local_origin else 0.0
+
+        fam = self.family_at(cx_m, cy_m)
+        H_surf = self.query_height(dx, x0_w, z0_w, N, N).astype(np.float64)
+
+        # Grow local-aligned C++17 CaveTile at 7.5 m over surrounding 1.92 km window
+        n_c, marg_c, dx_c = 256, 64, 7.5
+        side_c = n_c + 2 * marg_c
+        qx_c_w = math.floor((x0_w + 0.5 * actual_span - 0.5 * n_c * dx_c - marg_c * dx_c) / dx_c) * dx_c
+        qz_c_w = math.floor((z0_w + 0.5 * actual_span - 0.5 * n_c * dx_c - marg_c * dx_c) / dx_c) * dx_c
+        tx0_loc = (qx_c_w + marg_c * dx_c) - off_x
+        tz0_loc = (qz_c_w + marg_c * dx_c) - off_z
+
+        H_75 = self.query_height(dx_c, qx_c_w, qz_c_w, side_c, side_c).astype(np.float64)
+        H_75_core = H_75[marg_c:marg_c + n_c, marg_c:marg_c + n_c]
+        rock_id, coast_rock_id, sea_lvl, want_alc = self._biome_rock_config(
+            fam, float(H_75_core.min()), float(H_75_core.max()), cx_m=cx_m, cy_m=cy_m,
+        )
+        has_ocean = math.isfinite(sea_lvl) and (coast_rock_id >= 0)
+        z_shift = 0.0 if has_ocean else max(0.0, 120.0 - float(H_75.min()))
+
+        tx_id = int(math.floor((qx_c_w + marg_c * dx_c) / (n_c * dx_c)))
+        ty_id = int(math.floor((qz_c_w + marg_c * dx_c) / (n_c * dx_c)))
+        tile = CaveTile.grow_from_heightfield(
+            H_75 + z_shift, n=n_c, margin=marg_c, dx=dx_c,
+            x0=tx0_loc, z0=tz0_loc, tx=tx_id, ty=ty_id,
+            rock=rock_id, coast_rock=coast_rock_id, sea=(sea_lvl + z_shift if has_ocean else float("nan")),
+        )
+        segs_f = tile.segments(world_frame=True).copy()
+        if len(segs_f):
+            segs_f[:, 2] -= z_shift; segs_f[:, 5] -= z_shift
+        sinks_f = tile.sinks(world_frame=True).copy()
+        if len(sinks_f):
+            sinks_f[:, 1] -= z_shift
+        springs_f = tile.springs(world_frame=True).copy()
+        if len(springs_f):
+            springs_f[:, 1] -= z_shift
+
+        # Map CaveTile sinks/springs back to world coordinates for coupled `query_hydrology`
+        sinks_w = sinks_f.copy()
+        if len(sinks_w):
+            sinks_w[:, 0] += off_x; sinks_w[:, 2] += off_z
+        springs_w = springs_f.copy()
+        if len(springs_w):
+            springs_w[:, 0] += off_x; springs_w[:, 2] += off_z
+
+        # Solve coupled hydrology via `self.query_hydrology` (inheriting planetary trunk rivers, precip, strata & sea_level!)
+        sol = self.query_hydrology(dx, x0_w, z0_w, N, N, attachment=None, min_river_q_m3s=0.75)
+        c_a, c_b = N // 4, (3 * N) // 4
+        cen_wet_frac = float((sol.water_depth_m[c_a:c_b, c_a:c_b] > 0.20).mean())
+        need_extra_sp = (ensure_valley_river_q > 0.0) and (not has_ocean) and (cen_wet_frac < 0.004)
+        if len(sinks_w) > 0 or len(springs_w) > 0 or need_extra_sp:
+            if need_extra_sp:
+                _, par_v, ord_v = _priority_flood_spill_and_parent_jit(H_surf, np.zeros((N, N), dtype=np.uint8))
+                z_val_lo = float(np.percentile(H_surf[c_a:c_b, c_a:c_b], 18))
+                gy_h, gx_h = np.gradient(ndimage.gaussian_filter(H_surf, sigma=4.0, mode="nearest"), dx)
+                sl_h = np.hypot(gx_h, gy_h)
+                hits = np.zeros(N * N, dtype=np.uint8)
+                for rr in range(c_a, c_b):
+                    for cc in range(c_a, c_b):
+                        if H_surf[rr, cc] <= z_val_lo + 10.0:
+                            hits[rr * N + cc] = 1
+                ust = np.zeros(N * N, dtype=np.int32)
+                for idx_o in range(len(ord_v)):
+                    kk = int(ord_v[idx_o])
+                    pp = int(par_v[kk])
+                    if pp >= 0 and hits[pp]:
+                        hits[kk] = 1
+                        ust[kk] = ust[pp] + 1
+                # Strictly restrict headwater entry to genuine gentle valley floors (`H <= z_val_lo + 32 m` & `slope < 0.25`) — NEVER atop 300 m cliff rims!
+                low_valley_ok = (hits.reshape(N, N) > 0) & (H_surf <= z_val_lo + 32.0) & (sl_h < 0.26)
+                if not low_valley_ok.any():
+                    low_valley_ok = (hits.reshape(N, N) > 0) & (H_surf <= z_val_lo + 65.0)
+                cand_v = np.where(low_valley_ok, ust.reshape(N, N).astype(np.float64), -1e18)
+                cand_v[:6, :] = -1e18; cand_v[-6:, :] = -1e18; cand_v[:, :6] = -1e18; cand_v[:, -6:] = -1e18
+                rv_i, cv_i = divmod(int(np.argmax(cand_v)), N)
+                extra_sp = np.array([[x0_w + (cv_i + 0.5) * dx, float(H_surf[rv_i, cv_i]), z0_w + (rv_i + 0.5) * dx, 1.0, float(ensure_valley_river_q)]])
+                springs_w = np.vstack([springs_w, extra_sp]) if len(springs_w) else extra_sp
+
+            # Preserve planetary `area_up` via a lightweight proxy attachment passed into `self.query_hydrology`!
+            class _HydroAttProxy:
+                pass
+            proxy = _HydroAttProxy()
+            proxy.sinks_world = (sinks_w if fam in _KARST_FAMILIES else None)
+            proxy.springs_world = (springs_w if len(springs_w) else None)
+            sol = self.query_hydrology(dx, x0_w, z0_w, N, N, attachment=proxy, min_river_q_m3s=0.75)
+
+        H_er = sol.h_eroded.astype(np.float64)
+        gy, gx = np.gradient(H_er, dx)
+        sl_deg = np.degrees(np.arctan(np.hypot(gx, gy)))
+        wet = sol.water_depth_m > 0.16
+        dist_wet = ndimage.distance_transform_edt(~wet) * dx if wet.any() else np.full_like(H_er, 50.0)
+        lo_w = ndimage.minimum_filter(H_er, size=int(round(90.0 / dx)) | 1)
+        hi_w = ndimage.maximum_filter(H_er, size=int(round(120.0 / dx)) | 1)
+        drop = hi_w - lo_w
+
+        pad_px = max(12, int(round(0.55 * vol_span_m / dx)))
+        sc_wall = np.where((dist_wet >= 8.0) & (dist_wet <= 165.0) & (drop >= 32.0), sl_deg * drop / (1.0 + 0.01 * dist_wet), -1.0)
+        sc_wall[:pad_px, :] = -1.0; sc_wall[-pad_px:, :] = -1.0; sc_wall[:, :pad_px] = -1.0; sc_wall[:, -pad_px:] = -1.0
+        if float(sc_wall.max()) <= 0.0:
+            sc_wall = sl_deg * np.maximum(drop, 10.0)
+            sc_wall[:pad_px, :] = -1.0; sc_wall[-pad_px:, :] = -1.0; sc_wall[:, :pad_px] = -1.0; sc_wall[:, -pad_px:] = -1.0
+
+        r0, c0 = divmod(int(np.argmax(sc_wall)), N)
+        cx_f = (x0_w - off_x) + (c0 + 0.5) * dx
+        cz_f = (z0_w - off_z) + (r0 + 0.5) * dx
+        gn = max(math.hypot(float(gx[r0, c0]), float(gy[r0, c0])), 1e-6)
+        in_x, in_z = float(gx[r0, c0]) / gn, float(gy[r0, c0]) / gn
+        tan_x, tan_z = -in_z, in_x
+
+        half_v = 0.5 * float(vol_span_m)
+        base_x = x0_w - off_x
+        base_z = z0_w - off_z
+        hx0 = max(base_x + 30.0, cx_f - half_v)
+        hx1 = min(base_x + actual_span - 30.0, cx_f + half_v)
+        hz0 = max(base_z + 30.0, cz_f - half_v)
+        hz1 = min(base_z + actual_span - 30.0, cz_f + half_v)
+
+        # Place wide horizontal bedding-plane alcoves strictly on genuine >= 44 deg cliff bands inside `[hx0..hx1, hz0..hz1]`
+        alcoves_f: list[CliffAlcove] = []
+        if want_alc and (not has_ocean):
+            for lat_t, w_m, d_m, h_m, sd_a in [(-18.0, 82.0, 24.0, 19.0, seed), (56.0, 64.0, 19.0, 15.5, seed + 102)]:
+                best_a = None
+                for du in np.linspace(-42.0, 42.0, 15):
+                    for dw in np.linspace(lat_t - 24.0, lat_t + 24.0, 11):
+                        px = cx_f + in_x * du + tan_x * dw
+                        pz = cz_f + in_z * du + tan_z * dw
+                        ci = int(np.clip((px - base_x) / dx, 6, N - 7))
+                        ri = int(np.clip((pz - base_z) / dx, 6, N - 7))
+                        sl_v = float(sl_deg[ri, ci])
+                        if sl_v < 44.0:
+                            continue
+                        gni = max(math.hypot(float(gx[ri, ci]), float(gy[ri, ci])), 1e-6)
+                        nxi, nzi = float(gx[ri, ci]) / gni, float(gy[ri, ci]) / gni
+                        if nxi * in_x + nzi * in_z < 0.55:
+                            continue
+                        zh = float(H_er[ri, ci])
+                        cu = int(np.clip((px + nxi * 26.0 - base_x) / dx, 2, N - 3))
+                        ru = int(np.clip((pz + nzi * 26.0 - base_z) / dx, 2, N - 3))
+                        cd = int(np.clip((px - nxi * 24.0 - base_x) / dx, 2, N - 3))
+                        rd = int(np.clip((pz - nzi * 24.0 - base_z) / dx, 2, N - 3))
+                        if float(H_er[ru, cu]) - zh >= 14.0 and zh - float(H_er[rd, cd]) >= 8.0:
+                            sc_a = sl_v + 0.45 * min(float(H_er[ru, cu]) - zh, 45.0)
+                            if best_a is None or sc_a > best_a[0]:
+                                best_a = (sc_a, px, zh - 0.35 * h_m, pz, nxi, nzi)
+                if best_a is not None:
+                    _, ax, ay, az, aix, aiz = best_a
+                    alcoves_f.append(CliffAlcove(center_world=(ax, ay + z_shift, az), inward_xz=(aix, aiz), width_m=w_m, depth_m=d_m, height_m=h_m, seed=sd_a))
+
+        # Detect narrow ridge-fin / coastal-headland spot inside `[hx0..hx1, hz0..hz1]` where a `NaturalArch` pierces cleanly through to open air!
+        arches_f: list[NaturalArch] = []
+        h_sm = ndimage.gaussian_filter(H_er, sigma=14.0 / dx, mode="nearest")
+        prom = H_er - h_sm
+        best_ar = None
+        c_lo_a, c_hi_a = int((hx0 - base_x + 36.0) / dx), int((hx1 - base_x - 36.0) / dx)
+        r_lo_a, r_hi_a = int((hz0 - base_z + 36.0) / dx), int((hz1 - base_z - 36.0) / dx)
+        for ri in range(max(4, r_lo_a), min(N - 4, r_hi_a), 3):
+            for ci in range(max(4, c_lo_a), min(N - 4, c_hi_a), 3):
+                if float(prom[ri, ci]) < 6.0:
+                    continue
+                px, pz = base_x + (ci + 0.5) * dx, base_z + (ri + 0.5) * dx
+                zt = float(H_er[ri, ci])
+                for az_try in (0, 36, 72, 108, 144):
+                    ar_r = math.radians(az_try)
+                    ux_a, uz_a = math.cos(ar_r), math.sin(ar_r)
+                    cf = int(np.clip((px - ux_a * 34.0 - base_x) / dx, 2, N - 3))
+                    rf = int(np.clip((pz - uz_a * 34.0 - base_z) / dx, 2, N - 3))
+                    cb = int(np.clip((px + ux_a * 34.0 - base_x) / dx, 2, N - 3))
+                    rb = int(np.clip((pz + uz_a * 34.0 - base_z) / dx, 2, N - 3))
+                    z_base_a = max(float(H_er[rf, cf]), float(H_er[rb, cb]), sea_lvl - 0.5 if has_ocean else -1e9)
+                    if zt - z_base_a >= 14.0:
+                        sc_ar = (zt - z_base_a) + 0.6 * float(prom[ri, ci])
+                        if best_ar is None or sc_ar > best_ar[0]:
+                            best_ar = (sc_ar, px, z_base_a + 1.2, pz, zt, ux_a, uz_a)
+        if best_ar is not None:
+            _, ax, ay_b, az, zt, ux_a, uz_a = best_ar
+            arches_f.append(
+                NaturalArch(
+                    center_world=(ax, ay_b + z_shift, az),
+                    through_xz=(ux_a, uz_a),
+                    span_m=22.0,
+                    height_m=min(19.0, max(10.5, 0.54 * (zt - ay_b))),
+                    through_len_m=84.0,
+                    style=("karst" if fam in _KARST_FAMILIES else "sandstone"),
+                    seed=seed + 306,
+                )
+            )
+
+        fam_l = str(fam).strip().lower()
+        if has_ocean:
+            ovh_f = CliffOverhangSpec(style="coastal_notch", max_recess_m=5.6, min_slope_deg=32.0, min_drop_m=12.0, sea_level=float(sea_lvl + z_shift), seed=seed + 17)
+            outcrop_m = 1.1
+        elif fam_l in _KARST_FAMILIES:
+            ovh_f = CliffOverhangSpec(style="karst_tower", max_recess_m=5.8, min_slope_deg=36.0, min_drop_m=18.0, bed_spacing_m=16.0, seed=seed + 17)
+            outcrop_m = 1.3
+        elif fam_l in _VOLCANIC_FAMILIES:
+            ovh_f = CliffOverhangSpec(style="columnar_basalt", max_recess_m=4.2, min_slope_deg=38.0, min_drop_m=18.0, bed_spacing_m=22.0, seed=seed + 19)
+            outcrop_m = 0.85
+        else:
+            ovh_f = CliffOverhangSpec(style="sedimentary", max_recess_m=6.2, min_slope_deg=38.0, min_drop_m=20.0, bed_spacing_m=17.0, seed=seed + 13)
+            outcrop_m = 1.5
+
+        i_z0, i_z1 = int((hz0 - base_z) / dx), int((hz1 - base_z) / dx) + 1
+        i_x0, i_x1 = int((hx0 - base_x) / dx), int((hx1 - base_x) / dx) + 1
+        sub_h = H_er[max(0, i_z0):min(N, i_z1), max(0, i_x0):min(N, i_x1)]
+        box_vol = (hx0, float(sub_h.min()) - 10.0 + z_shift, hz0, hx1, float(sub_h.max()) + 12.0 + z_shift, hz1)
+
+        vol_ply = Path(out_dir) / "volumetric_cliff.ply" if out_dir is not None else None
+        vol_glb = Path(out_dir) / "volumetric_cliff.glb" if out_dir is not None else None
+        water_ply = Path(out_dir) / "water_surface.ply" if out_dir is not None else None
+        water_glb = Path(out_dir) / "water_surface.glb" if out_dir is not None else None
+        terr_npz = Path(out_dir) / "terrain_eroded.npz" if out_dir is not None else None
+        if out_dir is not None:
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(terr_npz, H=H_er.astype(np.float32))
+
+        m_vol = tile.extract_mesh(
+            box_vol,
+            step_m=float(vol_step_m),
+            mode="carved",
+            alcoves=alcoves_f,
+            arches=arches_f,
+            overhang_spec=ovh_f,
+            carve_outcrop_m=outcrop_m,
+            fine_heightfield=(H_er + z_shift, dx, base_x, base_z),
+            export_ply=vol_ply,
+            split_surface_ply=None,
+            export_glb=vol_glb,
+            taubin_iters=2,
+            surface_attrs=True,
+            watertight_export=(vol_glb is not None),
+        )
+        tile_stats = tile.stats
+        tile.close()
+
+        w_meta = {"vertices": 0, "faces": 0, "ply_path": None}
+        if water_ply is not None:
+            w_meta = export_water_surface_ply(sol, water_ply, min_depth_m=0.10, z_bias_m=0.12, offset_xy=(off_x, off_z), export_glb=water_glb)
+
+        return {
+            "family": fam,
+            "world_center_m": (float(cx_m), float(cy_m)),
+            "world_origin_m": (float(x0_w), float(z0_w)),
+            "local_offset_xy": (float(off_x), float(off_z)),
+            "z_shift": float(z_shift),
+            "dx_m": dx,
+            "span_m": actual_span,
+            "h_eroded": H_er.astype(np.float32),
+            "hydrology": sol,
+            "has_ocean": has_ocean,
+            "sea_level": (float(sea_lvl) if has_ocean else None),
+            "cliff_focus_local": (float(cx_f), float(cz_f), float(in_x), float(in_z)),
+            "volumetric_box_xz": (float(hx0), float(hz0), float(hx1), float(hz1)),
+            "hole_trim_xz": [float(hx0 + 3.5), float(hz0 + 3.5), float(hx1 - 3.5), float(hz1 - 3.5)],
+            "alcoves": alcoves_f,
+            "arches": arches_f,
+            "segments_local": segs_f,
+            "sinks_local": sinks_f,
+            "springs_local": springs_f,
+            "passages_km": round(float(tile_stats.passages_km), 2),
+            "sea_caves": int(tile_stats.sea_caves),
+            "volumetric_faces": int(m_vol["faces"]),
+            "glb_watertight": bool(m_vol["watertight"]),
+            "water_faces": int(w_meta["faces"]),
+            "paths": {
+                "terrain_npz": (str(terr_npz) if terr_npz else None),
+                "volumetric_ply": (str(vol_ply) if vol_ply else None),
+                "volumetric_glb": (str(vol_glb) if vol_glb else None),
+                "water_ply": (str(water_ply) if water_ply else None),
+                "water_glb": (str(water_glb) if water_glb else None),
+            },
+        }
 
 
 def build_yomi_prime_atlas(
