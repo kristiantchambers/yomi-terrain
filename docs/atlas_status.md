@@ -111,6 +111,17 @@ Single source of truth for this branch as of 4 Dec 2026. Obsolete milestones (`y
       - `atlas_timing.py order`: **`0.00000000 m`** discrepancy across all 4 tiers (`30 m`, `7.5 m`, `1.875 m`, `0.46875 m`).
       - `atlas_timing.py budgets`: World build `1.75 s`, whole `153.6 km` world at `240 m` `3.49 s`; warm `256×256` block median streaming latency `0.403 s` (`30 m`), `0.318 s` (`7.5 m`), `0.170 s` (`1.875 m`), `0.169 s` (`0.46875 m`).
 
+11. **Unified Beyond-Heightmaps World Engine — Coupled Surface-Subsurface Hydrology, Fluvial Erosion, 3D Volumetric Overhangs/Caves/Arches & Chinese `Fenglin` Tower Karst (`stage_f/hydrology.py`, `stage_f/unified_world.py`, `stage_f/biome_physics.py`, `stage_f/world_store240.py`, `volumetric/caves/engine.py`, `volumetric/caves/render_blender.py`, 4 Dec 2026):**
+    - **Chinese `Fenglin` / `Fengcong` Tower Karst (`stage_f/biome_physics.py`, `stage_f/world_store240.py`, `volumetric/caves/engine.py`):**
+      - Patched Guilin / Yangshuo Lijiang River cells in `WorldStore240Source` (`plains` -> `limestone / tower karst`) alongside canonical Guangxi Mingshi/Jingxi `Fenglin` karst (`22.5° N, 106.5° E`) and Chongqing Xiaozhai Tiankeng plateau karst (`30.8° N, 109.5° E`).
+      - Added strictly monotonic (`f'(t) >= 0.16 > 0`, `0.00000000 m` seam) `1.2 km` `240 m`-referenced basal lateral corrosion + calcite case-hardened tower wall steepening (`2.5×` mid-wall slope amplification -> `60°–74.4°` sheer limestone towers rising from flat corrosional floodplains, Fleurant et al. 2008 / Monroe 1976) plus `3–11 cm` walkable `rillenkarren` dissolution flutes (`Ford & Williams 2007`). Verified `21/21` `0.00000000 m` seam checks (`2.55–6.28 ms` warm median) and `6/6` Real 1 m USGS LiDAR Fixed-Point & Repair gates including `pr_karst` (`FixedPt RMSE = 0.201 m`, `Repair 0.348 -> 0.305 m`).
+      - Added `style="karst_tower"` 3D overhang carving in `volumetric/caves/engine.py` (basal water-table/swamp solution notches + limestone bedding solution recesses + stalactitic vertical ribs).
+    - **Coupled Multi-Scale Surface-Subsurface Hydrology & Fluvial Erosion (`stage_f/hydrology.py`):**
+      - Priority-Flood depression breaching (Barnes et al. 2014) + valley-floor-snapped `240 m` upstream catchment inheritance, bidirectional karst water exchange with C++17 `CaveTile` (`sinks_world` swallow-hole capture & `springs_world` resurgences), bedrock/strata-modulated channel incision + slope-break alluvial fan/bar aggradation, stationary Manning open-channel water depth, and smooth bank-tucked 3D `.ply`/`.glb` water-surface mesh export (`24.7 ms` per `256×256` tile).
+    - **Canonical Planet Integration & Background-Safe Rendering (`stage_f/unified_world.py`, `volumetric/caves/render_blender.py`):**
+      - Added `UnifiedWorld.from_world_store()` wrapping `world-r77-real`, `query_hydrology` / `query_hydrology_centered`, and coupled `include_water=True` watertight `.glb` + 3D water mesh chunk export.
+      - Updated `volumetric/caves/render_blender.py` to default background renders to `CPU` Cycles (`threads=6`, OIDN CPU denoising, `use_adaptive_sampling=True`, single-process multi-view batch rendering with orphan datablock purging) so macOS WindowServer and concurrent Godot GPU sessions are never starved on Metal.
+
 ## Next
 
 1. **Optional baked `.s60` file export for Pilgrim C++ runtime (`tdrt`):** Materialize the `2.15 GB` selective `60 m` DCT8+zlib layer alongside `skeleton240` when wiring into Pilgrim's standalone C++ runtime (`~/Code/Pilgrim` kept read-only here).
