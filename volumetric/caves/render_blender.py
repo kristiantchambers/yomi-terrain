@@ -33,24 +33,38 @@ def clear():
 def setup_render(job):
     s = bpy.context.scene
     s.render.engine = "CYCLES"
+    dev_mode = str(job.get("device", "CPU")).upper()
     prefs = bpy.context.preferences.addons["cycles"].preferences
-    try:
-        prefs.compute_device_type = "METAL"
-        prefs.get_devices()
-        for d in prefs.devices:
-            d.use = d.type == "METAL"
-        s.cycles.device = "GPU"
-    except Exception:
+    if dev_mode in ("GPU", "METAL"):
+        try:
+            prefs.compute_device_type = "METAL"
+            prefs.get_devices()
+            for d in prefs.devices:
+                d.use = d.type == "METAL"
+            s.cycles.device = "GPU"
+        except Exception:
+            s.cycles.device = "CPU"
+    else:
+        prefs.compute_device_type = "NONE"
         s.cycles.device = "CPU"
-    s.cycles.samples = int(job.get("samples", 64))
-    s.cycles.use_denoising = True
-    s.cycles.max_bounces = int(job.get("bounces", 6))
-    # Bound CPU threads & Metal GPU tile chunks so macOS WindowServer/Metal stays responsive and never hits GPU watchdog crashes!
+        if hasattr(s.cycles, "denoiser"):
+            try:
+                s.cycles.denoiser = "OPENIMAGEDENOISE"
+            except Exception:
+                pass
+    s.cycles.samples = int(job.get("samples", 32 if s.cycles.device == "CPU" else 64))
+    s.cycles.use_denoising = bool(job.get("use_denoising", True))
+    if hasattr(s.cycles, "use_adaptive_sampling"):
+        s.cycles.use_adaptive_sampling = bool(job.get("adaptive_sampling", True))
+        s.cycles.adaptive_threshold = float(job.get("adaptive_threshold", 0.05))
+    s.cycles.max_bounces = int(job.get("bounces", 5))
+    # Bound CPU threads & tile chunks so macOS WindowServer and Godot stay 100% responsive!
     s.render.threads_mode = "FIXED"
     s.render.threads = int(job.get("threads", 6))
     if hasattr(s.cycles, "use_auto_tile"):
         s.cycles.use_auto_tile = True
-        s.cycles.tile_size = int(job.get("tile_size", 512))
+        default_tile = 128 if s.cycles.device == "GPU" else 64
+        s.cycles.tile_size = int(job.get("tile_size", default_tile))
     s.render.resolution_x, s.render.resolution_y = job["resolution"]
     s.render.resolution_percentage = 100
     s.render.film_transparent = bool(job.get("transparent", False))
@@ -1343,6 +1357,9 @@ def import_ply(spec, mats):
             sub = o.modifiers.new("relief", "SUBSURF"); sub.subdivision_type = "CATMULL_CLARK"
             sub.use_adaptive_subdivision = True; sub.adaptive_space = "PIXEL"
             sub.adaptive_pixel_size = float(spec.get("pixel", 1.0))
+        elif int(spec.get("subdiv", 0)) > 0:
+            sub = o.modifiers.new("smooth_subdiv", "SUBSURF"); sub.subdivision_type = "CATMULL_CLARK"
+            sub.levels = int(spec["subdiv"]); sub.render_levels = int(spec["subdiv"])
         if spec.get("smooth", True):
             for p in o.data.polygons:
                 p.use_smooth = True
@@ -1528,9 +1545,19 @@ def haze(spec):
     o.visible_shadow = True
 
 
-def main():
-    job = json.load(open(sys.argv[sys.argv.index("--") + 1]))
+def _purge_orphans():
+    try:
+        bpy.ops.outliner.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
+    except Exception:
+        for block_group in (bpy.data.meshes, bpy.data.materials, bpy.data.images, bpy.data.objects, bpy.data.worlds, bpy.data.lights, bpy.data.cameras, bpy.data.node_groups):
+            for b in list(block_group):
+                if b.users == 0:
+                    block_group.remove(b)
+
+
+def render_single_job(job):
     clear()
+    _purge_orphans()
     setup_render(job)
     world(job)
     camera(job["camera"])
@@ -1560,7 +1587,7 @@ def main():
         raise RuntimeError(f"Heightfield quad budget exceeded ({total_hf_quads} > {max_q}); aborting to protect GPU")
     if "haze" in job:
         haze(job["haze"])
-    for p in job.get("planes", []):   # water surfaces: (x0, y0, x1, y1, z)
+    for p in job.get("planes", []):   # water surfaces: (x0, y0, x1, y1, zz)
         x0, y0, x1, y1, zz = p["rect"]
         me = bpy.data.meshes.new("plane")
         me.from_pydata([(x0, y0, zz), (x1, y0, zz), (x1, y1, zz), (x0, y1, zz)], [], [(0, 1, 2, 3)])
@@ -1571,8 +1598,54 @@ def main():
         me.from_pydata(rb["verts"], [], rb["quads"])
         o = bpy.data.objects.new(rb.get("name", "river_ribbon"), me); bpy.context.scene.collection.objects.link(o)
         me.materials.append(mats[rb.get("material", "flat_water")])
-    bpy.context.scene.render.filepath = job["out"]
+
+    s = bpy.context.scene
+    if "auto_meter" in job:
+        mspec = job["auto_meter"]
+        orig_rx, orig_ry = s.render.resolution_x, s.render.resolution_y
+        orig_smp = s.cycles.samples
+        orig_den = s.cycles.use_denoising
+        orig_dice = s.cycles.dicing_rate
+        orig_sub = s.cycles.max_subdivisions
+        probe_out = str(job["out"]) + ".probe.png"
+        s.render.resolution_x, s.render.resolution_y = 240, 156
+        s.cycles.samples = 8
+        s.cycles.use_denoising = False
+        s.cycles.dicing_rate = max(orig_dice, 5.0)
+        s.cycles.max_subdivisions = min(orig_sub, 3)
+        s.render.filepath = probe_out
+        bpy.ops.render.render(write_still=True)
+        p_img = bpy.data.images.load(probe_out)
+        px = np.array(p_img.pixels[:], dtype=np.float32).reshape((-1, 4))
+        bpy.data.images.remove(p_img)
+        lum = 0.2126 * px[:, 0] + 0.7152 * px[:, 1] + 0.0722 * px[:, 2]
+        min_l = float(mspec.get("min_lum", 0.02))
+        tgt_l = float(mspec.get("target", 0.35))
+        valid = lum[lum > min_l]
+        if len(valid) < 40:
+            valid = lum
+        p75 = float(np.percentile(valid, 75))
+        exp_old = float(s.view_settings.exposure)
+        exp_new = float(np.clip(exp_old + math.log2(max(tgt_l, 0.03) / max(p75, 0.008)), -3.5, 5.2))
+        s.view_settings.exposure = exp_new
+        print(f"  [in-process meter] p75={p75:.3f} -> exposure {exp_old:+.2f} -> {exp_new:+.2f}", flush=True)
+        s.render.resolution_x, s.render.resolution_y = orig_rx, orig_ry
+        s.cycles.samples = orig_smp
+        s.cycles.use_denoising = orig_den
+        s.cycles.dicing_rate = orig_dice
+        s.cycles.max_subdivisions = orig_sub
+
+    s.render.filepath = job["out"]
     bpy.ops.render.render(write_still=True)
+    _purge_orphans()
+
+
+def main():
+    payload = json.load(open(sys.argv[sys.argv.index("--") + 1]))
+    jobs = payload["jobs"] if isinstance(payload, dict) and "jobs" in payload else [payload]
+    for idx, j in enumerate(jobs):
+        print(f"=== Blender batch view {idx + 1}/{len(jobs)} -> {j.get('out')} ===", flush=True)
+        render_single_job(j)
 
 
 if __name__ == "__main__":
