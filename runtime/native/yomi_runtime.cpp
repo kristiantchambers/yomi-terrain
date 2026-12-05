@@ -112,6 +112,46 @@ void yomi_rt_add_overhang_recess_3d(
     );
 }
 
+double yomi_rt_max_overhang_reach_m(int32_t style_id) {
+    return yomi::rt::max_overhang_reach_m_cpp(style_id);
+}
+
+void yomi_rt_plan_tile_features(
+    const double* h_grid, int32_t ny, int32_t nx, double dx_m,
+    double gx0_m, double gz0_m,
+    double tx0_m, double tz0_m, double tx1_m, double tz1_m,
+    int32_t rock_id, int32_t has_ocean, double sea_level, int64_t seed,
+    double* alcoves_11_out, int32_t max_alcoves, int32_t* n_alcoves_out,
+    double* arches_10_out, int32_t max_arches, int32_t* n_arches_out
+) {
+    int na = 0, nr = 0;
+    yomi::rt::plan_tile_features_cpp(
+        h_grid, ny, nx, dx_m, gx0_m, gz0_m, tx0_m, tz0_m, tx1_m, tz1_m,
+        rock_id, has_ocean, sea_level, seed,
+        alcoves_11_out, max_alcoves, &na, arches_10_out, max_arches, &nr
+    );
+    if (n_alcoves_out) *n_alcoves_out = int32_t(na);
+    if (n_arches_out) *n_arches_out = int32_t(nr);
+}
+
+void yomi_rt_carve_chunk_3d(
+    int32_t style_id, double max_recess_m, double sea_level, int64_t seed,
+    double x0_w, double y0_up, double z0_w,
+    int32_t sx, int32_t sy, int32_t sz, double step_m,
+    const double* ht_padded, int32_t pad_xz,
+    const double* alcoves_11_opt, int32_t n_alcoves,
+    const double* arches_10_opt, int32_t n_arches,
+    const float* cave_void_f32_opt,
+    float* sdf_out_f32
+) {
+    yomi::rt::carve_chunk_3d_cpp(
+        style_id, max_recess_m, sea_level, seed,
+        x0_w, y0_up, z0_w, sx, sy, sz, step_m,
+        ht_padded, pad_xz, alcoves_11_opt, n_alcoves, arches_10_opt, n_arches,
+        cave_void_f32_opt, sdf_out_f32
+    );
+}
+
 void yomi_rt_priority_flood(
     const double* h_in, const uint8_t* sea_mask_opt,
     int32_t H, int32_t W,

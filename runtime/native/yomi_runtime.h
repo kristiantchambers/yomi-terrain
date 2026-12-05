@@ -64,6 +64,29 @@ void yomi_rt_add_overhang_recess_3d(
     double* natural_sdf_io
 );
 
+// Plug-and-play ABI v2 Engine Helpers (1-call tile feature discovery, certified reach & halo-aware chunk carver):
+double yomi_rt_max_overhang_reach_m(int32_t style_id);
+
+void yomi_rt_plan_tile_features(
+    const double* h_grid, int32_t ny, int32_t nx, double dx_m,
+    double gx0_m, double gz0_m,
+    double tx0_m, double tz0_m, double tx1_m, double tz1_m,
+    int32_t rock_id, int32_t has_ocean, double sea_level, int64_t seed,
+    double* alcoves_11_out, int32_t max_alcoves, int32_t* n_alcoves_out,
+    double* arches_10_out, int32_t max_arches, int32_t* n_arches_out
+);
+
+void yomi_rt_carve_chunk_3d(
+    int32_t style_id, double max_recess_m, double sea_level, int64_t seed,
+    double x0_w, double y0_up, double z0_w,
+    int32_t sx, int32_t sy, int32_t sz, double step_m,
+    const double* ht_padded, int32_t pad_xz,
+    const double* alcoves_11_opt, int32_t n_alcoves,
+    const double* arches_10_opt, int32_t n_arches,
+    const float* cave_void_f32_opt,
+    float* sdf_out_f32
+);
+
 // ---- 3) Coupled Surface-Subsurface Hydrology, Meanders, Plunge Pools & 3D Water Mesh ----
 void yomi_rt_priority_flood(
     const double* h_in, const uint8_t* sea_mask_opt,

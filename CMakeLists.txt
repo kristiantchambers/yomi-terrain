@@ -37,13 +37,25 @@ add_library(yomi_physics SHARED physics/native/yomi_physics.cpp)
 target_include_directories(yomi_physics PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/physics/native)
 yomi_configure_target(yomi_physics)
 
+add_library(yomi_sdk INTERFACE)
+target_include_directories(yomi_sdk INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/native)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(yomi_sdk INTERFACE ${CMAKE_DL_LIBS})
+endif()
+
 install(TARGETS yomi_runtime yomi_caves yomi_physics
     LIBRARY DESTINATION lib
     RUNTIME DESTINATION bin
     ARCHIVE DESTINATION lib
 )
 install(FILES
+    runtime/native/yomi_terrain_sdk.h
     runtime/native/yomi_runtime.h
+    runtime/native/yomi_hermite.h
+    runtime/native/yomi_construction_contour.h
+    runtime/native/yomi_dual_block.h
+    runtime/native/yomi_dual_refine.h
+    runtime/native/yomi_dual_crossing_cache.h
     volumetric/caves/native/yomi_caves.h
     physics/native/yomi_physics.h
     DESTINATION include

@@ -658,4 +658,282 @@ inline void add_overhang_recess_3d_cpp(
     });
 }
 
+// Certified maximum horizontal/vertical overhang reach (in meters) for uniform-block certifiers (e.g. Pilgrim):
+inline double max_overhang_reach_m_cpp(int style_id) {
+    switch (style_id) {
+        case 1: return 10.5;  // coastal_notch
+        case 2: return 11.0;  // karst_tower (deep basal swamp notch + karren)
+        case 3: return 8.5;   // columnar_basalt
+        default: return 11.0; // sedimentary (macro Voronoi buttresses + caprock overhangs)
+    }
+}
+
+// Deterministic C++17 512 m macro-feature tile planner:
+// Scans a coarse height patch `h_grid` (`ny x nx` at spacing `dx_m`, origin `(gx0_m, gz0_m)`) covering core tile
+// `[tx0_m, tz0_m, tx1_m, tz1_m]` and outputs packed `alcoves_11` (up to `max_alcoves`) and `arches_10` (up to `max_arches`).
+inline void plan_tile_features_cpp(
+    const double* h_grid, int ny, int nx, double dx_m,
+    double gx0_m, double gz0_m,
+    double tx0_m, double tz0_m, double tx1_m, double tz1_m,
+    int rock_id, int has_ocean, double sea_level, int64_t seed,
+    double* alcoves_11_out, int max_alcoves, int* n_alcoves_out,
+    double* arches_10_out, int max_arches, int* n_arches_out
+) {
+    if (n_alcoves_out) *n_alcoves_out = 0;
+    if (n_arches_out) *n_arches_out = 0;
+    if (!h_grid || ny < 8 || nx < 8 || (rock_id != 0 && rock_id != 1)) return;
+
+    const size_t N = size_t(ny) * size_t(nx);
+    std::vector<double> gx(N, 0.0), gz(N, 0.0), sl_deg(N, 0.0), h_sm(N, 0.0);
+    constexpr double kRad2Deg = 57.29577951308232;
+    for (int r = 1; r < ny - 1; ++r) {
+        for (int c = 1; c < nx - 1; ++c) {
+            size_t k = size_t(r) * size_t(nx) + size_t(c);
+            double hx = (h_grid[k + 1] - h_grid[k - 1]) / (2.0 * dx_m);
+            double hz = (h_grid[k + nx] - h_grid[k - nx]) / (2.0 * dx_m);
+            gx[k] = hx;
+            gz[k] = hz;
+            sl_deg[k] = std::atan(std::hypot(hx, hz)) * kRad2Deg;
+        }
+    }
+    gauss_blur_2d(h_grid, h_sm.data(), ny, nx, std::max(1.0, 18.0 / std::max(dx_m, 1.0)));
+
+    int n_alc = 0;
+    if (!has_ocean && alcoves_11_out && max_alcoves > 0) {
+        struct Cand { double sc, px, py, pz, ix, iz; };
+        std::vector<Cand> cands;
+        for (int r = 2; r < ny - 2; ++r) {
+            double pz = gz0_m + (double(r) + 0.5) * dx_m;
+            if (pz < tz0_m + 36.0 || pz > tz1_m - 36.0) continue;
+            for (int c = 2; c < nx - 2; ++c) {
+                double px = gx0_m + (double(c) + 0.5) * dx_m;
+                if (px < tx0_m + 36.0 || px > tx1_m - 36.0) continue;
+                size_t k = size_t(r) * size_t(nx) + size_t(c);
+                double sl = sl_deg[k];
+                if (sl < 42.0) continue;
+                double gn = std::max(std::hypot(gx[k], gz[k]), 1e-6);
+                double nix = gx[k] / gn, niz = gz[k] / gn;
+                int cu = std::clamp(int(std::floor((px + nix * 28.0 - gx0_m) / dx_m)), 1, nx - 2);
+                int ru = std::clamp(int(std::floor((pz + niz * 28.0 - gz0_m) / dx_m)), 1, ny - 2);
+                int cd = std::clamp(int(std::floor((px - nix * 26.0 - gx0_m) / dx_m)), 1, nx - 2);
+                int rd = std::clamp(int(std::floor((pz - niz * 26.0 - gz0_m) / dx_m)), 1, ny - 2);
+                double zh = h_grid[k];
+                double rise_up = h_grid[size_t(ru) * size_t(nx) + size_t(cu)] - zh;
+                double drop_dn = zh - h_grid[size_t(rd) * size_t(nx) + size_t(cd)];
+                if (rise_up >= 15.0 && drop_dn >= 9.0) {
+                    cands.push_back({sl + 0.45 * std::min(rise_up, 55.0), px, zh, pz, nix, niz});
+                }
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.sc > b.sc; });
+        const double sizes[3][3] = {{78.0, 22.0, 17.5}, {58.0, 17.5, 14.0}, {68.0, 19.5, 15.5}};
+        for (const auto& cd : cands) {
+            if (n_alc >= max_alcoves) break;
+            bool clash = false;
+            for (int j = 0; j < n_alc; ++j) {
+                const double* prev = alcoves_11_out + j * 11;
+                if (std::hypot(cd.px - prev[0], cd.pz - prev[2]) < 185.0) { clash = true; break; }
+            }
+            if (clash) continue;
+            const double* sz_p = sizes[n_alc % 3];
+            uint64_t h_sd = splitmix64(uint64_t(seed) ^ uint64_t(int64_t(cd.px * 13.0) * 0x9E3779B97F4A7C15ULL) ^ uint64_t(int64_t(cd.pz * 17.0)));
+            double* row = alcoves_11_out + n_alc * 11;
+            row[0] = cd.px;
+            row[1] = cd.py - 0.35 * sz_p[2];
+            row[2] = cd.pz;
+            row[3] = cd.ix;
+            row[4] = cd.iz;
+            row[5] = sz_p[1];  // depth_m
+            row[6] = sz_p[0];  // width_m
+            row[7] = sz_p[2];  // height_m
+            row[8] = 1.65;     // arch_power
+            row[9] = ((h_sd & 3ULL) == 0ULL) ? 1.0 : 0.0;  // cavern_throat
+            row[10] = double(int64_t(h_sd & 0x7FFFFFULL));
+            ++n_alc;
+        }
+        if (n_alcoves_out) *n_alcoves_out = n_alc;
+    }
+
+    if (arches_10_out && max_arches > 0) {
+        int n_arc = 0;
+        double best_sc = -1.0;
+        double best_row[10] = {};
+        for (int r = 2; r < ny - 2; ++r) {
+            double pz = gz0_m + (double(r) + 0.5) * dx_m;
+            if (pz < tz0_m + 38.0 || pz > tz1_m - 38.0) continue;
+            for (int c = 2; c < nx - 2; ++c) {
+                double px = gx0_m + (double(c) + 0.5) * dx_m;
+                if (px < tx0_m + 38.0 || px > tx1_m - 38.0) continue;
+                size_t k = size_t(r) * size_t(nx) + size_t(c);
+                double prom = h_grid[k] - h_sm[k];
+                if (prom < 8.5) continue;
+                bool near_alc = false;
+                for (int j = 0; j < n_alc; ++j) {
+                    const double* al = alcoves_11_out + j * 11;
+                    if (std::hypot(px - al[0], pz - al[2]) < 120.0) { near_alc = true; break; }
+                }
+                if (near_alc) continue;
+                double zt = h_grid[k];
+                for (int az_i = 0; az_i < 5; ++az_i) {
+                    double ang = double(az_i) * (PI / 5.0);
+                    double ux_a = std::cos(ang), uz_a = std::sin(ang);
+                    double tx_a = -uz_a, tz_a = ux_a;
+                    auto samp = [&](double wx, double wz) -> double {
+                        int cc = std::clamp(int(std::floor((wx - gx0_m) / dx_m)), 0, nx - 1);
+                        int rr = std::clamp(int(std::floor((wz - gz0_m) / dx_m)), 0, ny - 1);
+                        return h_grid[size_t(rr) * size_t(nx) + size_t(cc)];
+                    };
+                    double z_spine = std::min({zt, samp(px - tx_a * 16.0, pz - tz_a * 16.0), samp(px + tx_a * 16.0, pz + tz_a * 16.0)});
+                    double z_base = std::max(samp(px - ux_a * 26.0, pz - uz_a * 26.0), samp(px + ux_a * 26.0, pz + uz_a * 26.0));
+                    if (has_ocean) z_base = std::max(z_base, sea_level - 0.5);
+                    double fin_drop = z_spine - z_base;
+                    if (fin_drop >= 20.0) {
+                        double arch_h = std::clamp(0.46 * fin_drop, 8.5, 17.5);
+                        if (z_spine - (z_base + 1.2 + arch_h) >= 8.0) {
+                            double sc = fin_drop + 0.65 * prom;
+                            if (sc > best_sc) {
+                                best_sc = sc;
+                                uint64_t h_sd = splitmix64(uint64_t(seed + 306) ^ uint64_t(int64_t(px * 19.0)));
+                                best_row[0] = px;
+                                best_row[1] = z_base + 1.2;
+                                best_row[2] = pz;
+                                best_row[3] = ux_a;
+                                best_row[4] = uz_a;
+                                best_row[5] = std::clamp(1.35 * arch_h, 14.0, 26.0);
+                                best_row[6] = arch_h;
+                                best_row[7] = 84.0;
+                                best_row[8] = (rock_id == 0) ? 0.0 : 1.0;  // is_sandstone
+                                best_row[9] = double(int64_t(h_sd & 0x7FFFFFULL));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (best_sc > 0.0) {
+            std::memcpy(arches_10_out, best_row, 10 * sizeof(double));
+            n_arc = 1;
+        }
+        if (n_arches_out) *n_arches_out = n_arc;
+    }
+}
+
+// Halo-aware One-Call 3D Chunk Carver (`yomi_rt_carve_chunk_3d`):
+// Host engine passes a 2D height patch `ht_padded` of shape `(sx + 2*pad_xz, sz + 2*pad_xz)` with grid step `step_m`
+// centered around the `(sx, sy, sz)` voxel chunk at `(x0_w, y0_up, z0_w)`.
+// Computes halo-consistent `slope_deg`, `drop_xz`, `h_loc_min/max`, `h_karst_foot`, 3D Voronoi polyhedral rock cleavage,
+// discontinuous overhangs, alcoves, arches, and optional cave void intersection in a single multithreaded C++17 call!
+inline void carve_chunk_3d_cpp(
+    int style_id, double max_recess_m, double sea_level, int64_t seed,
+    double x0_w, double y0_up, double z0_w,
+    int sx, int sy, int sz, double step_m,
+    const double* ht_padded, int pad_xz,
+    const double* alcoves_11_opt, int n_alcoves,
+    const double* arches_10_opt, int n_arches,
+    const float* cave_void_f32_opt,
+    float* sdf_out_f32
+) {
+    if (!ht_padded || !sdf_out_f32 || sx <= 0 || sy <= 0 || sz <= 0) return;
+    pad_xz = std::max(0, pad_xz);
+    const int px_n = sx + 2 * pad_xz;
+    const int pz_n = sz + 2 * pad_xz;
+    const size_t n_pad = size_t(px_n) * size_t(pz_n);
+
+    // 1. Smooth padded heightfield slightly for clean gradient/slope computation & compute halo-exact drop_xz:
+    std::vector<double> ht_sm(n_pad, 0.0), sl_pad(n_pad, 0.0), invn_core(size_t(sx) * size_t(sz), 1.0);
+    gauss_blur_2d(ht_padded, ht_sm.data(), px_n, pz_n, std::max(0.85, 1.3 / std::max(step_m, 0.3)));
+    constexpr double kRad2Deg = 57.29577951308232;
+    for (int i = 0; i < px_n; ++i) {
+        int i0 = std::max(0, i - 1), i1 = std::min(px_n - 1, i + 1);
+        double dx_i = double(i1 - i0) * step_m;
+        for (int k = 0; k < pz_n; ++k) {
+            int k0 = std::max(0, k - 1), k1 = std::min(pz_n - 1, k + 1);
+            double dz_k = double(k1 - k0) * step_m;
+            double gx = (ht_sm[size_t(i1) * pz_n + k] - ht_sm[size_t(i0) * pz_n + k]) / std::max(dx_i, 1e-6);
+            double gz = (ht_sm[size_t(i) * pz_n + k1] - ht_sm[size_t(i) * pz_n + k0]) / std::max(dz_k, 1e-6);
+            double gr = std::hypot(gx, gz);
+            sl_pad[size_t(i) * pz_n + k] = std::atan(gr) * kRad2Deg;
+            if (i >= pad_xz && i < pad_xz + sx && k >= pad_xz && k < pad_xz + sz) {
+                invn_core[size_t(i - pad_xz) * sz + size_t(k - pad_xz)] = 1.0 / std::sqrt(1.0 + gr * gr);
+            }
+        }
+    }
+
+    int win_drop = std::max(5, int(std::llround(22.0 / std::max(step_m, 0.5))));
+    std::vector<double> d_min(n_pad), d_max(n_pad);
+    box_minmax_2d(ht_padded, d_min.data(), d_max.data(), px_n, pz_n, win_drop);
+
+    std::vector<double> ht_core(size_t(sx) * size_t(sz));
+    std::vector<double> sl_core(size_t(sx) * size_t(sz));
+    std::vector<double> drop_core(size_t(sx) * size_t(sz));
+    for (int i = 0; i < sx; ++i) {
+        for (int k = 0; k < sz; ++k) {
+            size_t mp = size_t(i + pad_xz) * pz_n + size_t(k + pad_xz);
+            size_t mc = size_t(i) * sz + size_t(k);
+            ht_core[mc] = ht_padded[mp];
+            sl_core[mc] = sl_pad[mp];
+            drop_core[mc] = d_max[mp] - d_min[mp];
+        }
+    }
+
+    // 2. Initialize 3D natural SDF & apply 3D Voronoi polyhedral rock cleavage + overhangs:
+    const size_t total = size_t(sx) * size_t(sy) * size_t(sz);
+    std::vector<double> nat_sdf(total, 0.0);
+    const size_t stride_x = size_t(sy) * size_t(sz);
+    parallel_for(sx, [&](int i0, int i1, int) {
+        for (int i = i0; i < i1; ++i) {
+            for (int k = 0; k < sz; ++k) {
+                size_t mc = size_t(i) * sz + size_t(k);
+                double h_v = ht_core[mc];
+                double inv_v = invn_core[mc];
+                for (int j = 0; j < sy; ++j) {
+                    double Y = y0_up + double(j) * step_m;
+                    nat_sdf[size_t(i) * stride_x + size_t(j) * sz + size_t(k)] = (Y - h_v) * inv_v;
+                }
+            }
+        }
+    });
+
+    std::vector<double> master_beds;
+    if (alcoves_11_opt && n_alcoves > 0) {
+        master_beds.reserve(size_t(n_alcoves));
+        for (int a = 0; a < n_alcoves; ++a) master_beds.push_back(alcoves_11_opt[a * 11 + 1] + 2.0);
+    }
+    double def_recess = (max_recess_m > 0.0) ? max_recess_m : ((style_id == 3) ? 4.6 : 6.2);
+    double min_sl = (style_id == 2) ? 35.0 : 38.0;
+    double min_dr = (style_id == 1) ? 12.0 : 14.0;
+
+    add_overhang_recess_3d_cpp(
+        style_id, def_recess, min_sl, min_dr, 36.0, sea_level, seed,
+        master_beds.empty() ? nullptr : master_beds.data(), int(master_beds.size()),
+        x0_w, y0_up, z0_w, sx, sy, sz, step_m,
+        ht_core.data(), sl_core.data(), drop_core.data(), nullptr, nat_sdf.data()
+    );
+
+    // 3. Evaluate 3D voids (cave_void_f32_opt + alcoves + arches) and intersect crisply (`smax_poly(..., 0.18)`):
+    const bool has_voids = (cave_void_f32_opt != nullptr) || (alcoves_11_opt && n_alcoves > 0) || (arches_10_opt && n_arches > 0);
+    if (has_voids) {
+        std::vector<double> void_buf(total, 1e9);
+        if (cave_void_f32_opt) {
+            for (size_t idx = 0; idx < total; ++idx) void_buf[idx] = double(cave_void_f32_opt[idx]);
+        }
+        if (alcoves_11_opt && n_alcoves > 0) {
+            eval_alcove_void_3d_cpp(alcoves_11_opt, n_alcoves, x0_w, y0_up, z0_w, sx, sy, sz, step_m, void_buf.data());
+        }
+        if (arches_10_opt && n_arches > 0) {
+            eval_arch_void_3d_cpp(arches_10_opt, n_arches, x0_w, y0_up, z0_w, sx, sy, sz, step_m, void_buf.data());
+        }
+        parallel_for(sx, [&](int i0, int i1, int) {
+            for (int i = i0; i < i1; ++i) {
+                size_t base = size_t(i) * stride_x;
+                for (size_t m = 0; m < stride_x; ++m) {
+                    sdf_out_f32[base + m] = float(smax_poly(nat_sdf[base + m], -void_buf[base + m], 0.18));
+                }
+            }
+        });
+    } else {
+        for (size_t idx = 0; idx < total; ++idx) sdf_out_f32[idx] = float(nat_sdf[idx]);
+    }
+}
+
 }  // namespace yomi::rt

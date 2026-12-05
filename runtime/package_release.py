@@ -24,6 +24,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -166,6 +167,7 @@ def assemble_release(out_root: Path | None = None) -> Path:
     clone_file(REPO / "VERSION", pkg_dir / "VERSION")
     clone_file(REPO / "CMakeLists.txt", pkg_dir / "CMakeLists.txt")
     headers = {
+        "yomi_terrain_sdk.h": REPO / "runtime" / "native" / "yomi_terrain_sdk.h",
         "yomi_runtime.h": REPO / "runtime" / "native" / "yomi_runtime.h",
         "yomi_hermite.h": REPO / "runtime" / "native" / "yomi_hermite.h",
         "yomi_construction_contour.h": REPO / "runtime" / "native" / "yomi_construction_contour.h",
@@ -177,6 +179,182 @@ def assemble_release(out_root: Path | None = None) -> Path:
     }
     for name, src in headers.items():
         clone_file(src, pkg_dir / "include" / name)
+
+    # 1b. Executable 1-command installer (`bin/yomi-terrain-install`), CMake package config, pkg-config & C++ host example
+    inst_dst = pkg_dir / "bin" / "yomi-terrain-install"
+    clone_file(REPO / "runtime" / "install_sdk.py", inst_dst)
+    os.chmod(inst_dst, 0o755)
+
+    cmake_dir = pkg_dir / "cmake"
+    cmake_dir.mkdir(parents=True, exist_ok=True)
+    lib_ext = ".dylib" if sys.platform == "darwin" else (".dll" if sys.platform == "win32" else ".so")
+    lib_pfx = "" if sys.platform == "win32" else "lib"
+    (cmake_dir / "YomiTerrainConfig.cmake").write_text(
+        f"""# Relocatable CMake Package Config for Yomi-Terrain v{version} (ABI v2)
+get_filename_component(_YOMI_SDK_ROOT "${{CMAKE_CURRENT_LIST_DIR}}/.." ABSOLUTE)
+set(YomiTerrain_VERSION "{version}")
+set(YomiTerrain_INCLUDE_DIRS "${{_YOMI_SDK_ROOT}}/include")
+set(YomiTerrain_LIBRARY_DIR "${{_YOMI_SDK_ROOT}}/lib")
+set(YomiTerrain_MODELS_DIR "${{_YOMI_SDK_ROOT}}/models")
+
+if(NOT TARGET YomiTerrain::sdk)
+    add_library(YomiTerrain::sdk INTERFACE IMPORTED)
+    set_target_properties(YomiTerrain::sdk PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${{_YOMI_SDK_ROOT}}/include"
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(YomiTerrain::sdk INTERFACE ${{CMAKE_DL_LIBS}})
+    endif()
+endif()
+
+foreach(_comp runtime caves physics)
+    if(NOT TARGET YomiTerrain::${{_comp}})
+        add_library(YomiTerrain::${{_comp}} SHARED IMPORTED)
+        set_target_properties(YomiTerrain::${{_comp}} PROPERTIES
+            IMPORTED_LOCATION "${{_YOMI_SDK_ROOT}}/lib/{lib_pfx}yomi_${{_comp}}{lib_ext}"
+            INTERFACE_INCLUDE_DIRECTORIES "${{_YOMI_SDK_ROOT}}/include"
+        )
+    endif()
+endforeach()
+""",
+        encoding="utf-8",
+    )
+    (cmake_dir / "YomiTerrainConfigVersion.cmake").write_text(
+        f"""set(PACKAGE_VERSION "{version}")
+if(PACKAGE_VERSION VERSION_LESS PACKAGE_FIND_VERSION)
+    set(PACKAGE_VERSION_COMPATIBLE FALSE)
+else()
+    set(PACKAGE_VERSION_COMPATIBLE TRUE)
+    if(PACKAGE_FIND_VERSION STREQUAL PACKAGE_VERSION)
+        set(PACKAGE_VERSION_EXACT TRUE)
+    endif()
+endif()
+""",
+        encoding="utf-8",
+    )
+
+    pc_dir = pkg_dir / "lib" / "pkgconfig"
+    pc_dir.mkdir(parents=True, exist_ok=True)
+    (pc_dir / "yomi-terrain.pc").write_text(
+        f"""prefix=${{pcfiledir}}/../..
+includedir=${{prefix}}/include
+libdir=${{prefix}}/lib
+modelsdir=${{prefix}}/models
+
+Name: yomi-terrain
+Description: Yomi-Terrain C++17 Gameplay Runtime, Manifold Dual Contouring & ANE/ONNX Cascade SDK
+Version: {version}
+Cflags: -I${{includedir}}
+Libs: -L${{libdir}} -Wl,-rpath,${{libdir}} -lyomi_runtime -lyomi_caves -lyomi_physics
+""",
+        encoding="utf-8",
+    )
+
+    ex_dir = pkg_dir / "examples"
+    ex_dir.mkdir(parents=True, exist_ok=True)
+    (ex_dir / "minimal_host.cpp").write_text(
+        """// Minimal Zero-Link C++17 Host Example (`clang++ -std=c++17 -O2 examples/minimal_host.cpp -Iinclude -o minimal_host`)
+#include "yomi_terrain_sdk.h"
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+int main(int argc, char** argv) {
+    const char* sdk_root = (argc > 1) ? argv[1] : ".";
+    const auto rt = yomi::sdk::Runtime::load_from_candidates(sdk_root);
+    if (!rt.loaded || rt.abi < 2 || !rt.carve_chunk_3d || !rt.dual_contour || !rt.surface_materials) {
+        std::fprintf(stderr, "Failed to load yomi_runtime ABI >= 2 from %s\\n", sdk_root);
+        return 1;
+    }
+
+    // 1) Synthetic 65-deg canyon cliff height patch (`32x32` chunk + `12`-cell halo = `56x56` @ 1.0 m)
+    auto height_at = [](double x, double z) -> double {
+        return 140.0 + 55.0 * std::tanh((x - 24.0) / 14.0) + 4.0 * std::sin(z * 0.08);
+    };
+    std::vector<double> alcoves_11, arches_10;
+    yomi::sdk::TileFeatureCache::shared().query_chunk_features(
+        rt, 0.0, 80.0, 0.0, 32.0, 210.0, 32.0, 0.0, 505,
+        height_at, [](double, double) { return 1; }, [](double, double) { return false; },
+        alcoves_11, arches_10
+    );
+
+    const int sx = 24, sy = 36, sz = 24, pad = 10;
+    const double step = 1.5;
+    std::vector<double> ht_pad(size_t(sx + 2 * pad) * size_t(sz + 2 * pad));
+    for (int i = 0; i < sx + 2 * pad; ++i) {
+        for (int k = 0; k < sz + 2 * pad; ++k) {
+            ht_pad[size_t(i) * (sz + 2 * pad) + k] = height_at((i - pad) * step, (k - pad) * step);
+        }
+    }
+
+    // 2) One-call halo-aware 3D polyhedral cliff & alcove SDF carve + Manifold Dual Contouring!
+    std::vector<float> sdf(size_t(sx) * sy * sz, 0.0f);
+    rt.carve_chunk_3d(
+        yomi::sdk::STYLE_SEDIMENTARY, 6.2, 0.0, 505,
+        0.0, 110.0, 0.0, sx, sy, sz, step,
+        ht_pad.data(), pad,
+        alcoves_11.empty() ? nullptr : alcoves_11.data(), int32_t(alcoves_11.size() / 11),
+        arches_10.empty() ? nullptr : arches_10.data(), int32_t(arches_10.size() / 10),
+        nullptr, sdf.data()
+    );
+    YomiMeshHandle* mh = rt.dual_contour(sdf.data(), sx, sy, sz, 0.0, 110.0, 0.0, step, 0.0f, 0.20, 0);
+    int32_t n_verts = rt.mesh_num_verts(mh);
+    int32_t n_faces = rt.mesh_num_faces(mh);
+    rt.mesh_free(mh);
+
+    // 3) 5-channel ground-shader surface splat synthesis
+    std::vector<float> h32(32 * 32), rock(32 * 32), talus(32 * 32), soil(32 * 32), alluv(32 * 32), wet(32 * 32);
+    for (int i = 0; i < 32 * 32; ++i) h32[i] = float(height_at((i / 32) * 2.0, (i % 32) * 2.0));
+    rt.surface_materials(h32.data(), 32, 32, 2.0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0.0, 0,
+                         rock.data(), talus.data(), soil.data(), alluv.data(), wet.data());
+
+    std::printf("{\\"ok\\":true,\\"version\\":\\"%s\\",\\"abi\\":%d,\\"reach_m\\":%.1f,\\"alcoves\\":%zu,\\"verts\\":%d,\\"faces\\":%d}\\n",
+                rt.version_str.c_str(), rt.abi, rt.certified_overhang_reach_m(0), alcoves_11.size() / 11, n_verts, n_faces);
+    return (n_faces > 50) ? 0 : 2;
+}
+""",
+        encoding="utf-8",
+    )
+
+    (pkg_dir / "README.md").write_text(
+        f"""# Yomi-Terrain SDK v{version} (ABI v2)
+
+Self-contained C/C++17 gameplay runtime + 100% ANE (`.mlmodelc`), MLX (`.safetensors`), and cross-platform ONNX (`.onnx`) neural terrain cascade.
+
+## 1-Command Install into Pilgrim / Godot / Unreal / CMake
+
+```bash
+# Stage zero-copy (APFS cp -c) directly into Pilgrim:
+./bin/yomi-terrain-install --pilgrim ~/Code/Pilgrim
+
+# Stage into Godot GDExtension addon or Unreal Engine plugin:
+./bin/yomi-terrain-install --godot  ~/Code/MyGodotProject
+./bin/yomi-terrain-install --unreal ~/Code/MyUE5Project/Plugins/YomiTerrain
+```
+
+## Zero-Link Drop-In C++17 Integration (`#include "yomi_terrain_sdk.h"`)
+
+```cpp
+#include "yomi_terrain_sdk.h"
+
+const auto& yomi = yomi::sdk::Runtime::get();  // auto-loads libyomi_runtime (.dylib/.dll/.so)
+double reach_m = yomi.certified_overhang_reach_m(yomi::sdk::STYLE_SEDIMENTARY);
+
+// 1-call tile feature discovery (cached in a thread-safe 256-tile LRU) + halo-aware 3D chunk SDF carve:
+yomi::sdk::TileFeatureCache::shared().query_chunk_features(yomi, x0, y0, z0, x1, y1, z1, sea_lvl, seed, height_fn, rock_fn, ocean_fn, alcoves, arches);
+yomi.carve_chunk_3d(style_id, 6.2, sea_lvl, seed, x0, y0, z0, sx, sy, sz, step_m, ht_padded, pad_xz,
+                    alcoves.data(), alcoves.size()/11, arches.data(), arches.size()/10, cave_void_opt, sdf_out);
+```
+
+## CMake Integration
+
+```cmake
+find_package(YomiTerrain {version} REQUIRED PATHS "/path/to/yomi-terrain-v{version}/cmake")
+target_link_libraries(my_engine PRIVATE YomiTerrain::sdk)  # or YomiTerrain::runtime YomiTerrain::caves
+```
+""",
+        encoding="utf-8",
+    )
 
     # 2. Native C++17 gameplay dylibs
     libs = build_native_libs(version)
@@ -351,6 +529,20 @@ def verify_release(pkg_dir: Path) -> dict:
         assert (pkg_dir / "models" / slot / "level_model.safetensors").is_file()
         assert (pkg_dir / "models" / slot / "level_s1.onnx").is_file()
 
+    # 4. Verify standalone zero-link C++17 SDK host (`examples/minimal_host.cpp`) compiles & executes cleanly!
+    host_cpp = pkg_dir / "examples" / "minimal_host.cpp"
+    assert host_cpp.is_file() and (pkg_dir / "include" / "yomi_terrain_sdk.h").is_file()
+    assert (pkg_dir / "cmake" / "YomiTerrainConfig.cmake").is_file()
+    assert (pkg_dir / "bin" / "yomi-terrain-install").is_file()
+    with tempfile.TemporaryDirectory() as td:
+        bin_out = Path(td) / "minimal_host"
+        subprocess.run(
+            ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", str(host_cpp), f"-I{pkg_dir / 'include'}", "-o", str(bin_out)],
+            check=True,
+        )
+        host_json = json.loads(subprocess.check_output([str(bin_out), str(pkg_dir)], text=True).strip())
+        assert host_json["ok"] is True and host_json["faces"] > 50, f"Host smoke test failed: {host_json}"
+
     return {
         "ok": True,
         "package_dir": str(pkg_dir),
@@ -360,6 +552,7 @@ def verify_release(pkg_dir: Path) -> dict:
         "verified_files": len(sums_lines),
         "total_mb": round(manifest["total_bytes"] / (1024 * 1024), 2),
         "dc_smoke_faces": n_faces,
+        "cpp_sdk_host_faces": int(host_json["faces"]),
     }
 
 
