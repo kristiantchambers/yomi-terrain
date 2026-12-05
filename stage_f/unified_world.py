@@ -877,7 +877,7 @@ class UnifiedWorld:
              C^2 facet-free watertight 3D Dual-Contoured volumetric chunk (`.glb`/`.ply`) with horizontal bedding alcoves,
              cantilevered overhangs, basal karst/coastal notches, daylight-pierced stone arches & cave mouths!
         """
-        from stage_f.hydrology import _priority_flood_spill_and_parent_jit
+        from stage_f.hydrology import priority_flood_spill_and_parent
 
         dx = float(dx_m)
         N = max(64, int(round(float(span_m) / dx)))
@@ -938,7 +938,7 @@ class UnifiedWorld:
         need_extra_sp = (ensure_valley_river_q > 0.0) and (not has_ocean) and (cen_wet_frac < 0.004)
         if len(sinks_w) > 0 or len(springs_w) > 0 or need_extra_sp:
             if need_extra_sp:
-                _, par_v, ord_v = _priority_flood_spill_and_parent_jit(H_surf, np.zeros((N, N), dtype=np.uint8))
+                _, par_v, ord_v = priority_flood_spill_and_parent(H_surf)
                 z_val_lo = float(np.percentile(H_surf[c_a:c_b, c_a:c_b], 18))
                 gy_h, gx_h = np.gradient(ndimage.gaussian_filter(H_surf, sigma=4.0, mode="nearest"), dx)
                 sl_h = np.hypot(gx_h, gy_h)
