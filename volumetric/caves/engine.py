@@ -306,16 +306,18 @@ def alcove_void_field(
             + 0.30 * n_med
         )
 
-        # Angular flat-slab cantilevered sedimentary overhang (flat spalled roof planes + stepped inward ledges!)
+        # Angular flat-slab cantilevered sedimentary overhang with feathered horizontal bedding-plane lateral wings
+        # (avoids vertical cookie-cutter side cuts on wide landscape views while keeping crisp flat spalled roof slabs!)
         u_pos = np.maximum(u, 0.0)
-        d_eff = np.maximum(depth + 2.4 * n_macro + 1.15 * j_off + 1.10 * bed_step, 4.0)
-        h_eff = np.maximum(height + 1.8 * n_macro + 0.90 * j_off, 5.0)
+        wing_taper = np.power(np.clip(1.0 - 0.72 * (wn * wn), 0.06, 1.0), 1.45)
+        d_eff = np.maximum((depth * wing_taper) + 2.2 * n_macro + 1.10 * j_off + 1.05 * bed_step, 2.5)
+        h_eff = np.maximum(height * np.power(np.clip(1.0 - 0.55 * (wn * wn), 0.18, 1.0), 0.65) + 1.6 * n_macro + 0.85 * j_off, 3.5)
         u_n = u_pos / d_eff
         v_above = np.maximum(v - v_floor, 0.0)
         v_n = v_above / h_eff
         p_w = float(alc.arch_power)
-        # Higher power on v_n (3.2) & u_n (2.8) yields flatter, crisper sedimentary rock-slab roof & backwall!
-        q = np.power(np.abs(wn) ** p_w + np.power(u_n, 2.8) + np.power(v_n, 3.2), 1.0 / 2.6)
+        # High power on v_n (3.8) yields flat cantilevered caprock roof slabs; smooth wing_taper feathers ends into strata!
+        q = np.power(np.abs(wn) ** max(p_w, 2.4) + np.power(u_n, 2.8) + np.power(v_n, 3.8), 1.0 / 2.8)
 
         r_scale = min(depth, height, hw)
         d_dome = (q - 1.0) * r_scale
@@ -1587,7 +1589,24 @@ class CaveTile:
             fi = (zz - qz0_eval) / dx_eval - 0.5
             fj = (xx - qx0_eval) / dx_eval - 0.5
             coords = np.stack([fi.ravel(), fj.ravel()], axis=0)
-            ht = ndimage.map_coordinates(H_eval, coords, order=1, mode="nearest").reshape((sx, sz))
+            ht_lin = ndimage.map_coordinates(H_eval, coords, order=1, mode="nearest").reshape((sx, sz))
+            # TVD-clamped C^2 cubic B-spline (`order=3`) eliminates 1.88 m / 7.5 m bilinear grid-facet creases on steep 70+ deg
+            # cliffs & karst towers while clamping strictly within the 2x2 cell min/max (zero Gibbs rim overshoot!) and tapering
+            # to `ht_lin` on the outer 5 m border so `hole` cutouts stitch with 0.000 m seam!
+            ht_cub_raw = ndimage.map_coordinates(H_eval, coords, order=3, mode="nearest").reshape((sx, sz))
+            ny_e, nx_e = H_eval.shape
+            i0_c = np.clip(np.floor(fi).astype(np.int32), 0, ny_e - 1)
+            i1_c = np.clip(i0_c + 1, 0, ny_e - 1)
+            j0_c = np.clip(np.floor(fj).astype(np.int32), 0, nx_e - 1)
+            j1_c = np.clip(j0_c + 1, 0, nx_e - 1)
+            c00 = H_eval[i0_c, j0_c]; c01 = H_eval[i0_c, j1_c]
+            c10 = H_eval[i1_c, j0_c]; c11 = H_eval[i1_c, j1_c]
+            ht_cub = np.clip(ht_cub_raw, np.minimum(np.minimum(c00, c01), np.minimum(c10, c11)), np.maximum(np.maximum(c00, c01), np.maximum(c10, c11)))
+            ex_b = np.minimum(xs - x0, (x0 + (sx - 1) * step_m) - xs)
+            ez_b = np.minimum(zs - z0, (z0 + (sz - 1) * step_m) - zs)
+            w_cub = np.clip((np.minimum(ex_b[:, None], ez_b[None, :]) - 2.5) / 5.5, 0.0, 1.0)
+            w_cub = w_cub * w_cub * (3.0 - 2.0 * w_cub)
+            ht = (1.0 - w_cub) * ht_lin + w_cub * ht_cub
 
             # Apply C++17 karst surface seating delta (`Hs - H_orig`) seamlessly onto fine heightfield!
             if apply_karst_seating:
@@ -1597,9 +1616,9 @@ class CaveTile:
                     kj = (xx - self.x0) / self.dx - 0.5
                     in_tile = (ki >= 0.0) & (ki <= self.n - 1.0) & (kj >= 0.0) & (kj <= self.n - 1.0)
                     dh_samp = ndimage.map_coordinates(
-                        dh_k, np.stack([ki.ravel(), kj.ravel()], axis=0), order=1, mode="constant", cval=0.0,
+                        dh_k, np.stack([ki.ravel(), kj.ravel()], axis=0), order=3, mode="constant", cval=0.0,
                     ).reshape((sx, sz))
-                    ht = ht + np.where(in_tile, dh_samp, 0.0)
+                    ht = ht + np.where(in_tile, dh_samp * w_cub, 0.0)
 
             # Smooth heightfield ONLY for slope gating (kills isolated 1-pixel ANE gradient spikes -> ZERO pinhole dimples!)
             ht_g = ndimage.gaussian_filter(ht, sigma=max(0.85, 1.4 / max(step_m, 0.3)), mode="nearest")
@@ -1637,7 +1656,10 @@ class CaveTile:
                     h_sm_b = ndimage.gaussian_filter(ht_base, sigma=max(2.0, 8.0 / max(step_m, 0.5)), mode="nearest")
                     back_g = np.clip((h_sm_b - (ht_base - 8.0)) / 8.0, 0.0, 1.0)
                     outcrop_d = self.outcrop_field(x0, y0, z0, sx, sy, sz, step_m, outcrop_m=float(carve_outcrop_m))
-                    natural_sdf = natural_sdf + outcrop_d * steep[:, None, :] * back_g[:, None, :] * near_f
+                    if step_m < 2.2:
+                        sig_xz = max(0.6, 1.35 / max(step_m, 0.35))
+                        outcrop_d = ndimage.gaussian_filter(outcrop_d, sigma=(sig_xz, 0.30, sig_xz), mode="nearest")
+                    natural_sdf = natural_sdf + outcrop_d * (steep * w_cub)[:, None, :] * back_g[:, None, :] * near_f
 
             # Pillar 8: Exact 3D Voronoi Polygonal Hexagonal Columnar Basalt Cooling Joints on steep basalt cliffs!
             cb_amp = float(columnar_basalt_amp_m)
