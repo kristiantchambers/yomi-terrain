@@ -2056,7 +2056,8 @@ def compute_physics_prior_res_30(
             w_fl = 0.25 * rval3 * land3
             h3_riv = (1.0 - w_fl) * h3_riv + w_fl * ndimage.gaussian_filter(h3_riv, sigma=1.0, mode="nearest")
         h3_riv = np.minimum(h3_riv, h3_bg)
-        res_c = land3 * (h3_riv - h_ref3)
+        # Do NOT re-multiply by `land3` (`res_bg` already includes `land3`; re-multiplying lifted coastal negatives!)
+        res_c = np.minimum(h3_riv - h_ref3, res_bg)
         if acc_30_crop is not None:
             acc_30_crop = np.maximum(acc_30_crop, acc_riv)
     else:
@@ -2335,13 +2336,25 @@ def selftest():
         f"tent_seam_step={seam_step:.2f} m vs interior_1px_step={inner_step:.2f} m (ratio={seam_step/max(inner_step,1e-4):.2f}x)"
     )
 
-    # 4) Verify all 2026 geology families (joint erodibility, dipping strata, karst dolines, caprock shock, spline carve)
+    # 4) Verify all 2026 geology families + strict downward river-carving monotonicity (max_lift <= 0.0 m even at coasts!)
     for fam in ("sandstone_pillars", "table_mountains", "karst", "glacial", "plains"):
         t_f = time.perf_counter()
-        hf, rf, _ = compute_physics_prior_res_30(fx["s240_0"], family=fam, world_origin_240=(10, 20), seed=7, world_rivers=cross_riv)
+        hf_no, _, _ = compute_physics_prior_res_30(fx["s240_0"], family=fam, world_origin_240=(10, 20), seed=7, prior_mode="v4")
+        hf, rf, _ = compute_physics_prior_res_30(fx["s240_0"], family=fam, world_origin_240=(10, 20), seed=7, world_rivers=cross_riv, prior_mode="v4")
         dt_f = (time.perf_counter() - t_f) * 1000.0
+        max_lift = float(np.max(hf - hf_no))
         assert hf.shape == (256, 256) and np.isfinite(hf).all() and np.isfinite(rf).all()
-        print(f"OK 2026 geology [{fam:18s}]: {dt_f:5.1f} ms | res_std={rf.std():.2f} m")
+        assert max_lift <= 1e-6, f"River carving caused positive bank lift on {fam}: {max_lift:.6f} m"
+        print(f"OK 2026 geology [{fam:18s}]: {dt_f:5.1f} ms | res_std={rf.std():.2f} m | max_lift={max_lift:.6f} m")
+
+    # Coastal estuary check (0 < land3 < 1 transition around z ~ 0..3 m): verify exact max_lift <= 0.0 m!
+    s240_coast = np.linspace(-4.0, 12.0, 64, dtype=np.float32)[None, :] + 1.5 * np.sin(np.linspace(0, 6.0, 64, dtype=np.float32))[:, None]
+    coast_riv = [{"points_world_m": np.array([[0.0, 7680.0], [15360.0, 7680.0]]), "width_m": 120.0}]
+    hc_no, _, _ = compute_physics_prior_res_30(s240_coast, family="plains", world_origin_240=(0, 0), seed=11, prior_mode="v4")
+    hc_rv, _, _ = compute_physics_prior_res_30(s240_coast, family="plains", world_origin_240=(0, 0), seed=11, world_rivers=coast_riv, prior_mode="v4")
+    coast_lift = float(np.max(hc_rv - hc_no))
+    assert coast_lift <= 1e-6, f"Coastal estuary river carving lifted banks: {coast_lift:.6f} m"
+    print(f"OK coastal estuary monotonicity: max_lift={coast_lift:.8f} m | max_carve={float(np.min(hc_rv - hc_no)):.2f} m")
 
 
 if __name__ == "__main__":
