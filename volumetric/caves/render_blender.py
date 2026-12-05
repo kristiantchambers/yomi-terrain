@@ -753,9 +753,25 @@ def mat_terrain(spec):
     vmix.inputs[6].default_value = grass_a; vmix.inputs[7].default_value = grass_b
     L.new(n_veg.outputs["Fac"], vmix.inputs["Factor"])
 
+    # 3D Hemisphere Sky-Visibility (`AmbientOcclusion`) gate so dark cave alcoves, arch vaults & deep cliff overhangs
+    # get dry sandy/rocky scree floors instead of bright green lawn grass growing underground!
+    scree_col = (*spec.get("scree", [r * 0.86 for r in spec.get("rock", [0.42, 0.40, 0.36])]), 1.0)
+    ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
+    ao.samples = 6
+    ao.inputs["Distance"].default_value = float(spec.get("veg_ao_dist", 28.0))
+    ao_mr = nt.nodes.new("ShaderNodeMapRange"); ao_mr.interpolation_type = "SMOOTHSTEP"
+    ao_mr.inputs["From Min"].default_value = float(spec.get("veg_ao_min", 0.52))
+    ao_mr.inputs["From Max"].default_value = float(spec.get("veg_ao_max", 0.82))
+    L.new(ao.outputs["AO"], ao_mr.inputs["Value"])
+
+    fl_mix = nt.nodes.new("ShaderNodeMix"); fl_mix.data_type = "RGBA"
+    fl_mix.inputs[6].default_value = scree_col
+    L.new(vmix.outputs[2], fl_mix.inputs[7])
+    L.new(ao_mr.outputs["Result"], fl_mix.inputs["Factor"])
+
     mix = nt.nodes.new("ShaderNodeMix"); mix.data_type = "RGBA"
     L.new(rmix.outputs[2], mix.inputs[6])
-    L.new(vmix.outputs[2], mix.inputs[7])
+    L.new(fl_mix.outputs[2], mix.inputs[7])
     L.new(mr.outputs["Result"], mix.inputs["Factor"])
     col_out = mix.outputs[2]
 

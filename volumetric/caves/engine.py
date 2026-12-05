@@ -328,36 +328,29 @@ def coastal_stratified_rock_delta(
     fold_xz = 1.5 * np.sin(dx_r / 34.0 + 0.4) + 1.0 * np.cos(dz_r / 29.0 - 0.3)
     dip_xz = 0.048 * dx_r - 0.022 * dz_r + fold_xz  # (sx, sz)
 
-    # Non-uniform irregular sedimentary stratigraphic column from y=-24m to y=+140m (varying 1.65..3.65m beds
-    # so every 12m cliff buttress or offshore sea stack slices through 4-5 distinct crisp stone courses!)
+    # Massive coastal headland rock units (18..38m thick) with sparse, laterally pinching formation contacts
+    # (ZERO 2m pancake/corduroy horizontal ribbing across coastal hills!)
     rng = np.random.default_rng(int(seed))
     edges_list = [-24.0]
     while edges_list[-1] < 145.0:
-        edges_list.append(edges_list[-1] + float(rng.uniform(1.65, 3.65)))
+        edges_list.append(edges_list[-1] + float(rng.uniform(18.0, 38.0)))
     bed_edges = np.asarray(edges_list, dtype=np.float64)
     n_beds = len(bed_edges) - 1
-    # Alternating hard blocky sandstone/limestone courses (-outward) and recessed shale beds (+inward)
-    bed_resist = rng.uniform(-0.56, 0.48, size=n_beds)
-    for bi in range(1, n_beds):
-        if bed_resist[bi] * bed_resist[bi - 1] > 0.06:
-            bed_resist[bi] *= -0.82
-    bed_part_amp = rng.uniform(0.24, 0.46, size=len(bed_edges))
+    bed_resist = rng.uniform(-0.18, 0.16, size=n_beds)
+    bed_part_amp = np.where(rng.uniform(0.0, 1.0, size=len(bed_edges)) > 0.62, rng.uniform(0.18, 0.34, size=len(bed_edges)), 0.0)
 
-    # Build fast 1D stratigraphic lookup table (0.05m resolution) — strictly C-infinity smooth at 0.36m voxel scale
-    # so Marching Cubes produces crisp angular rock ledges with ZERO Minecraft staircasing or rounded corduroy!
     lut_y0, lut_y1, lut_dy = -24.0, 145.0, 0.05
     lut_y = np.arange(lut_y0, lut_y1 + 0.5 * lut_dy, lut_dy, dtype=np.float64)
     lut_bed = np.zeros_like(lut_y)
     lut_part = np.zeros_like(lut_y)
     for bi in range(n_beds):
         y_a, y_b = bed_edges[bi], bed_edges[bi + 1]
-        # Crisp flat-faced sedimentary rock courses with smooth 0.52m bevels (resolvable cleanly on 0.36m voxels!)
-        w_in = 0.5 * (np.tanh((lut_y - y_a) / 0.52) - np.tanh((lut_y - y_b) / 0.52))
+        w_in = 0.5 * (np.tanh((lut_y - y_a) / 0.85) - np.tanh((lut_y - y_b) / 0.85))
         lut_bed += w_in * bed_resist[bi]
     for ci, yc in enumerate(bed_edges):
-        # Crisp recessed horizontal bedding-plane parting crevice between stone courses
-        lut_part += bed_part_amp[ci] * np.exp(-(((lut_y - yc) / 0.44) ** 2))
-    lut_total = lut_bed + lut_part  # positive = recessed into rock, negative = proud hard rock course
+        if bed_part_amp[ci] > 0.0:
+            lut_part += bed_part_amp[ci] * np.exp(-(((lut_y - yc) / 0.75) ** 2))
+    lut_total = lut_bed + lut_part
 
     # 2D non-periodic jittered Voronoi vertical fracture crevices (strictly continuous edge distance -> ZERO jumps!)
     cell_s = 9.2
@@ -403,9 +396,9 @@ def coastal_stratified_rock_delta(
     y_strat = Y3 + dip_xz[:, None, :] + 0.45 * crag_var
     li = np.clip(np.round((y_strat - lut_y0) / lut_dy).astype(np.int32), 0, len(lut_y) - 1)
     bed_val = lut_total[li]
-    # Modulate bed projection smoothly laterally so hard ledges break into natural cliff outcrops
-    lat_mod = 0.72 + 0.42 * _rock_fbm3(X3, Y3 * 0.45, Z3, seed + 83, (18.0, 7.5), (0.65, 0.35))
-    out = bed_val * np.clip(lat_mod, 0.30, 1.35) + joint_cleft[:, None, :] + 0.55 * crag_var
+    # Modulate bed projection laterally with pinch-out so contacts never draw 360-degree rings around headlands
+    lat_mod = np.clip(0.35 + 0.85 * _rock_fbm3(X3, Y3 * 0.30, Z3, seed + 83, (58.0, 24.0), (0.75, 0.35)), 0.0, 1.15)
+    out = bed_val * lat_mod + joint_cleft[:, None, :] + 0.55 * crag_var
     return ndimage.gaussian_filter(out, sigma=0.45, mode="nearest")
 
 
@@ -1439,25 +1432,26 @@ class CaveTile:
                 ez_f = np.minimum(zs - z0, (z0 + (sz - 1) * step_m) - zs)
                 edge_f = np.clip(np.minimum(ex_f[:, None], ez_f[None, :]) / 11.0, 0.0, 1.0)
                 edge_f = edge_f * edge_f * (3.0 - 2.0 * edge_f)
-                if overhang_spec.style == "coastal_notch":
-                    # Relax tiny 2.5D ANE vertical ridge-flute curtains strictly on near-vertical coastal walls (>52 deg)
-                    # BEFORE adding outcrop/basalt/recess offsets so nothing is ever overwritten!
-                    vert_w = np.clip((grad_ht - 1.25) / 0.85, 0.0, 1.0)
-                    vert_w = vert_w * vert_w * (3.0 - 2.0 * vert_w) * edge_f
-                    if float(vert_w.max()) > 1e-4:
-                        ht_rel = ndimage.gaussian_filter(ht_base, sigma=max(2.5, 2.2 / max(step_m, 0.3)), mode="nearest")
-                        ht_base = (1.0 - 0.72 * vert_w) * ht_base + (0.72 * vert_w) * ht_rel
-                elif overhang_spec.style == "columnar_basalt":
-                    # Flood-basalt colonnade / entablature step steepening (`24 m` lava flow units): turns >= 30 deg
-                    # volcanic gorge walls into crisp vertical 65-78 deg basalt colonnade cliffs separated by flat flow-top benches!
-                    col_gate = np.clip((grad_ht - 0.56) / 0.34, 0.0, 1.0)
-                    col_gate = col_gate * col_gate * (3.0 - 2.0 * col_gate) * edge_f * w_cub
+                # Relax 1.875 m 2.5D heightfield grid-cell vertical comb/curtain artifacts strictly on sheer >58 deg walls
+                # BEFORE adding true 3D polyhedral cleavage/basalt/overhang offsets so grazing cliff silhouettes are 100% clean!
+                vert_th = 1.25 if overhang_spec.style == "coastal_notch" else 1.60
+                vert_w = np.clip((grad_ht - vert_th) / 0.85, 0.0, 1.0)
+                vert_w = vert_w * vert_w * (3.0 - 2.0 * vert_w) * edge_f
+                if float(vert_w.max()) > 1e-4:
+                    ht_rel = ndimage.gaussian_filter(ht_base, sigma=max(2.4, 2.2 / max(step_m, 0.3)), mode="nearest")
+                    ht_base = (1.0 - 0.72 * vert_w) * ht_base + (0.72 * vert_w) * ht_rel
+                if overhang_spec.style == "columnar_basalt":
+                    # Flood-basalt colonnade / entablature step steepening strictly on steep (>= 44 deg) volcanic gorge walls
+                    # with lateral flow-lobe pinch-out so gentle hills never get periodic rings!
+                    col_gate = np.clip((grad_ht - 0.96) / 0.38, 0.0, 1.0)
+                    lobe_w = np.clip(0.45 + 0.75 * np.sin(xs[:, None] / 68.0 + 0.7) * np.cos(zs[None, :] / 59.0 - 0.4), 0.0, 1.0)
+                    col_gate = col_gate * col_gate * (3.0 - 2.0 * col_gate) * edge_f * w_cub * lobe_w
                     if float(col_gate.max()) > 1e-4:
-                        h_flow = max(float(overhang_spec.bed_spacing_m), 22.0)
+                        h_flow = max(float(overhang_spec.bed_spacing_m), 32.0)
                         ht_sm_c = ndimage.gaussian_filter(ht_base, sigma=max(1.6, 3.0 / max(step_m, 0.35)), mode="nearest")
                         u_fl = (ht_sm_c / h_flow) - np.floor(ht_sm_c / h_flow)
                         s_pi_c = np.sin(np.pi * u_fl)
-                        dh_col = -0.21 * h_flow * np.sin(2.0 * np.pi * u_fl) * (s_pi_c * s_pi_c)
+                        dh_col = -0.16 * h_flow * np.sin(2.0 * np.pi * u_fl) * (s_pi_c * s_pi_c)
                         ht_base = ht_base + col_gate * dh_col
 
             if ht_base is not ht:
@@ -1478,7 +1472,7 @@ class CaveTile:
             # Authentic C++17 `carve_native` CarveRock undulating cliff-band outcrops on sheer cliffs only
             # (pre-smoothed slope gate + continuous smooth outcrop -> zero pinhole dimples or waffle grids!)
             if float(carve_outcrop_m) > 0.0:
-                steep = np.clip((grad_ht - 0.85) / 0.60, 0.0, 1.0)
+                steep = np.clip((grad_ht - 1.15) / 0.55, 0.0, 1.0)
                 steep = steep * steep * (3.0 - 2.0 * steep)
                 if float(steep.max()) > 1e-4:
                     depth_s = ht_base[:, None, :] - ys[None, :, None]
@@ -1515,8 +1509,8 @@ class CaveTile:
                 cliff_overhang_recess(overhang_spec, xs, ys, zs, ht_base, sl_deg, drop_xz, edge_f=edge_f, natural_sdf_io=natural_sdf)
 
                 if overhang_spec.style == "coastal_notch":
-                    # Carry bedrock stratification continuously across the coastal headland & cave arch brow
-                    rock_w = np.clip((grad_ht - 0.12) / 0.28, 0.0, 1.0)
+                    # Carry craggy coastal bedrock fracture relief strictly onto steep (>= 47 deg) sea-cliffs & sea-stacks
+                    rock_w = np.clip((grad_ht - 1.07) / 0.45, 0.0, 1.0)
                     rock_w = rock_w * rock_w * (3.0 - 2.0 * rock_w)
                     above_sea = np.clip((ys[None, :, None] + 2.5) / 3.0, 0.0, 1.0)
                     if float(rock_w.max()) > 1e-4:

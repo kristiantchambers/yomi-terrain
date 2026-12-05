@@ -1100,18 +1100,18 @@ class UnifiedWorld:
         cb_amp_m = 0.0
         cb_dia_m = 4.2
         if has_ocean:
-            ovh_f = CliffOverhangSpec(style="coastal_notch", max_recess_m=5.6, min_slope_deg=32.0, min_drop_m=12.0, sea_level=float(sea_lvl + z_shift), seed=seed + 17)
-            outcrop_m = 1.1
+            ovh_f = CliffOverhangSpec(style="coastal_notch", max_recess_m=6.0, min_slope_deg=38.0, min_drop_m=12.0, sea_level=float(sea_lvl + z_shift), seed=seed + 17)
+            outcrop_m = 0.45
         elif fam_l in _KARST_FAMILIES:
-            ovh_f = CliffOverhangSpec(style="karst_tower", max_recess_m=5.8, min_slope_deg=36.0, min_drop_m=18.0, bed_spacing_m=16.0, master_bed_elevs=master_beds_f, seed=seed + 17)
-            outcrop_m = 1.3
+            ovh_f = CliffOverhangSpec(style="karst_tower", max_recess_m=6.2, min_slope_deg=35.0, min_drop_m=14.0, bed_spacing_m=38.0, master_bed_elevs=(), seed=seed + 17)
+            outcrop_m = 0.40
         elif fam_l in _VOLCANIC_FAMILIES:
-            ovh_f = CliffOverhangSpec(style="columnar_basalt", max_recess_m=4.2, min_slope_deg=36.0, min_drop_m=16.0, bed_spacing_m=20.0, master_bed_elevs=master_beds_f, seed=seed + 19)
-            outcrop_m = 0.65
-            cb_amp_m = 1.35
+            ovh_f = CliffOverhangSpec(style="columnar_basalt", max_recess_m=4.6, min_slope_deg=40.0, min_drop_m=15.0, bed_spacing_m=36.0, master_bed_elevs=(), seed=seed + 19)
+            outcrop_m = 0.40
+            cb_amp_m = 1.40
         else:
-            ovh_f = CliffOverhangSpec(style="sedimentary", max_recess_m=6.2, min_slope_deg=38.0, min_drop_m=20.0, bed_spacing_m=17.0, master_bed_elevs=master_beds_f, seed=seed + 13)
-            outcrop_m = 1.5
+            ovh_f = CliffOverhangSpec(style="sedimentary", max_recess_m=6.4, min_slope_deg=38.0, min_drop_m=14.0, bed_spacing_m=36.0, master_bed_elevs=master_beds_f, seed=seed + 13)
+            outcrop_m = 0.45
 
         i_z0, i_z1 = int((hz0 - base_z) / dx), int((hz1 - base_z) / dx) + 1
         i_x0, i_x1 = int((hx0 - base_x) / dx), int((hx1 - base_x) / dx) + 1

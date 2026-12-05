@@ -797,11 +797,12 @@ void yomi_caves_site_outcrop_field(const void* site, double x0, double y0, doubl
                 const double j_mask = smooth01(clamp01((caves::fbm2(qx, qy, 44.0, P.seed + 613) + 0.10) / 0.45));
                 j_flute = 0.16 * j_mask * std::exp(-(dj_min / j_w) * (dj_min / j_w));
             }
-            const double gully = smooth01(clamp01((caves::fbm2(qx, qy, 70.0, P.seed + 77) + 0.25) / 0.45));
+            const double gully = smooth01(clamp01((caves::fbm2(qx, qy, 70.0, P.seed + 77) + 0.15) / 0.50));
             for (int iy = 0; iy < sy; ++iy) {
                 const double qz = y0 + iy * step;
                 const double ze = qz + und;
-                // Wide 5-tap anti-aliased stratigraphic bedding bands (zero harsh horizontal slot gouges or pinholes!)
+                // Sparse, laterally pinching formation contacts (only ~20% of thick beds express a recess, and each
+                // pinches out laterally via per-bed 2D FBM so ZERO uniform horizontal rings wrap around mountains!)
                 double band_sum = 0.0;
                 const double offs[5] = {-1.4 * step, -0.7 * step, 0.0, 0.7 * step, 1.4 * step};
                 const double wts[5] = {0.10, 0.22, 0.36, 0.22, 0.10};
@@ -809,12 +810,17 @@ void yomi_caves_site_outcrop_field(const void* site, double x0, double y0, doubl
                     const double zs = ze + offs[s];
                     const int b = int(std::upper_bound(part, part + np, zs) - part);
                     const double thick = (b > 0 && b < np) ? (part[b] - part[b - 1]) : 0.0;
-                    const double bd = (hard[std::min(b, np)] && thick > 1.8) ? -0.45 : 0.48;
+                    double bd = 0.0;
+                    if (!hard[std::min(b, np)] && thick > 4.2 && caves::hash3(b, 17, 53, P.seed) > 0.52) {
+                        const double lens_b = smooth01(clamp01((caves::fbm2(qx + 41.0 * b, qy - 29.0 * b, 72.0, P.seed + uint64_t(b) * 13) - 0.12) / 0.45));
+                        bd = 0.34 * lens_b;
+                    }
                     band_sum += wts[s] * bd;
                 }
-                const double ragged = 0.14 * caves::fbm3s(qx, qy, qz, 6.5, P.seed + 88, step);
+                const double crag3 = 0.28 * caves::fbm3s(qx, qy, qz, 14.5, P.seed + 64, step)
+                                   + 0.15 * caves::fbm3s(qx, qy, qz, 6.2, P.seed + 88, step);
                 out[(size_t(ix) * size_t(sy) + size_t(iy)) * size_t(sz) + size_t(iz)] =
-                    outcrop_m * (band_sum * gully + j_flute + ragged);
+                    outcrop_m * (band_sum * gully + j_flute + crag3);
             }
         }
     }
