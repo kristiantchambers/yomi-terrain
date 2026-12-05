@@ -482,14 +482,16 @@ class UnifiedWorld:
         carve_channels: bool = True,
         deposit_alluvium: bool = True,
         min_river_q_m3s: float = 0.45,
+        halo_m: float = 0.0,
     ) -> HydrologySolution:
         """Query seamless terrain AND solve coupled surface + karst-subsurface hydrology, fluvial bed carving,
         knickpoint waterfalls, alluvial fan/bar deposition, and Manning water depth at `scale_m`."""
         dx = float(scale_m)
-        W = int(width_px)
-        H = int(height_px)
-        ox = float(x0_m)
-        oz = float(y0_m)
+        pad_px = max(0, int(round(float(halo_m) / dx))) if float(halo_m) > 0.0 else 0
+        W = int(width_px) + 2 * pad_px
+        H = int(height_px) + 2 * pad_px
+        ox = float(x0_m) - pad_px * dx
+        oz = float(y0_m) - pad_px * dx
         h_terr = self.query_height(dx, ox, oz, W, H)
 
         cx = ox + 0.5 * W * dx
@@ -576,7 +578,7 @@ class UnifiedWorld:
                     att = cand
                     break
 
-        return solve_coupled_hydrology(
+        sol = solve_coupled_hydrology(
             h_terr,
             dx_m=dx,
             x0_m=ox,
@@ -593,6 +595,7 @@ class UnifiedWorld:
             deposit_alluvium=deposit_alluvium,
             min_river_q_m3s=min_river_q_m3s,
         )
+        return sol.crop(pad_px) if pad_px > 0 else sol
 
     def query_hydrology_centered(
         self,
@@ -750,16 +753,17 @@ class UnifiedWorld:
 
         # Lithology-matched C++17 `carve_native` CarveRock cliff-band outcrops + specialized overhangs
         fam_l = str(fam).strip().lower()
+        master_beds_att = tuple(float(a.center_world[1] + 2.0) for a in alcoves[:2])
         overhang_spec: CliffOverhangSpec | None = None
         carve_outcrop_m = 0.0
         if fam_l in _SANDSTONE_FAMILIES:
-            overhang_spec = CliffOverhangSpec(style="sedimentary", max_recess_m=3.2, min_slope_deg=44.0, min_drop_m=22.0, bed_spacing_m=20.0, seed=alc_seed + 13)
+            overhang_spec = CliffOverhangSpec(style="sedimentary", max_recess_m=3.2, min_slope_deg=44.0, min_drop_m=22.0, bed_spacing_m=20.0, master_bed_elevs=master_beds_att, seed=alc_seed + 13)
             carve_outcrop_m = 1.6
         elif fam_l in _KARST_FAMILIES:
             if math.isfinite(sea_level) and coast_rock_id >= 0:
                 overhang_spec = CliffOverhangSpec(style="coastal_notch", max_recess_m=5.2, min_slope_deg=34.0, min_drop_m=14.0, sea_level=float(sea_level), seed=alc_seed + 17)
             else:
-                overhang_spec = CliffOverhangSpec(style="karst_tower", max_recess_m=4.6, min_slope_deg=38.0, min_drop_m=18.0, bed_spacing_m=16.0, seed=alc_seed + 17)
+                overhang_spec = CliffOverhangSpec(style="karst_tower", max_recess_m=4.6, min_slope_deg=38.0, min_drop_m=18.0, bed_spacing_m=16.0, master_bed_elevs=master_beds_att, seed=alc_seed + 17)
             carve_outcrop_m = 1.4
         elif fam_l in _VOLCANIC_FAMILIES:
             overhang_spec = CliffOverhangSpec(style="columnar_basalt", max_recess_m=4.0, min_slope_deg=40.0, min_drop_m=18.0, bed_spacing_m=24.0, seed=alc_seed + 19)
@@ -856,8 +860,9 @@ class UnifiedWorld:
         cy_m: float,
         span_m: float = 1140.0,
         dx_m: float = 1.875,
-        vol_span_m: float = 330.0,
-        vol_step_m: float = 0.95,
+        vol_span_m: float = 320.0,
+        vol_step_m: float = 0.62,
+        walkable_dx_m: float | None = 0.46875,
         ensure_valley_river_q: float = 0.0,
         out_dir: Path | str | None = None,
         local_origin: bool = True,
@@ -926,8 +931,8 @@ class UnifiedWorld:
         if len(springs_w):
             springs_w[:, 0] += off_x; springs_w[:, 2] += off_z
 
-        # Solve coupled hydrology via `self.query_hydrology` (inheriting planetary trunk rivers, precip, strata & sea_level!)
-        sol = self.query_hydrology(dx, x0_w, z0_w, N, N, attachment=None, min_river_q_m3s=0.75)
+        # Solve coupled hydrology via `self.query_hydrology` with a 90 m seamless outer collar!
+        sol = self.query_hydrology(dx, x0_w, z0_w, N, N, attachment=None, min_river_q_m3s=0.75, halo_m=90.0)
         c_a, c_b = N // 4, (3 * N) // 4
         cen_wet_frac = float((sol.water_depth_m[c_a:c_b, c_a:c_b] > 0.20).mean())
         need_extra_sp = (ensure_valley_river_q > 0.0) and (not has_ocean) and (cen_wet_frac < 0.004)
@@ -965,7 +970,7 @@ class UnifiedWorld:
             proxy = _HydroAttProxy()
             proxy.sinks_world = (sinks_w if fam in _KARST_FAMILIES else None)
             proxy.springs_world = (springs_w if len(springs_w) else None)
-            sol = self.query_hydrology(dx, x0_w, z0_w, N, N, attachment=proxy, min_river_q_m3s=0.75)
+            sol = self.query_hydrology(dx, x0_w, z0_w, N, N, attachment=proxy, min_river_q_m3s=0.75, halo_m=90.0)
 
         H_er = sol.h_eroded.astype(np.float64)
         gy, gx = np.gradient(H_er, dx)
@@ -998,15 +1003,18 @@ class UnifiedWorld:
         hz0 = max(base_z + 30.0, cz_f - half_v)
         hz1 = min(base_z + actual_span - 30.0, cz_f + half_v)
 
-        # Place wide horizontal bedding-plane alcoves strictly on genuine >= 44 deg cliff bands inside `[hx0..hx1, hz0..hz1]`
+        # Place stratigraphy-locked horizontal bedding-plane alcove(s) strictly on >= 44 deg cliff bands inside `[hx0..hx1, hz0..hz1]`,
+        # requiring >= 145 m lateral separation & distinct stratigraphic horizon (`>= 14 m` vertical offset) so twin "sunglasses" holes NEVER form!
         alcoves_f: list[CliffAlcove] = []
         if want_alc and (not has_ocean):
-            for lat_t, w_m, d_m, h_m, sd_a in [(-18.0, 82.0, 24.0, 19.0, seed), (56.0, 64.0, 19.0, 15.5, seed + 102)]:
+            for lat_t, w_m, d_m, h_m, sd_a in [(0.0, 88.0, 25.0, 19.5, seed), (125.0, 58.0, 18.0, 14.5, seed + 102)]:
                 best_a = None
                 for du in np.linspace(-42.0, 42.0, 15):
-                    for dw in np.linspace(lat_t - 24.0, lat_t + 24.0, 11):
+                    for dw in np.linspace(lat_t - 32.0, lat_t + 32.0, 13):
                         px = cx_f + in_x * du + tan_x * dw
                         pz = cz_f + in_z * du + tan_z * dw
+                        if not (hx0 + 48.0 <= px <= hx1 - 48.0 and hz0 + 48.0 <= pz <= hz1 - 48.0):
+                            continue
                         ci = int(np.clip((px - base_x) / dx, 6, N - 7))
                         ri = int(np.clip((pz - base_z) / dx, 6, N - 7))
                         sl_v = float(sl_deg[ri, ci])
@@ -1017,6 +1025,9 @@ class UnifiedWorld:
                         if nxi * in_x + nzi * in_z < 0.55:
                             continue
                         zh = float(H_er[ri, ci])
+                        ay_cand = zh - 0.35 * h_m
+                        if any(math.hypot(px - a0.center_world[0], pz - a0.center_world[2]) < 145.0 or abs((ay_cand + z_shift) - a0.center_world[1]) < 14.0 for a0 in alcoves_f):
+                            continue
                         cu = int(np.clip((px + nxi * 26.0 - base_x) / dx, 2, N - 3))
                         ru = int(np.clip((pz + nzi * 26.0 - base_z) / dx, 2, N - 3))
                         cd = int(np.clip((px - nxi * 24.0 - base_x) / dx, 2, N - 3))
@@ -1024,7 +1035,7 @@ class UnifiedWorld:
                         if float(H_er[ru, cu]) - zh >= 14.0 and zh - float(H_er[rd, cd]) >= 8.0:
                             sc_a = sl_v + 0.45 * min(float(H_er[ru, cu]) - zh, 45.0)
                             if best_a is None or sc_a > best_a[0]:
-                                best_a = (sc_a, px, zh - 0.35 * h_m, pz, nxi, nzi)
+                                best_a = (sc_a, px, ay_cand, pz, nxi, nzi)
                 if best_a is not None:
                     _, ax, ay, az, aix, aiz = best_a
                     alcoves_f.append(CliffAlcove(center_world=(ax, ay + z_shift, az), inward_xz=(aix, aiz), width_m=w_m, depth_m=d_m, height_m=h_m, seed=sd_a))
@@ -1069,23 +1080,58 @@ class UnifiedWorld:
             )
 
         fam_l = str(fam).strip().lower()
+        master_beds_f = tuple(float(a.center_world[1] + 2.0) for a in alcoves_f)
+        cb_amp_m = 0.0
+        cb_dia_m = 4.2
         if has_ocean:
             ovh_f = CliffOverhangSpec(style="coastal_notch", max_recess_m=5.6, min_slope_deg=32.0, min_drop_m=12.0, sea_level=float(sea_lvl + z_shift), seed=seed + 17)
             outcrop_m = 1.1
         elif fam_l in _KARST_FAMILIES:
-            ovh_f = CliffOverhangSpec(style="karst_tower", max_recess_m=5.8, min_slope_deg=36.0, min_drop_m=18.0, bed_spacing_m=16.0, seed=seed + 17)
+            ovh_f = CliffOverhangSpec(style="karst_tower", max_recess_m=5.8, min_slope_deg=36.0, min_drop_m=18.0, bed_spacing_m=16.0, master_bed_elevs=master_beds_f, seed=seed + 17)
             outcrop_m = 1.3
         elif fam_l in _VOLCANIC_FAMILIES:
-            ovh_f = CliffOverhangSpec(style="columnar_basalt", max_recess_m=4.2, min_slope_deg=38.0, min_drop_m=18.0, bed_spacing_m=22.0, seed=seed + 19)
-            outcrop_m = 0.85
+            ovh_f = CliffOverhangSpec(style="columnar_basalt", max_recess_m=4.2, min_slope_deg=36.0, min_drop_m=16.0, bed_spacing_m=20.0, master_bed_elevs=master_beds_f, seed=seed + 19)
+            outcrop_m = 0.65
+            cb_amp_m = 1.35
         else:
-            ovh_f = CliffOverhangSpec(style="sedimentary", max_recess_m=6.2, min_slope_deg=38.0, min_drop_m=20.0, bed_spacing_m=17.0, seed=seed + 13)
+            ovh_f = CliffOverhangSpec(style="sedimentary", max_recess_m=6.2, min_slope_deg=38.0, min_drop_m=20.0, bed_spacing_m=17.0, master_bed_elevs=master_beds_f, seed=seed + 13)
             outcrop_m = 1.5
 
         i_z0, i_z1 = int((hz0 - base_z) / dx), int((hz1 - base_z) / dx) + 1
         i_x0, i_x1 = int((hx0 - base_x) / dx), int((hx1 - base_x) / dx) + 1
         sub_h = H_er[max(0, i_z0):min(N, i_z1), max(0, i_x0):min(N, i_x1)]
         box_vol = (hx0, float(sub_h.min()) - 10.0 + z_shift, hz0, hx1, float(sub_h.max()) + 12.0 + z_shift, hz1)
+
+        # Nested sub-meter walkable (`0.46875 m` / `47 cm`) hero heightfield inside `box_vol`, C^1-blended to `H_er`
+        # on the outer 10 m border (`0.000 m` seam along `hole_trim_xz`) and attenuated in active wet riverbeds!
+        fine_hf_tuple = (H_er + z_shift, dx, base_x, base_z)
+        if walkable_dx_m is not None and float(walkable_dx_m) < dx - 1e-3:
+            dx_f = float(walkable_dx_m)
+            qx_f_w = math.floor((hx0 + off_x - 6.0) / dx_f) * dx_f
+            qz_f_w = math.floor((hz0 + off_z - 6.0) / dx_f) * dx_f
+            wf = max(32, int(math.ceil((hx1 - hx0 + 12.0) / dx_f)))
+            hf = max(32, int(math.ceil((hz1 - hz0 + 12.0) / dx_f)))
+            H_walk = self.query_height(dx_f, qx_f_w, qz_f_w, wf, hf).astype(np.float64)
+            qx_f_loc = qx_f_w - off_x
+            qz_f_loc = qz_f_w - off_z
+            xs_f = qx_f_loc + (np.arange(wf, dtype=np.float64) + 0.5) * dx_f
+            zs_f = qz_f_loc + (np.arange(hf, dtype=np.float64) + 0.5) * dx_f
+            fj_e = (xs_f[None, :] - base_x) / dx - 0.5
+            fi_e = (zs_f[:, None] - base_z) / dx - 0.5
+            coords_e = np.broadcast_arrays(fi_e, fj_e)
+            crd_flat = np.stack([coords_e[0].ravel(), coords_e[1].ravel()], axis=0)
+            H_er_lin = ndimage.map_coordinates(H_er, crd_flat, order=1, mode="nearest").reshape((hf, wf))
+            H_surf_cub = ndimage.map_coordinates(H_surf, crd_flat, order=3, mode="nearest").reshape((hf, wf))
+            H_er_cub = ndimage.map_coordinates(H_er, crd_flat, order=3, mode="nearest").reshape((hf, wf))
+            w_dep_f = ndimage.map_coordinates(sol.water_depth_m.astype(np.float64), crd_flat, order=1, mode="nearest").reshape((hf, wf))
+            dry_gate = 1.0 - np.clip((w_dep_f - 0.02) / 0.18, 0.0, 1.0)
+            ex_in = np.minimum(xs_f - hx0, hx1 - xs_f)
+            ez_in = np.minimum(zs_f - hz0, hz1 - zs_f)
+            w_in = np.clip((np.minimum(ex_in[None, :], ez_in[:, None]) - 4.5) / 9.5, 0.0, 1.0)
+            w_in = w_in * w_in * (3.0 - 2.0 * w_in)
+            d_walk = (H_walk - H_surf_cub) * dry_gate
+            H_hero = (1.0 - w_in) * H_er_lin + w_in * (H_er_cub + d_walk)
+            fine_hf_tuple = (H_hero + z_shift, dx_f, qx_f_loc, qz_f_loc)
 
         vol_ply = Path(out_dir) / "volumetric_cliff.ply" if out_dir is not None else None
         vol_glb = Path(out_dir) / "volumetric_cliff.glb" if out_dir is not None else None
@@ -1104,11 +1150,13 @@ class UnifiedWorld:
             arches=arches_f,
             overhang_spec=ovh_f,
             carve_outcrop_m=outcrop_m,
-            fine_heightfield=(H_er + z_shift, dx, base_x, base_z),
+            columnar_basalt_amp_m=cb_amp_m,
+            columnar_basalt_dia_m=cb_dia_m,
+            fine_heightfield=fine_hf_tuple,
             export_ply=vol_ply,
             split_surface_ply=None,
             export_glb=vol_glb,
-            taubin_iters=2,
+            taubin_iters=0,
             surface_attrs=True,
             watertight_export=(vol_glb is not None),
         )
