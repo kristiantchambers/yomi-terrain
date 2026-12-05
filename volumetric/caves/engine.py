@@ -26,6 +26,8 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from runtime.engine import load_runtime_lib, ptr_f64
+
 NATIVE_DIR = Path(__file__).resolve().parent / "native"
 BUILD_DIR = REPO / "build" / "volumetric"
 LIB_PATH = BUILD_DIR / "libyomi_caves.dylib"
@@ -194,22 +196,15 @@ def _smax(a: np.ndarray, b: np.ndarray, k: float) -> np.ndarray:
     return np.maximum(a, b) + 0.25 * k * h * h
 
 
-def _smin(a: np.ndarray, b: np.ndarray, k: float) -> np.ndarray:
-    """Zero-bias C1 polynomial smooth minimum."""
-    return -_smax(-a, -b, k)
-
-
 def _rock_fbm3(x: np.ndarray, y: np.ndarray, z: np.ndarray, seed: int, wavelengths: tuple[float, ...], amps: tuple[float, ...]) -> np.ndarray:
     """Deterministic 3D non-axis-aligned multi-scale rock fracture noise (zero periodic horizontal stripes)."""
     rng = np.random.default_rng(int(seed))
     shape = np.broadcast_shapes(x.shape, y.shape, z.shape)
     out = np.zeros(shape, dtype=np.float64)
     for wl, amp in zip(wavelengths, amps):
-        # Sum 2 oblique 3D wave directions per octave so no single axis dominates
         sub = np.zeros(shape, dtype=np.float64)
         for _ in range(2):
             d = rng.normal(size=3)
-            # Keep wave vectors tilted obliquely (never purely vertical Z) so horizontal stripes cannot form
             d[1] *= 0.65
             d /= max(float(np.linalg.norm(d)), 1e-9)
             ph = float(rng.uniform(0.0, 2.0 * math.pi))
@@ -217,6 +212,44 @@ def _rock_fbm3(x: np.ndarray, y: np.ndarray, z: np.ndarray, seed: int, wavelengt
             sub += np.sin(k * (x * d[0] + y * d[1] + z * d[2]) + ph)
         out += amp * (0.5 * sub)
     return out
+
+
+_OVERHANG_STYLE_IDS = {
+    "sedimentary": 0,
+    "coastal_notch": 1,
+    "karst_tower": 2,
+    "columnar_basalt": 3,
+}
+
+
+def _pack_alcoves_11(alcoves: list[CliffAlcove]) -> np.ndarray:
+    return np.ascontiguousarray(
+        [
+            [
+                float(a.center_world[0]), float(a.center_world[1]), float(a.center_world[2]),
+                float(a.inward_xz[0]), float(a.inward_xz[1]),
+                float(a.depth_m), float(a.width_m), float(a.height_m),
+                float(a.arch_power), 1.0 if a.cavern_throat else 0.0, float(a.seed),
+            ]
+            for a in alcoves
+        ],
+        dtype=np.float64,
+    )
+
+
+def _pack_arches_10(arches: list[NaturalArch]) -> np.ndarray:
+    return np.ascontiguousarray(
+        [
+            [
+                float(a.center_world[0]), float(a.center_world[1]), float(a.center_world[2]),
+                float(a.through_xz[0]), float(a.through_xz[1]),
+                float(a.span_m), float(a.height_m), float(a.through_len_m),
+                1.0 if a.style == "sandstone" else 0.0, float(a.seed),
+            ]
+            for a in arches
+        ],
+        dtype=np.float64,
+    )
 
 
 def alcove_void_field(
@@ -228,133 +261,19 @@ def alcove_void_field(
     sy: int,
     sz: int,
     step_m: float,
+    void_io: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Compute `(sx, sy, sz)` signed void field (`< 0` inside alcove air, `> 0` in solid rock) for deep cliff alcoves."""
-    out = np.full((int(sx), int(sy), int(sz)), 1e6, dtype=np.float64)
+    """Compute `(sx, sy, sz)` signed void field (`< 0` inside alcove air, `> 0` in solid rock) via multithreaded C++17."""
+    out = void_io if void_io is not None else np.full((int(sx), int(sy), int(sz)), 1e6, dtype=np.float64)
     if not alcoves:
         return out
-
-    xs = float(x0_w) + np.arange(int(sx), dtype=np.float64) * float(step_m)
-    ys = float(y0_up) + np.arange(int(sy), dtype=np.float64) * float(step_m)
-    zs = float(z0_w) + np.arange(int(sz), dtype=np.float64) * float(step_m)
-
-    for alc in alcoves:
-        cx, cy, cz = [float(v) for v in alc.center_world]
-        ix, iz = float(alc.inward_xz[0]), float(alc.inward_xz[1])
-        inorm = max(math.hypot(ix, iz), 1e-9)
-        ix, iz = ix / inorm, iz / inorm
-        tx, tz = -iz, ix
-
-        hw = 0.5 * float(alc.width_m)
-        depth = float(alc.depth_m)
-        height = float(alc.height_m)
-        front_reach = max(24.0, 0.85 * depth)
-        pad_xy = max(hw, depth * 1.8, front_reach) + 12.0
-
-        ix0 = max(0, int(math.floor((cx - pad_xy - x0_w) / step_m)))
-        ix1 = min(int(sx), int(math.ceil((cx + pad_xy - x0_w) / step_m)) + 1)
-        iy0 = max(0, int(math.floor((cy - 16.0 - y0_up) / step_m)))
-        iy1 = min(int(sy), int(math.ceil((cy + height + 16.0 - y0_up) / step_m)) + 1)
-        iz0 = max(0, int(math.floor((cz - pad_xy - z0_w) / step_m)))
-        iz1 = min(int(sz), int(math.ceil((cz + pad_xy - z0_w) / step_m)) + 1)
-        if ix1 <= ix0 or iy1 <= iy0 or iz1 <= iz0:
-            continue
-
-        X = xs[ix0:ix1, None, None]
-        Y = ys[None, iy0:iy1, None]
-        Z = zs[None, None, iz0:iz1]
-
-        dx = X - cx
-        dz = Z - cz
-        u = dx * ix + dz * iz     # + into cliff rock, - out into open air
-        w = dx * tx + dz * tz     # along cliff strike
-        v = Y - cy                # height above alcove floor lip
-
-        rng = np.random.default_rng(int(alc.seed))
-
-        # 3D asymmetric exfoliation & rock fracture displacement (broad -> fine, non-periodic!)
-        n_macro = _rock_fbm3(u, v, w, int(alc.seed) + 11, (38.0, 19.0), (1.0, 0.55))
-        n_med = _rock_fbm3(u, v, w, int(alc.seed) + 29, (11.0, 5.2, 2.6), (1.0, 0.48, 0.22))
-
-        # 2 steep conjugate tectonic joint sets (sharp blocky angular sandstone fracture offsets!)
-        j_off = np.zeros(n_macro.shape, dtype=np.float64)
-        for j_i in range(2):
-            ang = float(rng.uniform(-0.85, 0.85) + (j_i * 1.15))
-            sp = float(rng.uniform(7.5, 12.5))
-            coord = (u * math.cos(ang) + w * math.sin(ang) + 0.85 * n_macro) / sp
-            frac_s = coord - np.floor(coord)
-            dihedral = np.exp(-((np.minimum(frac_s, 1.0 - frac_s) * sp) / 0.55) ** 2)
-            block_id = np.sin(np.floor(coord) * 12.9898 + float(alc.seed + 71 * j_i))
-            j_off += 0.85 * block_id - 0.80 * dihedral
-
-        # 5 crisp stepped sedimentary caprock & wall bedding ledges (real cantilevered slab spalling, NOT soft egg!)
-        bed_z = cy + np.sort(rng.uniform(0.14 * height, 0.98 * height, size=5))
-        bed_step = np.zeros(n_macro.shape, dtype=np.float64)
-        for bi, bz in enumerate(bed_z):
-            sign = 1.0 if (bi % 2 == 0) else -1.0
-            bed_step += sign * 0.72 * np.tanh((Y - (bz + 0.45 * n_macro)) / 0.42)
-
-        # Lateral natural asymmetry (real alcoves are never mirror symmetric)
-        w_eff = w + 2.6 * n_macro + 0.10 * hw * np.tanh(u / max(depth, 1.0))
-        wn = w_eff / max(hw, 1.0)
-
-        # Gently rising concave sandy/talus alcove floor bench transitioning cleanly to outer cliff apron
-        v_floor = (
-            0.16 * np.maximum(u, 0.0)
-            - 0.14 * np.maximum(-u, 0.0)
-            + 2.0 * np.minimum(wn * wn, 1.6)
-            + 0.70 * n_macro
-            + 0.30 * n_med
-        )
-
-        # Angular flat-slab cantilevered sedimentary overhang with feathered horizontal bedding-plane lateral wings
-        # (avoids vertical cookie-cutter side cuts on wide landscape views while keeping crisp flat spalled roof slabs!)
-        u_pos = np.maximum(u, 0.0)
-        wing_taper = np.power(np.clip(1.0 - 0.72 * (wn * wn), 0.06, 1.0), 1.45)
-        d_eff = np.maximum((depth * wing_taper) + 2.2 * n_macro + 1.10 * j_off + 1.05 * bed_step, 2.5)
-        h_eff = np.maximum(height * np.power(np.clip(1.0 - 0.55 * (wn * wn), 0.18, 1.0), 0.65) + 1.6 * n_macro + 0.85 * j_off, 3.5)
-        u_n = u_pos / d_eff
-        v_above = np.maximum(v - v_floor, 0.0)
-        v_n = v_above / h_eff
-        p_w = float(alc.arch_power)
-        # High power on v_n (3.8) yields flat cantilevered caprock roof slabs; smooth wing_taper feathers ends into strata!
-        q = np.power(np.abs(wn) ** max(p_w, 2.4) + np.power(u_n, 2.8) + np.power(v_n, 3.8), 1.0 / 2.8)
-
-        r_scale = min(depth, height, hw)
-        d_dome = (q - 1.0) * r_scale
-
-        # Add fractured sandstone surface roughness on ceiling & walls (attenuated smoothly near sandy floor)
-        wall_w = np.clip((v - v_floor) / 2.5, 0.0, 1.0)
-        d_dome = d_dome + wall_w * (0.95 * n_med + 0.90 * j_off + 0.75 * bed_step)
-
-        d_floor = v_floor - v
-        d_front = -front_reach - u
-
-        alc_sdf = _smax(d_dome, d_floor, k=1.1)
-        alc_sdf = _smax(alc_sdf, d_front, k=1.2)
-
-        # Optional recessed wide horizontal basal bedding-plane spring-seepage shadow recess (Zion Weeping Rock style —
-        # low flat shale-contact undercut rather than a symmetrical centered cartoon mousehole doorway!)
-        if alc.cavern_throat:
-            t_side = 1.0 if (int(alc.seed) % 2 == 0) else -1.0
-            w_t0 = t_side * 0.18 * hw
-            w_curve = w - (w_t0 + 1.4 * n_macro)
-            v_t_fl = v_floor - 1.2 + 0.04 * np.maximum(u - 0.6 * depth, 0.0)
-            t_w = 0.44 * hw + 1.2 * n_med
-            t_h = 4.6 + 0.8 * n_macro
-            vt_n = np.maximum(v - v_t_fl, 0.0) / np.maximum(t_h, 2.0)
-            wt_n = w_curve / np.maximum(t_w, 3.0)
-            u_t_end = 1.22 * depth
-            u_t_start = 0.52 * depth
-            d_t_arch = (np.sqrt(wt_n * wt_n + (vt_n ** 2.4)) - 1.0) * np.minimum(t_w, t_h) + 0.50 * n_med
-            d_t_fl = v_t_fl - v
-            d_t_back = u - u_t_end
-            d_t_front = u_t_start - u
-            throat_sdf = _smax(_smax(d_t_arch, d_t_fl, k=1.8), _smax(d_t_back, d_t_front, k=2.8), k=2.6)
-            alc_sdf = _smin(alc_sdf, throat_sdf, k=4.2)
-
-        out[ix0:ix1, iy0:iy1, iz0:iz1] = np.minimum(out[ix0:ix1, iy0:iy1, iz0:iz1], alc_sdf)
-
+    packed = _pack_alcoves_11(alcoves)
+    load_runtime_lib().yomi_rt_eval_alcoves_3d(
+        ptr_f64(packed), len(alcoves),
+        float(x0_w), float(y0_up), float(z0_w),
+        int(sx), int(sy), int(sz), float(step_m),
+        ptr_f64(out),
+    )
     return out
 
 
@@ -367,57 +286,19 @@ def arch_void_field(
     sy: int,
     sz: int,
     step_m: float,
+    void_io: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Compute `(sx, sy, sz)` signed void field (`< 0` inside arch air) for natural ridge-neck stone arches."""
-    out = np.full((int(sx), int(sy), int(sz)), 1e6, dtype=np.float64)
+    """Compute `(sx, sy, sz)` signed void field (`< 0` inside arch air) via multithreaded C++17."""
+    out = void_io if void_io is not None else np.full((int(sx), int(sy), int(sz)), 1e6, dtype=np.float64)
     if not arches:
         return out
-    xs = float(x0_w) + np.arange(int(sx), dtype=np.float64) * float(step_m)
-    ys = float(y0_up) + np.arange(int(sy), dtype=np.float64) * float(step_m)
-    zs = float(z0_w) + np.arange(int(sz), dtype=np.float64) * float(step_m)
-
-    for arch in arches:
-        cx, cy, cz = [float(v) for v in arch.center_world]
-        ux, uz = float(arch.through_xz[0]), float(arch.through_xz[1])
-        un = max(math.hypot(ux, uz), 1e-9)
-        ux, uz = ux / un, uz / un
-        tx, tz = -uz, ux
-        hw = 0.5 * float(arch.span_m)
-        hh = float(arch.height_m)
-        hl = 0.5 * float(arch.through_len_m)
-        pad = max(hw, hl) + 14.0
-
-        ix0 = max(0, int(math.floor((cx - pad - x0_w) / step_m)))
-        ix1 = min(int(sx), int(math.ceil((cx + pad - x0_w) / step_m)) + 1)
-        iy0 = max(0, int(math.floor((cy - 12.0 - y0_up) / step_m)))
-        iy1 = min(int(sy), int(math.ceil((cy + hh + 14.0 - y0_up) / step_m)) + 1)
-        iz0 = max(0, int(math.floor((cz - pad - z0_w) / step_m)))
-        iz1 = min(int(sz), int(math.ceil((cz + pad - z0_w) / step_m)) + 1)
-        if ix1 <= ix0 or iy1 <= iy0 or iz1 <= iz0:
-            continue
-
-        X = xs[ix0:ix1, None, None]
-        Y = ys[None, iy0:iy1, None]
-        Z = zs[None, None, iz0:iz1]
-        dx, dz = X - cx, Z - cz
-        u = dx * ux + dz * uz
-        w = dx * tx + dz * tz
-        v = Y - cy
-
-        n_m = _rock_fbm3(u, v, w, int(arch.seed) + 17, (24.0, 10.0), (1.0, 0.48))
-        n_f = _rock_fbm3(u, v, w, int(arch.seed) + 43, (5.5, 2.5), (0.65, 0.28))
-        w_asym = w + 1.5 * n_m + 0.08 * hw * np.tanh((v - 0.5 * hh) / max(hh, 1.0))
-        w_eff = w_asym / max(hw, 1.0)
-        v_fl = -1.2 - 0.04 * np.abs(u) + 1.5 * (w_eff * w_eff) + 0.40 * n_m
-        v_eff = np.maximum(v - v_fl, 0.0) / np.maximum(hh + 1.1 * n_m, 3.0)
-        p_w = 2.05 if arch.style == "sandstone" else 1.90
-        p_v = 2.15 if arch.style == "sandstone" else 1.95
-        q = np.power(np.abs(w_eff) ** p_w + np.power(v_eff, p_v), 1.0 / 2.05)
-        d_tube = (q - 1.0) * min(hw, hh) + 0.55 * n_f
-        d_floor = v_fl - v
-        d_ends = np.abs(u) - hl
-        d_arch = _smax(_smax(d_tube, d_floor, k=1.4), d_ends, k=1.8)
-        out[ix0:ix1, iy0:iy1, iz0:iz1] = np.minimum(out[ix0:ix1, iy0:iy1, iz0:iz1], d_arch)
+    packed = _pack_arches_10(arches)
+    load_runtime_lib().yomi_rt_eval_arches_3d(
+        ptr_f64(packed), len(arches),
+        float(x0_w), float(y0_up), float(z0_w),
+        int(sx), int(sy), int(sz), float(step_m),
+        ptr_f64(out),
+    )
     return out
 
 
@@ -531,127 +412,30 @@ def cliff_overhang_recess(
     ht: np.ndarray,
     slope_deg_xz: np.ndarray,
     drop_xz: np.ndarray,
+    edge_f: np.ndarray | None = None,
+    natural_sdf_io: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Compute `(sx, sy, sz)` horizontal cliff-face recess (metres INTO rock, positive = true 3D undercut overhang!).
-
-    Zero everywhere `slope < min_slope_deg` or `drop < min_drop_m`, guaranteeing 100% seamless chunk boundaries.
-    """
+    """Compute `(sx, sy, sz)` horizontal cliff-face recess (metres INTO rock) via multithreaded C++17 runtime."""
     sx, sy, sz = len(xs), len(ys), len(zs)
-    # Smooth slope & cliff-height gate strictly zero on gentle slopes & plateaus
-    s_gate = np.clip((slope_deg_xz - float(spec.min_slope_deg)) / 12.0, 0.0, 1.0)
-    s_gate = s_gate * s_gate * (3.0 - 2.0 * s_gate)
-    d_gate = np.clip((drop_xz - float(spec.min_drop_m)) / 16.0, 0.0, 1.0)
-    d_gate = d_gate * d_gate * (3.0 - 2.0 * d_gate)
-    xz_gate = s_gate * d_gate
-    if float(xz_gate.max()) < 1e-4:
-        return np.zeros((sx, sy, sz), dtype=np.float64)
-
-    X = xs[:, None, None]
-    Y = ys[None, :, None]
-    Z = zs[None, None, :]
-
-    # Protect upper caprock rim (top 5 m of cliff stays intact cantilevered slab!) and suppress far from surface
-    depth_below_surf = ht[:, None, :] - Y
-    # Only deform within +/- 18 m of the natural cliff face (zero effect deep inside mountain or high in sky!)
-    near_face = np.exp(-((depth_below_surf / 18.0) ** 2))
-    # Caprock brow protection: keep highest rim ledges proud while recessing soft strata right below them!
-    h_loc_max = ndimage.maximum_filter(ht, size=max(5, int(round(12.0 / max(abs(xs[1] - xs[0]), 0.5)))))
-    rim_protect = np.clip((h_loc_max[:, None, :] - 5.0 - Y) / 6.0, 0.0, 1.0)
-
-    rng = np.random.default_rng(int(spec.seed))
-    recess_max = float(spec.max_recess_m)
-
-    # Optional cliff-wide master stratigraphic shale-contact horizons (`master_bed_elevs`):
-    # Runs a continuous horizontal recessed bedding seam all the way across steep cliff walls at the exact
-    # stratigraphic horizon(s) where alcoves nucleate so alcoves lock naturally into cliff-wide geology!
-    master_bed = np.zeros((sx, sy, sz), dtype=np.float64)
-    if spec.master_bed_elevs:
-        x_mid = 0.5 * float(xs[0] + xs[-1])
-        z_mid = 0.5 * float(zs[0] + zs[-1])
-        n_mb = _rock_fbm3(X, Y * 0.15, Z, int(spec.seed) + 61, (85.0, 32.0), (1.05, 0.42))
-        dip_mb = 0.011 * (X - x_mid) - 0.008 * (Z - z_mid) + n_mb
-        for mb_y in spec.master_bed_elevs:
-            dy_mb = (Y + dip_mb) - float(mb_y)
-            up_m = np.clip((dy_mb + 2.8) / 3.4, 0.0, 1.0)
-            dn_m = np.clip((6.6 - dy_mb) / 1.9, 0.0, 1.0)
-            seam = (up_m * up_m * (3.0 - 2.0 * up_m)) * (dn_m * dn_m * (3.0 - 2.0 * dn_m))
-            master_bed = np.maximum(master_bed, 0.76 * recess_max * seam)
-
-    if spec.style == "coastal_notch":
-        # Authentic wave-cut basal sea-cliff notch right above waterline (`sea_level - 1 m .. +6.5 m`)
-        h_sea = Y - float(spec.sea_level)
-        notch = np.exp(-(((h_sea - 1.6) / 2.6) ** 2))
-        n_w = _rock_fbm3(X, Y, Z, int(spec.seed) + 7, (22.0, 9.0), (0.30, 0.15))
-        raw = recess_max * np.clip(notch * (0.85 + n_w), 0.0, 1.25)
-        return raw * xz_gate[:, None, :] * near_face * rim_protect
-
-    if spec.style == "karst_tower":
-        # Chinese fenglin / tropical tower karst 3D basal swamp/water-table solution notch (Monroe 1976; Waltham 2008):
-        # 1) Deep continuous horizontal water-table / floodplain lateral corrosion notch strictly at tower base (`0..7 m` above plain)!
-        # 2) Irregular non-periodic paleo-phreatic bedding overhangs (gated by broad 50m 3D fracture patches — ZERO periodic waffle grids!).
-        dx_step = max(abs(float(xs[1] - xs[0])) if sx > 1 else 1.0, 0.4)
-        z_plain_base = float(np.percentile(ht, 18))
-        h_above_plain = Y - z_plain_base
-        basal_notch = np.exp(-(((h_above_plain - 2.6) / 3.2) ** 2))
-        n_broad = _rock_fbm3(X, Y * 0.35, Z, int(spec.seed) + 19, (68.0, 31.0), (0.70, 0.35))
-        n_fine = _rock_fbm3(X, Y * 0.25, Z, int(spec.seed) + 31, (19.0, 8.5), (0.55, 0.28))
-        # Irregular non-uniform bedding ledges (`22..38 m` apart, active only in natural fracture lenses where `n_broad > 0.22`)
-        sp_k = max(float(spec.bed_spacing_m) * 1.8, 26.0)
-        ph_k = ((Y + 0.012 * X - 0.009 * Z + 3.2 * n_broad) / sp_k) % 1.0
-        lens_gate = np.clip((n_broad - 0.18) / 0.45, 0.0, 1.0)
-        bed_ledge = np.exp(-(((ph_k - 0.35) / 0.09) ** 2)) * lens_gate
-        raw = np.maximum(recess_max * np.clip(0.92 * basal_notch * (0.85 + 0.30 * n_fine) + 0.38 * bed_ledge, 0.0, 1.20), master_bed)
-        h_sm_k = ndimage.gaussian_filter(ht, sigma=max(2.0, 7.0 / dx_step), mode="nearest")
-        backing_k = np.clip((h_sm_k - (ht - 9.0)) / 8.0, 0.0, 1.0)
-        return raw * xz_gate[:, None, :] * backing_k[:, None, :] * near_face * rim_protect
-
-    if spec.style == "columnar_basalt":
-        # Polygonal vertical basalt joint columns (3-axis 60-deg joint prism walls) + horizontal flow-contact undercuts!
-        col_d = 6.5
-        a0 = float(rng.uniform(0.0, math.pi / 3.0))
-        col_step = np.zeros((sx, 1, sz), dtype=np.float64)
-        for k_j in range(3):
-            ang = a0 + k_j * (math.pi / 3.0)
-            c_coord = (xs[:, None] * math.cos(ang) + zs[None, :] * math.sin(ang)) / col_d
-            cell_id = np.floor(c_coord)
-            frac = c_coord - cell_id
-            # Sharp vertical joint groove + stepped hexagonal column faces!
-            groove = np.exp(-((np.minimum(frac, 1.0 - frac) * col_d) / 0.45) ** 2)
-            col_step[:, 0, :] += 0.38 * np.sin(cell_id * 19.13 + k_j * 7.7) + 0.55 * groove
-        # Basal lava-flow contact notch + colonnade/entablature transition bench
-        flow_z = Y + 0.015 * X - 0.012 * Z
-        flow_notch = np.maximum(0.0, np.sin(2.0 * math.pi * flow_z / max(float(spec.bed_spacing_m), 10.0))) ** 2.6
-        raw = np.maximum(recess_max * (0.65 * flow_notch + 0.35 * np.clip(col_step, -0.4, 1.2)), master_bed)
-        return raw * xz_gate[:, None, :] * near_face * rim_protect
-
-    # Default: "sedimentary" (Colorado Plateau Wingate/Kayenta/Navajo & stratified limestone karst cliff overhangs!)
-    # Physically grounded differential-resistance ledges: solid resistant sandstone blocks stepping cleanly over
-    # recessed shale undercuts (2.5..4.5 m recess with sloped talus base & crisp overhang brow — ZERO thin floating wafers!).
-    n_dip = _rock_fbm3(X, Y * 0.12, Z, int(spec.seed) + 13, (110.0, 48.0), (1.8, 0.7))
-    z_bed = Y + 0.016 * X - 0.012 * Z + n_dip
-    sp1 = max(float(spec.bed_spacing_m), 12.0)
-    # Asymmetric geological notch: gradual sloped shale base rising into a crisp recessed undercut directly
-    # underneath a thick solid resistant caprock ledge (55% thick caprock, 45% recessed shale -> ZERO thin fins!)
-    ph1 = (z_bed / sp1) - np.floor(z_bed / sp1)
-    # Ramp smoothly from 0 at ph1=0.05 -> peak 1.0 at ph1=0.38 -> crisp bevel back to 0 by ph1=0.52; solid caprock 0.52..1.0!
-    up_r = np.clip((ph1 - 0.04) / 0.34, 0.0, 1.0)
-    dn_r = np.clip((0.54 - ph1) / 0.14, 0.0, 1.0)
-    soft1 = (up_r * up_r * (3.0 - 2.0 * up_r)) * (dn_r * dn_r * (3.0 - 2.0 * dn_r))
-    # Broad gentle conjugate joint block modulation (steps overhangs laterally without shredding thin spurs!)
-    j_mod = np.ones((sx, 1, sz), dtype=np.float64)
-    for j_i in range(2):
-        ang = float(rng.uniform(-0.7, 0.7) + j_i * 1.4)
-        jsp = float(rng.uniform(16.0, 26.0))
-        coord = (xs[:, None] * math.cos(ang) + zs[None, :] * math.sin(ang)) / jsp
-        bid = np.floor(coord)
-        j_mod[:, 0, :] *= 0.76 + 0.34 * (0.5 + 0.5 * np.sin(bid * 17.31 + j_i * 5.9))
-    n_det = _rock_fbm3(X, Y, Z, int(spec.seed) + 37, (16.0, 7.0), (0.12, 0.06))
-    # Strictly non-negative inward recess (0..recess_max) so rock never balloons outward into floating shelves
-    raw = np.maximum(recess_max * np.clip(soft1 * j_mod + 0.35 * n_det * soft1, 0.0, 1.05), master_bed)
-    # Also suppress overhangs on thin convex ridges/spurs (`local_mean < ht - 6 m`) so narrow fins never slice through!
-    h_sm_spur = ndimage.gaussian_filter(ht, sigma=max(2.0, 8.0 / max(abs(xs[1] - xs[0]), 0.5)), mode="nearest")
-    backing_gate = np.clip((h_sm_spur - (ht - 8.0)) / 8.0, 0.0, 1.0)
-    return raw * xz_gate[:, None, :] * backing_gate[:, None, :] * near_face * rim_protect
+    step_m = abs(float(xs[1] - xs[0])) if sx > 1 else (abs(float(ys[1] - ys[0])) if sy > 1 else 1.0)
+    out = natural_sdf_io if natural_sdf_io is not None else np.zeros((sx, sy, sz), dtype=np.float64)
+    style_id = _OVERHANG_STYLE_IDS.get(spec.style, 0)
+    mb = np.ascontiguousarray(spec.master_bed_elevs, dtype=np.float64) if spec.master_bed_elevs else None
+    ht_c = np.ascontiguousarray(ht, dtype=np.float64)
+    sl_c = np.ascontiguousarray(slope_deg_xz, dtype=np.float64)
+    dr_c = np.ascontiguousarray(drop_xz, dtype=np.float64)
+    ef_c = np.ascontiguousarray(edge_f, dtype=np.float64) if edge_f is not None else None
+    load_runtime_lib().yomi_rt_add_overhang_recess_3d(
+        int(style_id),
+        float(spec.max_recess_m), float(spec.min_slope_deg), float(spec.min_drop_m),
+        float(spec.bed_spacing_m), float(spec.sea_level), int(spec.seed),
+        ptr_f64(mb), len(spec.master_bed_elevs),
+        float(xs[0]), float(ys[0]), float(zs[0]),
+        int(sx), int(sy), int(sz), float(step_m),
+        ptr_f64(ht_c), ptr_f64(sl_c), ptr_f64(dr_c), ptr_f64(ef_c),
+        ptr_f64(out),
+    )
+    return out
 
 
 def karst_hydro_void_field(
@@ -1564,11 +1348,9 @@ class CaveTile:
         else:
             void = np.full((sx, sy, sz), 1e9, dtype=np.float64)
         if alcoves:
-            alc_void = alcove_void_field(alcoves, x0, y0, z0, sx, sy, sz, step_m)
-            void = np.minimum(void, alc_void)
+            alcove_void_field(alcoves, x0, y0, z0, sx, sy, sz, step_m, void_io=void)
         if arches:
-            arch_void = arch_void_field(arches, x0, y0, z0, sx, sy, sz, step_m)
-            void = np.minimum(void, arch_void)
+            arch_void_field(arches, x0, y0, z0, sx, sy, sz, step_m, void_io=void)
         if carve_springs_sinks:
             sp_w = self.springs(world_frame=True)
             sk_w = self.sinks(world_frame=True)
@@ -1740,13 +1522,12 @@ class CaveTile:
                     ).astype(np.float64)
                     natural_sdf = natural_sdf + cb_d * steep_b[:, None, :] * near_b
 
-            # Cliff overhang recess for all supported styles (`sedimentary`, `columnar_basalt`, `coastal_notch`)
+            # Cliff overhang recess for all supported styles (`sedimentary`, `columnar_basalt`, `coastal_notch`, `karst_tower`)
             if overhang_spec is not None:
                 sl_deg = np.degrees(np.arctan(grad_ht))
                 win = max(5, int(round(22.0 / max(step_m, 0.5))))
                 drop_xz = ndimage.maximum_filter(ht_base, size=win) - ndimage.minimum_filter(ht_base, size=win)
-                recess = cliff_overhang_recess(overhang_spec, xs, ys, zs, ht_base, sl_deg, drop_xz)
-                natural_sdf = natural_sdf + recess * edge_f[:, None, :]
+                cliff_overhang_recess(overhang_spec, xs, ys, zs, ht_base, sl_deg, drop_xz, edge_f=edge_f, natural_sdf_io=natural_sdf)
 
                 if overhang_spec.style == "coastal_notch":
                     # Carry bedrock stratification continuously across the coastal headland & cave arch brow
