@@ -566,6 +566,26 @@ def cliff_overhang_recess(
         raw = recess_max * np.clip(notch * (0.85 + n_w), 0.0, 1.25)
         return raw * xz_gate[:, None, :] * near_face * rim_protect
 
+    if spec.style == "karst_tower":
+        # Chinese fenglin / tropical tower karst 3D basal swamp/water-table solution notch (Monroe 1976; Waltham 2008):
+        # 1) Deep continuous horizontal water-table / floodplain lateral corrosion notch strictly at tower base (`0..7 m` above plain)!
+        # 2) Irregular non-periodic paleo-phreatic bedding overhangs (gated by broad 50m 3D fracture patches — ZERO periodic waffle grids!).
+        dx_step = max(abs(float(xs[1] - xs[0])) if sx > 1 else 1.0, 0.4)
+        z_plain_base = float(np.percentile(ht, 18))
+        h_above_plain = Y - z_plain_base
+        basal_notch = np.exp(-(((h_above_plain - 2.6) / 3.2) ** 2))
+        n_broad = _rock_fbm3(X, Y * 0.35, Z, int(spec.seed) + 19, (68.0, 31.0), (0.70, 0.35))
+        n_fine = _rock_fbm3(X, Y * 0.25, Z, int(spec.seed) + 31, (19.0, 8.5), (0.55, 0.28))
+        # Irregular non-uniform bedding ledges (`22..38 m` apart, active only in natural fracture lenses where `n_broad > 0.22`)
+        sp_k = max(float(spec.bed_spacing_m) * 1.8, 26.0)
+        ph_k = ((Y + 0.012 * X - 0.009 * Z + 3.2 * n_broad) / sp_k) % 1.0
+        lens_gate = np.clip((n_broad - 0.18) / 0.45, 0.0, 1.0)
+        bed_ledge = np.exp(-(((ph_k - 0.35) / 0.09) ** 2)) * lens_gate
+        raw = recess_max * np.clip(0.92 * basal_notch * (0.85 + 0.30 * n_fine) + 0.38 * bed_ledge, 0.0, 1.20)
+        h_sm_k = ndimage.gaussian_filter(ht, sigma=max(2.0, 7.0 / dx_step), mode="nearest")
+        backing_k = np.clip((h_sm_k - (ht - 9.0)) / 8.0, 0.0, 1.0)
+        return raw * xz_gate[:, None, :] * backing_k[:, None, :] * near_face * rim_protect
+
     if spec.style == "columnar_basalt":
         # Polygonal vertical basalt joint columns (3-axis 60-deg joint prism walls) + horizontal flow-contact undercuts!
         col_d = 6.5
