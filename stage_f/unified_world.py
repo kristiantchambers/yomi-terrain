@@ -3,10 +3,10 @@
 
 Unifies all 6 stages of Yomi-Terrain into ONE single world-meter coordinate system:
   - Stage 1 (960 m):     Multi-biome physically eroded `World960` (`stage_g/world_builder.py`) OR real-Earth USGS 3DEP GeoTIFF.
-  - Stage 2 (240 m):     Locked `G2` neural super-resolution (`build/g2_v3_weights` / ANE).
-  - Stage 3 (30 m):      Locked 8-ch neural `lv30` fused with macro physical solvers (`physics/`).
-  - Stage 4 (7.5 m):     Apple Neural Engine Core ML (`lv75_v5_pure_s1_dyn`) + unified 3D crust beds.
-  - Stage 5 (1.875 m ->  Apple Neural Engine Core ML (`lv_walk_v5_s1_dyn`) + unified 3D crust beds.
+  - Stage 2 (240 m):     Locked 2-step ANE `G2` (`build/exports/g2_v2/s2`) or `G2 v3` (`build/g2_v3_weights`).
+  - Stage 3 (30 m):      Exported 1-step 100% ANE `lv30_v5_polish_g2500_ane` + halo-padded caprock mesa/strata physics + river carving.
+  - Stage 4 (7.5 m):     Apple Neural Engine Core ML (`lv75_v5_onpolicy_s1_ane`) + smooth 3D crust beds + halo-padded sedimentary & biome physics.
+  - Stage 5 (1.875 m ->  Apple Neural Engine Core ML (`lv_walk_v5_onpolicy_s1_ane`) + halo-padded walk-scale strata & biome geomorphic physics.
              0.469 m):
   - Stage 6 (3D Vol.):   Biome-aware C++17 `CaveTile` (`volumetric/caves/engine.py`) + Hermite QEF Dual Contouring.
 
@@ -56,6 +56,7 @@ _SANDSTONE_FAMILIES = frozenset({"sandstone_pillars", "canyon", "table_mountains
 _KARST_FAMILIES = frozenset({"karst", "karst_plateau", "limestone_downs"})
 _VOLCANIC_FAMILIES = frozenset({"volcanic_islands", "volcanic_highlands"})
 _COASTAL_CLIFF_FAMILIES = frozenset({"fjords"})
+_CRYSTALLINE_FAMILIES = frozenset({"granite_domes", "glacial", "shield_lake_country"})
 
 
 # ---- Unified Volumetric Attachment Handle ----
@@ -240,7 +241,8 @@ class VolumetricAttachment:
 
 class UnifiedWorld:
     """Single cohesive API wrapping Stage 1 (`World960` / GeoTIFF) -> Stage 2 (`G2 v3`) -> Stage 3 (`lv30` neural
-    + zero-halo river carving) -> Stage 4 (`7.5 m` ANE) -> Stage 5 (`1.875 m`/`0.469 m` ANE + 3D crust beds) ->
+    + caprock strata + zero-halo river carving) -> Stage 4 (`7.5 m` ANE + stepped beds & biome physics) ->
+    Stage 5 (`1.875 m`/`0.469 m` ANE + 3D crust beds + walk-scale strata & biome physics) ->
     Stage 6 (biome-aware C++17 volumetric caves, arches, lava tubes & undercut sandstone cliff alcoves)."""
 
     def __init__(
@@ -252,6 +254,8 @@ class UnifiedWorld:
         mode_30m: str = "unified_ane",
         g2_mode: str = "ane",
         use_crust_beds: bool = True,
+        use_strata_physics: bool = True,
+        use_biome_physics: bool = True,
         name: str = "unified_world",
         **streamer_kwargs,
     ):
@@ -267,6 +271,8 @@ class UnifiedWorld:
             mode_30m=mode_30m,
             g2_mode=g2_mode,
             use_crust_beds=use_crust_beds,
+            use_strata_physics=use_strata_physics,
+            use_biome_physics=use_biome_physics,
             **streamer_kwargs,
         )
         self._attachments: list[VolumetricAttachment] = []
@@ -282,6 +288,8 @@ class UnifiedWorld:
         mode_30m: str = "unified_ane",
         g2_mode: str = "ane",
         use_crust_beds: bool = True,
+        use_strata_physics: bool = True,
+        use_biome_physics: bool = True,
         **streamer_kwargs,
     ) -> "UnifiedWorld":
         """Build a multi-biome or single-biome physically eroded world + unified real-time ANE/volumetric engine."""
@@ -304,7 +312,8 @@ class UnifiedWorld:
                 world_rivers = extra + list(w.rivers_world_m or [])
         return cls(
             world=w, world_rivers=world_rivers, seed=seed, mode_30m=mode_30m, g2_mode=g2_mode,
-            use_crust_beds=use_crust_beds, name=preset, **streamer_kwargs,
+            use_crust_beds=use_crust_beds, use_strata_physics=use_strata_physics,
+            use_biome_physics=use_biome_physics, name=preset, **streamer_kwargs,
         )
 
     @classmethod
@@ -319,6 +328,8 @@ class UnifiedWorld:
         mode_30m: str = "unified_ane",
         g2_mode: str = "ane",
         use_crust_beds: bool = True,
+        use_strata_physics: bool = True,
+        use_biome_physics: bool = True,
         **streamer_kwargs,
     ) -> "UnifiedWorld":
         """Wrap a real-Earth bare-earth USGS 3DEP / Copernicus GeoTIFF into the unified real-time ANE/volumetric engine."""
@@ -328,7 +339,8 @@ class UnifiedWorld:
         )
         return cls(
             earth_source=earth, world_rivers=world_rivers, seed=seed, mode_30m=mode_30m, g2_mode=g2_mode,
-            use_crust_beds=use_crust_beds, name=Path(tif_path).stem, **streamer_kwargs,
+            use_crust_beds=use_crust_beds, use_strata_physics=use_strata_physics,
+            use_biome_physics=use_biome_physics, name=Path(tif_path).stem, **streamer_kwargs,
         )
 
     def close(self) -> None:
@@ -351,6 +363,9 @@ class UnifiedWorld:
 
     def family_at(self, wx_m: float, wy_m: float) -> str:
         return self.streamer.family_at(wx_m, wy_m)
+
+    def family_weights_at(self, wx_m: float, wy_m: float) -> dict[str, float]:
+        return self.streamer.family_weights_at(wx_m, wy_m)
 
     def query_height(self, scale_m: float, x0_m: float, y0_m: float, width_px: int, height_px: int) -> np.ndarray:
         """Query seamless heightfield in meters at `scale_m` in {240, 30, 7.5, 1.875, 0.46875}."""
@@ -426,6 +441,8 @@ class UnifiedWorld:
             return (ROCK_VOLCANIC, ROCK_VOLCANIC if has_coast else -1, 0.0 if has_coast else float("nan"), False)
         if fam in _COASTAL_CLIFF_FAMILIES:
             return (-1 if has_coast else ROCK_LIMESTONE, ROCK_CRYSTALLINE if has_coast else -1, 0.0 if has_coast else float("nan"), not has_coast)
+        if fam in _CRYSTALLINE_FAMILIES:
+            return (ROCK_CRYSTALLINE, ROCK_CRYSTALLINE if has_coast else -1, 0.0 if has_coast else float("nan"), False)
         if fam == "sand_sea":
             return (ROCK_SAND, -1, float("nan"), False)
         return (ROCK_LIMESTONE, ROCK_CRYSTALLINE if has_coast else -1, 0.0 if has_coast else float("nan"), True)

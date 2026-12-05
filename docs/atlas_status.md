@@ -1,6 +1,6 @@
 # Active Status — `yomi-terrain` (`atlas/takeover`)
 
-Single source of truth for this branch as of 3 Dec 2026. Obsolete milestones (`yomi_prime` M1, M3 post-model cliff passes) in `docs/atlas_contract.md` are **cancelled**. See `docs/handoff_2026-12-03_to_gemini.md` for full history of earlier mistakes.
+Single source of truth for this branch as of 4 Dec 2026. Obsolete milestones (`yomi_prime` M1, M3 post-model cliff passes) in `docs/atlas_contract.md` are **cancelled**. See `docs/handoff_2026-12-03_to_gemini.md` for full history of earlier mistakes.
 
 ## Direction (from the owner, updated 3 Dec 2026)
 
@@ -91,8 +91,27 @@ Single source of truth for this branch as of 3 Dec 2026. Obsolete milestones (`y
        - Exact `0.000000 m` direct physics zero-touch on Arches, Yosemite, Crater Lake, Death Valley, Devils Postpile, and Mars; unseen Zion clean flat mesas (`max 2127.2 -> 2126.9 m`) and unseen `3,073 m` tectonic V-canyon `plateau_weight_240 = 0.000000` (zero peak-chopping).
    - **Full 30 m ideal-input parity confirmation:** Verified bit-for-bit channel parity (`<= 1e-5` max diff vs training/exam across all 8 spatial planes & 28-dim `cond_vec`), textbook standard-normal `z30` noise, right-side-up `(0, 0)` sub-pixel alignment (`98–99%` of native `240 m` sharpness), and `0.02–0.41 m` RMS live ANE FP16 vs PyTorch FP32 parity across all 7 US sites. Confirmed the sole real-world `s240` gap on sheer 150 m canyon walls is Copernicus GLO-30 vs 1 m USGS LiDAR (`9.6 m` RMSE on Dead Horse Point cliffs; raw `g2500` scores `0.90/0.91` on Copernicus `240 m` vs `0.98/1.01` on LiDAR `240 m`), cleanly bridged by the zero-training mesa + stepped-bed physics.
 
+10. **Unified World System Wave 3–4 — Selective `60 m` Adaptive Store, Sub-Cell VOF Peninsula Mesas, & Real-Time Walkable Geomorphic Physics (`stage_f/world_store240.py`, `stage_f/hybrid_hydro.py`, `stage_f/strata_physics.py`, `stage_f/biome_physics.py`, `stage_f/infinite_streamer.py`, `stage_f/unified_world.py`, 4 Dec 2026):**
+    - **Zero Colab GPU burn** (`0` active GPUs, `0.00/hr`, `32.81` compute units untouched); `~/Code/Pilgrim` and `build/world/world-r77-real` strictly read-only.
+    - **Selective `60 m` Adaptive DCT8+zlib Store & Gibbs-Free `30 m` Frequency-Split Fusion (`stage_f/world_store240.py`, `stage_f/infinite_streamer.py`):**
+      - Exact `2×2` block-mean of `earth30` minus `up240`, gated strictly to rugged cells (`p99 > 4.0 m`), quantized with `8×8` ortho-DCT `int8` + `zlib` and `C^1` boundary taper (`0.00000000 m` seam across active↔inactive `7.68 km` cell edges; `0.016 ms` warm skip).
+      - Stratified planetary audit across `478` cells / `119` GeoTIFFs proves **`2.15 GB` total storage across `world-r77-real`'s `2.78M` land cells** (`4.84 GB` hypothetical `100%` real-Earth ceiling).
+      - Matched `2×2` B-spline `60 m -> 30 m` projection with `3×3` TVD Gibbs-overshoot clamp and shoreline water gate (`1.5 ms/tile`, `0.00000000 m` order-invariance) cuts `7.5 m` RMSE vs Real USGS LiDAR from `29.14 -> 24.08 m` on Dead Horse Point, `12.99 -> 9.54 m` on Crater Lake, and **`11.32 -> 4.46 m` (`2.5×` improvement)** on Great Sand Dunes while keeping `100%` of `lv30 g2500`'s `< 60 m` sharpness.
+    - **World Macro & Mars Upgrades (`stage_f/world_store240.py`, `stage_f/hybrid_hydro.py`, `stage_f/infinite_streamer.py`):**
+      - Numba 4-cell bilinear `sample_strata_beds` (`0.59 ms/tile`, `0.000000` `7.68 km` seam), shift-invariant `_area240_macro` (`0.000000` trunk-river step), coastal `max_lift = 0.000000 m`, Death Valley Badwater `5×5 @ 240 m` relief-gated flat-pan D8 (`0.0%` salt-pan river scars), tightened Crater Lake walkable shoreline (`d0=0.15, w1=0.45`), and bounds-preserving MOLA shock deblurring + continuous Mars biome classification (`Valles Marineris`, `Olympus Mons`, `Cratered Highlands`, `Smooth Plains`).
+    - **4-Tier Canyon Peninsula VOF Slab & Walkable Cleavage/Rill Solver (`stage_f/strata_physics.py`):**
+      - Two-stage peninsula `z_cap` continuation + Euclidean circular crest/blade Sub-Cell VOF slab reconstruction (`30 m`: `15.5 ms`, `7.5 m`: `13.1 ms`) + walkable plumb-ray rock cleavage, conjugate tectonic joints, bedding partings, scree relaxation, and MFD debris-chute rills (`1.88 m`: `5.15 ms`, `0.47 m`: `5.28 ms`; `0.00000000 m` overlap seam across all 4 tiers).
+      - Real 1 m USGS LiDAR Fixed-Point invariance: `1.88 m rms = 0.390 m`, `0.47 m rms = 0.132 m` (`p90 = 79.1°` vs `79.2°` truth, southern prow `p95_z = 1744.4 m` vs `1746.1 m` truth). Unseen Zion (`z_max = 2116.9 m`, zero square pads), unseen Grand Canyon (`719..1662 m`), and unseen `3,073 m` V-canyon (`0.000 m` zero-touch) clean.
+    - **Real-Time Multi-Biome Walkable Process Solver (`stage_f/biome_physics.py`, `stage_f/infinite_streamer.py`, `stage_f/unified_world.py`):**
+      - Eliminates isotropic `1.875 m`/`0.47 m` UNet diffusion oatmeal in **`3.35–15.32 ms/tile`** (`0.00000000 m` overlap across all 18 biome × scale cases; `0.00000000 m` Death Valley zero-touch; 5/5 Real 1 m USGS LiDAR Fixed-Point & Repair gates green with `0.04%–0.51%` relative FixedPt RMSE):
+        1. *Aeolian Erg Dunes (`sand_sea`, `Great Sand Dunes`, `yomi_prime`):* Asymmetric `12°` stoss / `33°` slipface barchanoid crests with Y-defect bifurcations and `0.47 m` wind ripples (`coh 0.792 -> 0.938`).
+        2. *Two-Phase Volcanic, Glacial & Granite Bedrock vs Scree (`Crater Lake`, `Devils Postpile`, `Yosemite`):* Smooth gravity-relaxed concave scree chutes + MFD gullies framing bare volcanic feeder dikes, glacial plucked steps + Jagla-Rojo basalt columns, and Martel dome-curving granite exfoliation scarps (`Yosemite FixedPt = 0.106 m`, `coh 0.770 -> 0.894`).
+        3. *Slickrock Fracture Fins & Sandy Washes (`Arches`, `Karst`):* Parallel Entrada tectonic joint fins separated by flat-floored windblown washes.
+    - **Full-Stack Timing & Order Benchmark (`stage_f/atlas_timing.py`, `build/atlas/timing_wave4.json`):**
+      - `atlas_timing.py order`: **`0.00000000 m`** discrepancy across all 4 tiers (`30 m`, `7.5 m`, `1.875 m`, `0.46875 m`).
+      - `atlas_timing.py budgets`: World build `1.75 s`, whole `153.6 km` world at `240 m` `3.49 s`; warm `256×256` block median streaming latency `0.403 s` (`30 m`), `0.318 s` (`7.5 m`), `0.170 s` (`1.875 m`), `0.169 s` (`0.46875 m`).
+
 ## Next
 
-1. **Optional future Run 3 — strata/mesa-cap-conditioned `lv30` (`32.81` Colab credits preserved):** Zero-training physics + `g2500` now delivers flat caprock mesa rims and horizontal stepped canyon benches across all Earth sedimentary canyons with zero training cost. A future strata-conditioned `lv30` retrain remains optional if even finer sub-240 m geological structure is ever desired.
-2. **Optional future `lv_walk` polish:** Mildly rebalance `lv_walk` `syn_sharp_w` (`0.08 -> 0.04`) + `anchor_w` (`0.03`) to remove the residual `0.47 m` high-frequency overshoot on steep glacial/granite ridges (Devils Postpile `0.47 m` `lap=1.896`, Yosemite `0.47 m` `o45=9.38%` vs `2.32%`).
-3. **Minor future runtime cleanup:** Make `_area240_macro` trunk-river seeding fully macro-box-invariant across `7.68 km` block transitions (currently `0.004–0.013 m` RMS terrain effect, non-blocking) and refresh legacy model name comments in `stage_f/infinite_streamer.py`.
+1. **Optional baked `.s60` file export for Pilgrim C++ runtime (`tdrt`):** Materialize the `2.15 GB` selective `60 m` DCT8+zlib layer alongside `skeleton240` when wiring into Pilgrim's standalone C++ runtime (`~/Code/Pilgrim` kept read-only here).
+2. **Optional future strata-conditioned `lv30` (`32.81` Colab credits preserved):** Only if sub-60 m neural strata synthesis without runtime `30 m` PDE steps is ever desired.
