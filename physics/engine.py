@@ -69,7 +69,7 @@ def load_lib(force_rebuild: bool = False) -> ctypes.CDLL:
             "-Wall", "-Wextra", "-Wno-unused-parameter",
             "-shared", "-fPIC",
             "-Wl,-install_name,@rpath/libyomi_physics.dylib",
-            "-current_version", "0.2.0", "-compatibility_version", "0.1.0",
+            "-current_version", "0.3.0", "-compatibility_version", "0.1.0",
             str(src_cpp), "-o", str(BUILD_LIB),
         ]
         r = subprocess.run(cmd, capture_output=True, text=True)

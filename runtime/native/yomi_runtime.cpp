@@ -152,6 +152,55 @@ void yomi_rt_carve_chunk_3d(
     );
 }
 
+void yomi_rt_eval_hydro_undercuts_3d(
+    const double* hydro_12, int32_t n_hydro,
+    double x0_w, double y0_up, double z0_w,
+    int32_t sx, int32_t sy, int32_t sz, double step_m,
+    double* void_io
+) {
+    yomi::rt::eval_hydro_undercuts_3d_cpp(hydro_12, n_hydro, x0_w, y0_up, z0_w, sx, sy, sz, step_m, void_io);
+}
+
+void yomi_rt_plan_hydro_features(
+    const double* h_grid, const float* discharge_opt,
+    int32_t ny, int32_t nx, double dx_m,
+    double gx0_m, double gz0_m,
+    double tx0_m, double tz0_m, double tx1_m, double tz1_m,
+    double sea_level, int64_t seed,
+    double* hydro_12_out, int32_t max_hydro, int32_t* n_hydro_out
+) {
+    int nh = 0;
+    yomi::rt::plan_hydro_features_cpp(
+        h_grid, discharge_opt, ny, nx, dx_m, gx0_m, gz0_m,
+        tx0_m, tz0_m, tx1_m, tz1_m, sea_level, seed,
+        hydro_12_out, max_hydro, &nh
+    );
+    if (n_hydro_out) *n_hydro_out = int32_t(nh);
+}
+
+void yomi_rt_carve_chunk_3d_v3(
+    int32_t style_id, double max_recess_m, double sea_level, int64_t seed,
+    double x0_w, double y0_up, double z0_w,
+    int32_t sx, int32_t sy, int32_t sz, double step_m,
+    const double* ht_padded, int32_t pad_xz,
+    const double* alcoves_11_opt, int32_t n_alcoves,
+    const double* arches_10_opt, int32_t n_arches,
+    const double* hydro_12_opt, int32_t n_hydro,
+    const float* cave_void_f32_opt,
+    float* sdf_out_f32,
+    uint8_t* rock_attrs_u8x4_out_opt
+) {
+    yomi::rt::carve_chunk_3d_v3_cpp(
+        style_id, max_recess_m, sea_level, seed,
+        x0_w, y0_up, z0_w, sx, sy, sz, step_m,
+        ht_padded, pad_xz,
+        alcoves_11_opt, n_alcoves,
+        arches_10_opt, n_arches,
+        hydro_12_opt, n_hydro,
+        cave_void_f32_opt, sdf_out_f32, rock_attrs_u8x4_out_opt
+    );
+}
+
 void yomi_rt_priority_flood(
     const double* h_in, const uint8_t* sea_mask_opt,
     int32_t H, int32_t W,
@@ -367,6 +416,19 @@ void yomi_rt_biome_extras_run(
     yomi::rt::biome_extras_run_cpp(
         h_io, H, W, ix_pad, iy_pad, dx_m, seed,
         has_coast, w_coast, sea_level, has_fan, w_fan, has_lava, w_lava
+    );
+}
+
+void yomi_rt_biome_v3_run(
+    double* h_io, int32_t H, int32_t W,
+    int64_t ix_pad, int64_t iy_pad, double dx_m, int64_t seed,
+    int32_t has_glacial_trough, const double* w_glacial,
+    int32_t has_craters, const double* w_crater,
+    int32_t has_braided, const double* w_braided
+) {
+    yomi::rt::biome_v3_run_cpp(
+        h_io, H, W, ix_pad, iy_pad, dx_m, seed,
+        has_glacial_trough, w_glacial, has_craters, w_crater, has_braided, w_braided
     );
 }
 

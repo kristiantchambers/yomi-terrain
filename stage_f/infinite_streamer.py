@@ -354,19 +354,6 @@ def _tent_weights_2d(tile: int = TILE, stride: int = STRIDE) -> np.ndarray:
     return w1[:, None] * w1[None, :]
 
 
-def _bilinear_up2_centres(a: np.ndarray) -> np.ndarray:
-    """Two-fold bilinear upsampling on cell centres with the edge value held (`align_corners=False`)."""
-    n0, n1 = a.shape
-    def axis(n):
-        u = np.clip((np.arange(2 * n) + 0.5) / 2.0 - 0.5, 0.0, n - 1.0)
-        lo = np.minimum(np.floor(u).astype(np.int64), n - 2)
-        return lo, (u - lo)
-    r, fr = axis(n0)
-    c, fc = axis(n1)
-    rows = a[r] * (1.0 - fr)[:, None] + a[r + 1] * fr[:, None]
-    return rows[:, c] * (1.0 - fc)[None, :] + rows[:, c + 1] * fc[None, :]
-
-
 def _bilinear_up4_centres(a: np.ndarray) -> np.ndarray:
     """Four-fold bilinear upsampling on cell centres with the edge value held, as torch's
     F.interpolate(mode="bilinear", align_corners=False) does it."""
@@ -612,7 +599,6 @@ class InfiniteTerrainStreamer:
         as_trained_inputs: bool = True,
         use_strata_physics: bool = True,
         use_biome_physics: bool = True,
-        use_selective_60m: bool = True,
         use_biome_lv30_amount: bool = True,
         use_biome_fine_amount: bool = True,
     ):
@@ -663,7 +649,6 @@ class InfiniteTerrainStreamer:
         self.use_crust_beds = bool(use_crust_beds)
         self.use_strata_physics = bool(use_strata_physics)
         self.use_biome_physics = bool(use_biome_physics)
-        self.use_selective_60m = bool(use_selective_60m)
         self.use_biome_lv30_amount = bool(use_biome_lv30_amount)
         self.use_biome_fine_amount = bool(use_biome_fine_amount)
         # True: the nets below 30 m get their inputs as training built them (docs/atlas_contract.md, step 1.2):
@@ -1298,46 +1283,6 @@ class InfiniteTerrainStreamer:
             self._biome_eng = bp_mod.BiomePhysicsEngine(self, seed=self.seed)
         return self._biome_eng
 
-    def _fuse_selective_60m_30(
-        self,
-        h30_lv30: np.ndarray,
-        h_macro: np.ndarray,
-        sk_pad: np.ndarray,
-        s_mean: float,
-        px0: int,
-        py0: int,
-        wat_w: np.ndarray | None = None,
-    ) -> np.ndarray:
-        """Exact matched `2x2` B-spline frequency-split `60 m -> 30 m` fusion (`0.9 ms/tile`, zero `s60` blur, TVD Gibbs-free!):
-        locks `>= 60 m` narrow mesa necks, caldera rims, and star-dune crests 100% un-diluted onto `sample_60_selective`
-        while preserving `lv30`'s pure `30-60 m` Nyquist sub-band (fed exact trained `s240` inputs, `0.00000000 m` seam)."""
-        ws = self.world_store
-        if not self.use_selective_60m or ws is None or not hasattr(ws, "sample_60_selective"):
-            return h30_lv30
-        sel = ws.sample_60_selective((px0 // 2) - 16, (py0 // 2) - 16, 160, 160)
-        if sel is None:
-            return h30_lv30
-        t_f = time.perf_counter()
-        s60, w60 = sel
-        w60_64 = np.asarray(w60, dtype=np.float64)
-        if float(w60_64.max()) <= 1e-6:
-            return h30_lv30
-        w30_60 = 1.0 if float(w60_64.min()) >= 1.0 - 1e-6 else np.clip(_bilinear_up2_centres(w60_64)[32:-32, 32:-32], 0.0, 1.0)
-        if wat_w is not None:
-            w30_60 = w30_60 * (1.0 - _smoothstep_np(np.asarray(wat_w, dtype=np.float64), 0.30, 0.72))
-        sk60 = sk_pad[96:416, 96:416].reshape(160, 2, 160, 2).mean(axis=(1, 3)) + s_mean
-        res30 = np.asarray(h30_lv30, dtype=np.float64) - h_macro
-        res60 = np.pad(res30, 32, mode="reflect").reshape(160, 2, 160, 2).mean(axis=(1, 3))
-        d60 = np.asarray(s60, dtype=np.float64) - (sk60 + res60)
-        dm = float(d60.mean())
-        d30 = (L30.up240_np(d60 - dm, c=2) + dm)[32:-32, 32:-32]
-        d_lo = np.repeat(np.repeat(ndimage.minimum_filter(d60, size=3, mode="nearest")[16:-16, 16:-16], 2, axis=0), 2, axis=1)
-        d_hi = np.repeat(np.repeat(ndimage.maximum_filter(d60, size=3, mode="nearest")[16:-16, 16:-16], 2, axis=0), 2, axis=1)
-        d30 = np.clip(d30, d_lo, d_hi)
-        out = h30_lv30 + w30_60 * d30
-        self.stats["fuse_60_ms"].append((time.perf_counter() - t_f) * 1000.0)
-        return out
-
     def _get_30_raw_tile(self, tx: int, ty: int) -> np.ndarray:
         """Compute & cache a raw neural/physics 256x256 @ 30 m tile covering pixels `[tx*192 .. tx*192+256)`."""
         key = (int(tx), int(ty))
@@ -1557,7 +1502,6 @@ class InfiniteTerrainStreamer:
             y_pred = self._lv30_ane.predict(x_raw, cv[None])
             self.stats["ane_30_ms"].append(self._lv30_ane.last_ms)
             h30_raw = h_macro + y_pred * (sc_dec30 * y_scale)
-            h30_raw = self._fuse_selective_60m_30(h30_raw, h_macro, sk_pad, s_mean, px0, py0, wat_w=wat_w)
             h30_raw = self._apply_downward_river_carve(h30_raw, h_macro, s_pad[sl, sl], px0, py0)
             h30 = h30_raw.astype(np.float32)
         elif self.mode_30m == "hybrid_ane":
@@ -1571,7 +1515,6 @@ class InfiniteTerrainStreamer:
             y_pred = self._hybrid30_ane.predict(x_raw, cv[None])
             self.stats["ane_30_ms"].append(self._hybrid30_ane.last_ms)
             h30_raw = h_macro + y_pred * (sc_w * y_scale)
-            h30_raw = self._fuse_selective_60m_30(h30_raw, h_macro, sk_pad, s_mean, px0, py0, wat_w=wat_w)
             if not is_hybrid_11ch:
                 h30_raw = self._apply_downward_river_carve(h30_raw, h_macro, s_pad[sl, sl], px0, py0)
             h30 = h30_raw.astype(np.float32)
@@ -1600,8 +1543,7 @@ class InfiniteTerrainStreamer:
                         self._lv30_net, csp_t, cv_t, steps=self.lv30_steps, seed=self.seed,
                         noise=z_t, guide=self.lv30_guide, guide_net=self._lv30_guide_net, amp=False,
                     )[0, 0].cpu().numpy()
-            h30_raw = self._fuse_selective_60m_30(h_macro + y_pred * (sc_w * y_scale), h_macro, sk_pad, s_mean, px0, py0, wat_w=wat_w)
-            h30 = h30_raw.astype(np.float32)
+            h30 = (h_macro + y_pred * (sc_w * y_scale)).astype(np.float32)
         elif self.mode_30m == "unified_neural" or is_mesa_10ch:
             # Direct PyTorch 8-ch or 10-ch lv30-mesa (Karras Heun teacher OR 1-step distilled student)
             # paired with strictly monotonic downward, zero-halo river-spline carving!
@@ -1624,7 +1566,6 @@ class InfiniteTerrainStreamer:
                         noise=z_t, guide=eff_guide, guide_net=self._lv30_guide_net, amp=False,
                     )[0, 0].cpu().numpy()
             h30_raw = h_macro + y_pred * (sc_w * y_scale)
-            h30_raw = self._fuse_selective_60m_30(h30_raw, h_macro, sk_pad, s_mean, px0, py0, wat_w=wat_w)
             h30_raw = self._apply_downward_river_carve(h30_raw, h_macro, s_pad[sl, sl], px0, py0)
             h30 = h30_raw.astype(np.float32)
         else:
@@ -1657,7 +1598,6 @@ class InfiniteTerrainStreamer:
                 y_pred = x[0, 0].cpu().numpy()
 
             h30_raw = h_macro + y_pred * (sc_w * y_scale)
-            h30_raw = self._fuse_selective_60m_30(h30_raw, h_macro, sk_pad, s_mean, px0, py0, wat_w=wat_w)
             h30_raw = self._apply_downward_river_carve(h30_raw, h_macro, s_pad[sl, sl], px0, py0)
             h30 = h30_raw.astype(np.float32)
 

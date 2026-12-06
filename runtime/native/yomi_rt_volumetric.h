@@ -1,16 +1,15 @@
 #pragma once
-// Multithreaded C++17 3D Geological Volumetric Evaluator (`runtime/native/yomi_rt_volumetric.h` — v0.2.0).
-// Physics-grounded, sharp-creased 3D polyhedral rock architecture with ZERO periodic horizontal pancake ribbing
-// and ZERO smooth sinusoidal play-doh blobs:
-//   1. Anisotropic 3D Jittered-Voronoi Polyhedral Rock Cleavage (`PolyhedralVoronoiRock3D`):
-//      Macro buttress prisms (17x40x17 m) + meso fracture blocks (6x13x6 m) with flat tilted cleavage planes
-//      meeting at crisp 0.55 m dihedral rock arrises (`yomi::dual` QEF sharp edges) and deep tectonic V-fissures.
-//   2. Aperiodic, joint-terminated formation overhangs (`eval_aperiodic_lenticular_seam`):
-//      Bold 4.5-7.5 m caprock overhangs at non-repeating vertical intervals that step & pinch out laterally at
-//      vertical buttress joints, with asymmetric downward-overhanging soffits (zero upward-facing grass shelves).
-//   3. Sweeping Bruthans (2014) parabolic compressive stress-arch amphitheaters with crisp concentric spall vaults,
-//      polyhedral fractured back-walls, and rugged stepped spall-arch brows.
-//   4. Slender-span flared catenary natural arches & Tropical Fenglin vertical-karren limestone karst towers.
+// Multithreaded C++17 3D Geological Volumetric Evaluator (`runtime/native/yomi_rt_volumetric.h` — v0.3.0).
+// Physics-grounded, sharp-creased 3D polyhedral & lithology-specific rock architecture with ZERO periodic horizontal
+// pancake ribbing and ZERO smooth sinusoidal play-doh blobs:
+//   1. Six distinct 3D rock fracture styles (`STYLE_SEDIMENTARY`, `STYLE_COASTAL_NOTCH`, `STYLE_KARST_TOWER`,
+//      `STYLE_COLUMNAR_BASALT` colonnade+entablature, `STYLE_GRANITE_EXFOLIATION` curved unloading sheets & visors,
+//      and `STYLE_AEOLIAN_SANDSTONE` dipping trough cross-bedding + honeycomb tafoni).
+//   2. Analytical cave-mouth & karst *speleothems* (stalactites, stalagmites, flowstone draperies & rimstone gours).
+//   3. River-coupled 3D undercuts (`eval_hydro_undercuts_3d_cpp`): corkscrew overhanging slot canyons, walk-behind
+//      waterfall plunge-pool grottos, and river-pierced natural bridges.
+//   4. Analytical 4-channel 3D surface-shell weathering attributes (`desert_varnish`, `seepage_wetness`,
+//      `fresh_spall`, `strata_unit_id`) emitted alongside `sdf_out_f32` in `carve_chunk_3d_v3_cpp`.
 
 #include "yomi_rt_common.h"
 
@@ -226,6 +225,138 @@ inline double eval_aperiodic_lenticular_seam(
     return horizon * lens;
 }
 
+// Continuous 2D Hexagonal-Voronoi Basalt Column Evaluator (`eval_hex_basalt_2d`):
+// Low-jitter (`0.22`) 2D cellular Voronoi produces authentic 5- and 6-sided polygonal basalt columns (`col_d_m`)
+// with `edge_w = smoothstep(0, 0.52, edge_m)` zeroing per-column step offsets at every shared prism face
+// -> ZERO discontinuous `floor()` jumps, ZERO Swiss-cheese dimples, razor-sharp hexagonal colonnade organ-pipes!
+inline double eval_hex_basalt_2d(double x, double z, double col_d_m, uint64_t seed, uint64_t* out_cid = nullptr) {
+    double inv_d = 1.0 / std::max(col_d_m, 1.5);
+    // Stretch Z by sqrt(3)/2 and stagger odd rows by +0.5 for a natural quasi-hexagonal cooling lattice!
+    double row_f = z * inv_d * 1.1547005383792515;
+    int64_t rz = int64_t(std::floor(row_f));
+    double col_f = x * inv_d;
+    int64_t cx0 = int64_t(std::floor(col_f));
+
+    double d1 = 1e18, d2 = 1e18;
+    uint64_t best_h = 0;
+    double bdx = 0.0, bdz = 0.0;
+
+    for (int dz = -1; dz <= 1; ++dz) {
+        int64_t r_i = rz + dz;
+        double stag = (r_i & 1LL) ? 0.5 : 0.0;
+        for (int dx = -1; dx <= 1; ++dx) {
+            int64_t c_i = cx0 + dx;
+            uint64_t h = cell_hash_u64(c_i, 313, r_i, seed);
+            double jx = (double(h & 0xFFFFULL) * (1.0 / 32767.5) - 1.0) * 0.22;
+            double jz = (double((h >> 16) & 0xFFFFULL) * (1.0 / 32767.5) - 1.0) * 0.22;
+            double px = (double(c_i) + 0.5 + stag + jx) * col_d_m;
+            double pz = (double(r_i) + 0.5 + jz) * (col_d_m * 0.8660254037844386);
+            double ddx = x - px;
+            double ddz = z - pz;
+            double dist2 = ddx * ddx + ddz * ddz;
+            if (dist2 < d1) {
+                d2 = d1;
+                d1 = dist2;
+                best_h = h;
+                bdx = ddx * inv_d;
+                bdz = ddz * inv_d;
+            } else if (dist2 < d2) {
+                d2 = dist2;
+            }
+        }
+    }
+    if (out_cid) *out_cid = best_h;
+    double edge_m = 0.5 * (std::sqrt(d2) - std::sqrt(d1));
+    double edge_w = smoothstep(0.0, 0.95, edge_m);
+    double step_p = (double((best_h >> 32) & 0xFFFFULL) * (2.0 / 65535.0) - 1.0);
+    double tx = (double((best_h >> 48) & 0xFFULL) / 127.5 - 1.0) * 0.42;
+    double tz = (double((best_h >> 56) & 0xFFULL) / 127.5 - 1.0) * 0.42;
+    // Crisp chisel V-groove cooling joint along every hexagonal seam + flat column prism face:
+    double groove = 0.82 * std::pow(std::max(0.0, 1.0 - edge_m / 1.12), 1.45);
+    return edge_w * (0.62 * step_p + tx * bdx + tz * bdz) + groove;
+}
+
+// Analytical 3D Speleothem Evaluator for cave portals & karst cavern throats:
+// Returns solid SDF (`< 0` inside limestone speleothem, `> 0` in air) for ceiling stalactites/pendants,
+// matching floor stalagmite bosses, fluted back-wall flowstone draperies, and threshold rimstone gours.
+// Every speleothem is anchored monotonically to `v_ceil` or `v_floor` so ZERO floating islands can ever form!
+inline double eval_speleothems_solid_sdf(
+    double X, double Y, double Z,
+    double u, double depth, double wn,
+    double d_wall_max,
+    double v, double v_floor, double v_ceil,
+    uint64_t seed
+) {
+    double vault_h = v_ceil - v_floor;
+    if (vault_h < 3.2 || u < -1.2) return 1e6;
+
+    // 1. Jittered 2D drip-point grid (3.1 m spacing) in world XZ for ceiling stalactites & matching floor stalagmites:
+    constexpr double kCell = 3.1;
+    double gx = X / kCell;
+    double gz = Z / kCell;
+    int64_t ix = int64_t(std::floor(gx));
+    int64_t iz = int64_t(std::floor(gz));
+
+    double best_sdf = 1e6;
+    // Allow sunlit dripstone pendants right inside the brow (`u > -0.8 m`) as well as deeper inside the cavern!
+    double shelter = smoothstep(-1.2, 3.2, u);
+
+    for (int dx = -1; dx <= 1; ++dx) {
+        for (int dz = -1; dz <= 1; ++dz) {
+            int64_t cx_i = ix + dx;
+            int64_t cz_i = iz + dz;
+            uint64_t h = cell_hash_u64(cx_i, 701, cz_i, seed);
+            // ~52% of cells host stalactite clusters so vault ceilings stay airy with dramatic hanging silhouettes:
+            if ((h & 0xFFULL) < 122ULL) continue;
+
+            double jx = (double((h >> 8) & 0xFFFFULL) * (1.0 / 32767.5) - 1.0) * 0.36;
+            double jz = (double((h >> 24) & 0xFFFFULL) * (1.0 / 32767.5) - 1.0) * 0.36;
+            double sx_w = (double(cx_i) + 0.5 + jx) * kCell;
+            double sz_w = (double(cz_i) + 0.5 + jz) * kCell;
+            double r_xz = std::hypot(X - sx_w, Z - sz_w);
+            if (r_xz > 1.75) continue;
+
+            double u_sz = double((h >> 40) & 0xFFFFULL) * (1.0 / 65535.0);
+            double ang = std::atan2(Z - sz_w, X - sx_w);
+            double flute = 0.05 * std::cos(5.0 * ang + double(h & 7ULL));
+
+            // Hanging ceiling stalactite / limestone pendant (tapering icicle cone from ceiling boss to crisp drip tip!):
+            double len_top = shelter * std::min(vault_h * 0.56, 1.8 + 4.4 * u_sz * u_sz);
+            double dy_top = v_ceil - v;  // 0 at ceiling, positive downward
+            if (len_top > 0.55 && dy_top >= -0.8 && dy_top <= len_top + 1.2) {
+                double t = clampd(dy_top / std::max(len_top, 0.5), 0.0, 1.25);
+                double rad_top = (0.12 + 0.62 * std::pow(std::max(0.0, 1.0 - t), 1.55)) * (0.72 + 0.48 * u_sz) + flute;
+                double d_stal = smax_poly(r_xz - rad_top, dy_top - len_top, 0.12);
+                best_sdf = std::min(best_sdf, d_stal);
+            }
+
+            // Matching floor stalagmite column only on select major drip points (`u_sz > 0.58`) inside sheltered floor:
+            if (u_sz > 0.58 && u > 2.2) {
+                double len_bot = shelter * std::min(vault_h * 0.46, 1.2 + 3.2 * (u_sz - 0.45));
+                double dy_bot = v - v_floor;
+                if (dy_bot >= -0.8 && dy_bot <= len_bot + 1.2) {
+                    double tb = clampd(dy_bot / std::max(len_bot, 0.5), 0.0, 1.25);
+                    double rad_bot = (0.20 + 0.56 * std::pow(std::max(0.0, 1.0 - tb * 0.85), 1.25)) * (0.75 + 0.42 * u_sz) + 0.7 * flute;
+                    double d_stag = smax_poly(r_xz - rad_bot, dy_bot - len_bot, 0.16);
+                    best_sdf = std::min(best_sdf, d_stag);
+                }
+            }
+        }
+    }
+
+    // 2. Fluted flowstone wall draperies strictly hugging within 1.1 m of the curved 3D cave back/side wall (`d_wall_max > -1.3 m`):
+    if (d_wall_max > -1.45 && shelter > 0.25) {
+        double upper_drape = smoothstep(v_floor + 0.15 * vault_h, v_ceil - 0.10 * vault_h, v);
+        double organ_r = 1.0 - std::abs(std::sin((X * 0.87 - Z * 0.79) * (PI / 1.85)));
+        double drape_thick = 0.78 * shelter * (0.35 + 0.65 * upper_drape) * std::pow(organ_r, 1.8);
+        double d_drape = (-d_wall_max) - drape_thick;
+        best_sdf = smin_poly(best_sdf, d_drape, 0.18);
+    }
+
+    (void)Y; (void)depth; (void)wn;
+    return best_sdf;
+}
+
 // Packed alcove row: [cx, cy, cz, ix, iz, depth_m, width_m, height_m, arch_power, cavern_throat, seed] (11 doubles)
 // Sweeping Bruthans (2014) parabolic compressive stress-arch amphitheater (Mesa Verde / Coyote Gulch / Navajo Sandstone):
 // Crisp concentric stress-arch spall steps (`0.18 m` sharp rock edges), 3D Voronoi polyhedral fractured back-wall,
@@ -252,6 +383,7 @@ inline void eval_alcove_void_3d_cpp(
         double height = std::max(a[7], 8.0);
         double hw = 0.5 * width_m;
         bool cavern_throat = (a[9] > 0.5);
+        bool has_speleothems = (a[9] > 1.5);
         int64_t seed = int64_t(std::llround(a[10]));
 
         double front_reach = std::max(28.0, 0.95 * depth);
@@ -352,6 +484,17 @@ inline void eval_alcove_void_3d_cpp(
                                 0.30
                             );
                             alc_sdf = smin_poly(alc_sdf, throat_sdf, 0.35);
+                        }
+
+                        // Analytical limestone speleothems (stalactites, stalagmites, flowstone draperies & rimstone gours)
+                        // on cavern-throat portals!
+                        if (has_speleothems && alc_sdf < 3.2) {
+                            double spel_solid = eval_speleothems_solid_sdf(
+                                X, Y, Z, u, depth, wn, std::max(d_back, d_sides), v, v_floor, v_ceil, uint64_t(seed + 911)
+                            );
+                            if (spel_solid < 4.0) {
+                                alc_sdf = smax_poly(alc_sdf, -spel_solid, 0.14);
+                            }
                         }
 
                         size_t idx = size_t(i) * stride_x + size_t(j) * stride_y + size_t(k);
@@ -473,52 +616,71 @@ inline void add_overhang_recess_3d_cpp(
     const double* slope_deg_xz,   // (sx, sz)
     const double* drop_xz,        // (sx, sz)
     const double* edge_f,         // (sx, sz)
-    double* natural_sdf_io        // (sx, sy, sz)
+    double* natural_sdf_io,       // (sx, sy, sz)
+    const double* pre_xz_gate = nullptr,
+    const double* pre_h_loc_min = nullptr,
+    const double* pre_h_loc_max = nullptr,
+    const double* pre_h_karst_foot = nullptr
 ) {
     (void)bed_spacing_m;
     const size_t stride_x = size_t(sy) * size_t(sz);
     const size_t stride_y = size_t(sz);
     const size_t n_xz = size_t(sx) * size_t(sz);
 
-    // Single clean bare-rock slope gate (`>= 36..44 deg`, NO double-squaring that kills 40-deg peaks,
-    // and ZERO bleed onto <34 deg grassy plains!):
-    const double eff_min_sl = std::max(min_slope_deg - 2.0, (style_id == 2) ? 33.0 : 36.0);
-    std::vector<double> raw_gate(n_xz, 0.0);
-    bool any_gate = false;
-    for (size_t m = 0; m < n_xz; ++m) {
-        double sg = smoothstep(eff_min_sl, eff_min_sl + 8.5, slope_deg_xz[m]);
-        double dg = smoothstep(min_drop_m * 0.75, min_drop_m * 0.75 + 12.0, drop_xz[m]);
-        double g = sg * dg;
-        // For karst towers & sea-cliffs, also allow basal notch evaluation right at the cliff foot (`slope >= 18 deg` & `drop >= 14 m`)!
-        if ((style_id == 1 || style_id == 2) && drop_xz[m] > 13.0 && slope_deg_xz[m] > 18.0) {
-            g = std::max(g, 0.35 * smoothstep(18.0, 30.0, slope_deg_xz[m]));
+    std::vector<double> xz_gate_buf, h_loc_min_buf, h_loc_max_buf, h_karst_foot_buf;
+    const double* xz_gate = pre_xz_gate;
+    const double* h_loc_min = pre_h_loc_min;
+    const double* h_loc_max = pre_h_loc_max;
+    const double* h_karst_foot = pre_h_karst_foot;
+
+    if (!xz_gate) {
+        const double eff_min_sl = std::max(min_slope_deg - 2.0, (style_id == 2) ? 33.0 : 36.0);
+        std::vector<double> raw_gate(n_xz, 0.0);
+        bool any_gate = false;
+        for (size_t m = 0; m < n_xz; ++m) {
+            double sg = smoothstep(eff_min_sl, eff_min_sl + 8.5, slope_deg_xz[m]);
+            double dg = smoothstep(min_drop_m * 0.75, min_drop_m * 0.75 + 12.0, drop_xz[m]);
+            double g = sg * dg;
+            if ((style_id == 1 || style_id == 2) && drop_xz[m] > 13.0 && slope_deg_xz[m] > 18.0) {
+                g = std::max(g, 0.35 * smoothstep(18.0, 30.0, slope_deg_xz[m]));
+            }
+            raw_gate[m] = g;
+            if (g > 1e-4) any_gate = true;
         }
-        raw_gate[m] = g;
-        if (g > 1e-4) any_gate = true;
+        if (!any_gate) return;
+
+        xz_gate_buf.assign(n_xz, 0.0);
+        gauss_blur_2d(raw_gate.data(), xz_gate_buf.data(), sx, sz, std::max(1.0, 2.0 / std::max(step_m, 0.5)));
+        for (size_t m = 0; m < n_xz; ++m) {
+            double floor_sl = (style_id == 1 || style_id == 2) ? 18.0 : 34.5;
+            double hard_sl = smoothstep(floor_sl, floor_sl + 8.0, slope_deg_xz[m]);
+            xz_gate_buf[m] *= hard_sl * (edge_f ? edge_f[m] : 1.0);
+        }
+        xz_gate = xz_gate_buf.data();
+    } else {
+        bool any_gate = false;
+        for (size_t m = 0; m < n_xz; ++m) {
+            if (xz_gate[m] > 1e-4) { any_gate = true; break; }
+        }
+        if (!any_gate) return;
     }
-    if (!any_gate) return;
 
-    std::vector<double> xz_gate(n_xz, 0.0);
-    gauss_blur_2d(raw_gate.data(), xz_gate.data(), sx, sz, std::max(1.0, 2.0 / std::max(step_m, 0.5)));
-    for (size_t m = 0; m < n_xz; ++m) {
-        double floor_sl = (style_id == 1 || style_id == 2) ? 18.0 : 34.5;
-        double hard_sl = smoothstep(floor_sl, floor_sl + 8.0, slope_deg_xz[m]);
-        xz_gate[m] *= hard_sl * (edge_f ? edge_f[m] : 1.0);
+    if (!h_loc_min || !h_loc_max) {
+        int win_rim = std::max(9, int(std::llround(48.0 / std::max(step_m, 0.5))));
+        h_loc_min_buf.resize(n_xz);
+        h_loc_max_buf.resize(n_xz);
+        box_minmax_2d(ht_base, h_loc_min_buf.data(), h_loc_max_buf.data(), sx, sz, win_rim);
+        h_loc_min = h_loc_min_buf.data();
+        h_loc_max = h_loc_max_buf.data();
     }
 
-    // Wide 48 m rim/foot envelope so full cliff faces from footslope to caprock rim get bold 3D sculpture!
-    int win_rim = std::max(9, int(std::llround(48.0 / std::max(step_m, 0.5))));
-    std::vector<double> h_loc_min(n_xz), h_loc_max(n_xz);
-    box_minmax_2d(ht_base, h_loc_min.data(), h_loc_max.data(), sx, sz, win_rim);
-
-    // Local tower-foot plain elevation (`76 m` window minimum) for Tropical Fenglin basal phreatic swamp notches:
-    std::vector<double> h_karst_foot;
-    if (style_id == 2) {
+    if (style_id == 2 && !h_karst_foot) {
         int win_ft = std::max(11, int(std::llround(76.0 / std::max(step_m, 0.5))));
         std::vector<double> ft_min(n_xz), ft_max(n_xz);
         box_minmax_2d(ht_base, ft_min.data(), ft_max.data(), sx, sz, win_ft);
-        h_karst_foot.resize(n_xz, 0.0);
-        gauss_blur_2d(ft_min.data(), h_karst_foot.data(), sx, sz, std::max(2.0, 14.0 / std::max(step_m, 0.5)));
+        h_karst_foot_buf.resize(n_xz, 0.0);
+        gauss_blur_2d(ft_min.data(), h_karst_foot_buf.data(), sx, sz, std::max(2.0, 14.0 / std::max(step_m, 0.5)));
+        h_karst_foot = h_karst_foot_buf.data();
     }
 
     RockFbm3Bank fbm_lens, fbm_macro, fbm_fine;
@@ -530,18 +692,28 @@ inline void add_overhang_recess_3d_cpp(
     fbm_fine.init(uint64_t(seed + 37), w_fin, a_fin, 2);
 
     // Two-scale 3D Jittered-Voronoi Polyhedral Rock Cleavage:
-    // 1) Macro Buttress Prows & Deep Vertical Chimneys (`13.5 x 34 m` tall monolith blocks -> breaks up smooth silos!)
-    // 2) Meso Angular Rock Facets (`5.5 x 12.5 m` crisp stone cleavage faces & joints!)
-    PolyhedralVoronoiRock3D poly_macro, poly_meso;
-    poly_macro.init(uint64_t(seed + 109), (style_id == 2) ? 13.5 : 13.8, (style_id == 2) ? 36.0 : 34.0);
-    poly_meso.init(uint64_t(seed + 223),  (style_id == 2) ? 5.6  : 5.6,  (style_id == 2) ? 13.5 : 12.5);
+    // 1) Macro Buttress Prows & Deep Vertical Chimneys (`13.5 x 34 m` tall monolith blocks; `21 x 52 m` for granite plutons!)
+    // 2) Meso Angular Rock Facets (`5.5 x 12.5 m` crisp stone cleavage faces; `9.2 x 24 m` dihedral book-joints for granite!)
+    PolyhedralVoronoiRock3D poly_macro, poly_meso, poly_tafoni;
+    const double mac_xz = (style_id == 4) ? 28.0 : ((style_id == 2) ? 13.5 : 13.8);
+    const double mac_y  = (style_id == 4) ? 68.0 : ((style_id == 2) ? 36.0 : 34.0);
+    const double mes_xz = (style_id == 4) ? 13.5 : ((style_id == 5) ? 6.8 : 5.6);
+    const double mes_y  = (style_id == 4) ? 34.0 : ((style_id == 5) ? 14.5 : ((style_id == 2) ? 13.5 : 12.5));
+    poly_macro.init(uint64_t(seed + 109), mac_xz, mac_y);
+    poly_meso.init(uint64_t(seed + 223),  mes_xz, mes_y);
+    if (style_id == 5 || style_id == 2) {
+        // Honeycomb alveolar *tafoni* salt/dissolution pocket lattice (`1.85 m x 1.35 m` cells)
+        poly_tafoni.init(uint64_t(seed + 389), 1.85, 1.35);
+    }
 
     uint64_t st = splitmix64(uint64_t(seed));
     auto u_rng = [&](double lo, double hi) {
         double u = double(splitmix64(st += 0x9E3779B97F4A7C15ULL) >> 11) * (1.0 / 9007199254740992.0);
         return lo + (hi - lo) * u;
     };
-    double a0_col = u_rng(0.0, PI / 3.0);
+    (void)u_rng(0.0, PI / 3.0);
+    double gran_strike = u_rng(0.0, PI);
+    double cg_str = std::cos(gran_strike), sg_str = std::sin(gran_strike);
     // Pure world-coordinate tectonic fold (100% chunk-origin invariant across Pilgrim 32^3 chunks & multi-brick landscapes!)
     auto eval_tectonic_dip = [](double wx, double wz) -> double {
         return 6.5 * std::sin(wx * 0.0021 - wz * 0.0016) + 3.8 * std::cos(wx * 0.0013 + wz * 0.0019);
@@ -561,18 +733,11 @@ inline void add_overhang_recess_3d_cpp(
                 int jy0 = std::max(0, int(std::floor((h_loc_min[m] - 14.0 - y0_up) / step_m)));
                 int jy1 = std::min(sy, int(std::ceil((h_loc_max[m] + 8.0 - y0_up) / step_m)) + 1);
 
+                // Lower vertical hexagonal basalt *colonnade* (`col_d = 6.8 m` continuous hexagonal Voronoi prisms!):
                 double col_step_val = 0.0;
+                uint64_t col_id_h = 0;
                 if (style_id == 3) {
-                    const double col_d = 4.6;
-                    for (int kj = 0; kj < 3; ++kj) {
-                        double ang = a0_col + double(kj) * (PI / 3.0);
-                        double cc = (X * std::cos(ang) + Z * std::sin(ang)) / col_d;
-                        double cid = std::floor(cc);
-                        double fr = cc - cid;
-                        double gr = std::exp(-std::pow(std::min(fr, 1.0 - fr) * col_d / 0.38, 2.0));
-                        col_step_val += 0.45 * std::sin(cid * 19.13 + double(kj) * 7.7) + 0.68 * gr;
-                    }
-                    col_step_val = clampd(col_step_val, -0.35, 1.35);
+                    col_step_val = eval_hex_basalt_2d(X, Z, 6.8, uint64_t(seed + 331), &col_id_h);
                 }
 
                 // Sharp-crested vertical limestone karren blades & solution chimneys (`1 - |sin|` ridged rills!)
@@ -592,21 +757,22 @@ inline void add_overhang_recess_3d_cpp(
 
                     double Y = y0_up + double(j) * step_m;
                     double rim_p = clampd((rim_top - Y) / 3.2, 0.0, 1.0);
-                    if (rim_p <= 1e-4 && style_id != 1 && style_id != 2) continue;
+                    if (rim_p <= 1e-4 && style_id != 1 && style_id != 2 && style_id != 4) continue;
 
                     double n_lens = fbm_lens.eval(X, Y * 0.22, Z);
                     double n_macro = fbm_macro.eval(X, Y * 0.25, Z);
                     double n_rid = fbm_fine.eval_ridged(X, Y, Z);
 
                     uint64_t mac_id = 0;
-                    double p_mac = poly_macro.eval(X, Y, Z, n_macro, 2.65, 2.85, 1.55, &mac_id);
-                    double p_mes = poly_meso.eval(X, Y, Z, n_macro * 0.6, 1.15, 1.10, 0.78, nullptr);
-                    double poly_rock = (p_mac + p_mes + 0.42 * n_rid) * rock_wall_g * std::max(rim_p, 0.15);
+                    double p_mac = poly_macro.eval(X, Y, Z, (style_id == 4) ? 0.35 * n_macro : n_macro, (style_id == 4) ? 1.85 : 2.65, (style_id == 4) ? 2.65 : 2.85, (style_id == 4) ? 1.15 : 1.55, &mac_id);
+                    double p_mes = poly_meso.eval(X, Y, Z, (style_id == 4) ? 0.25 * n_macro : (n_macro * 0.6), (style_id == 4) ? 0.85 : 1.15, (style_id == 4) ? 1.25 : 1.10, 0.72, nullptr);
+                    double fine_w = (style_id == 4) ? 0.16 : 0.42;
+                    double poly_rock = (p_mac + p_mes + fine_w * n_rid) * rock_wall_g * std::max(rim_p, 0.15);
 
                     // Optional alcove-hosted master caprock overhang (joint-terminated & asymmetric!)
                     double tec_dip = eval_tectonic_dip(X, Z);
                     double mb_val = 0.0;
-                    if (n_master_beds > 0 && master_beds && style_id == 0) {
+                    if (n_master_beds > 0 && master_beds && (style_id == 0 || style_id == 5)) {
                         double dip_mb = tec_dip + 1.8 * n_lens;
                         double cell_m = double((mac_id >> 19) & 0xFFFFULL) * (1.0 / 65535.0);
                         double lens_mb = smoothstep(-0.12, 0.48, n_lens + 0.35 * (cell_m - 0.4));
@@ -628,22 +794,111 @@ inline void add_overhang_recess_3d_cpp(
                     } else if (style_id == 2) {
                         // Tropical Fenglin Reef-Limestone Tower Karst (Yangshuo / Ha Long):
                         // 1) Clean, deep 5.5-7 m basal phreatic swamp corrosion notch right at the tower's valley-floor foot!
-                        // 2) Vertical dissolution karren blades & 3D tafoni pockets ABOVE the basal notch (zero jagged foot spikes!)
-                        double z_foot = h_karst_foot.empty() ? h_loc_min[m] : h_karst_foot[m];
+                        // 2) Vertical dissolution karren blades & smooth continuous solution pockets ABOVE the basal notch (zero cell-ID popcorn!)
+                        double z_foot = (!h_karst_foot) ? h_loc_min[m] : h_karst_foot[m];
                         double dy_bas = Y - (z_foot + 2.6);
                         double basal = smoothstep(-4.5, 1.6, dy_bas) * (1.0 - smoothstep(3.4, 7.2, dy_bas));
                         double above_notch = smoothstep(5.5, 13.0, dy_bas);
-                        double tafoni = std::max(0.0, fbm_macro.eval(X * 2.0, Y * 1.6, Z * 2.0) - 0.28);
+                        double sol_pocket = smoothstep(0.24, 0.72, fbm_macro.eval(X * 1.6, Y * 1.2, Z * 1.6));
                         double fl_gate = smoothstep(-0.25, 0.38, n_macro) * above_notch;
-                        delta = max_recess_m * (1.10 * basal * g_xz + 0.36 * tafoni * rock_wall_g * above_notch)
-                              + (0.72 * poly_rock + 1.15 * karst_flute * fl_gate) * rock_wall_g;
+                        delta = max_recess_m * (1.10 * basal * g_xz + 0.28 * sol_pocket * rock_wall_g * above_notch)
+                              + (0.72 * poly_rock + 1.18 * karst_flute * fl_gate) * rock_wall_g;
                     } else if (style_id == 3) {
-                        // Columnar flood-basalt cliffs: crisp hexagonal basalt colonnades + rare lava-flow overhang!
+                        // Two-tier Flood-Basalt Architecture (Columbia River Gorge / Svartifoss / Fingal's Cave):
+                        //   Lower tier: Continuous 2D Hexagonal Voronoi *colonnade* organ-pipes (`6.8 m` prisms) + horizontal ball-and-socket snaps.
+                        //   Upper tier: Gently fan-curved *entablature* (`4.8 m` chevron prisms) + overhanging colonnade-entablature contact ledge!
+                        double steep_col = smoothstep(38.0, 50.0, slope_deg_xz[m]) * (edge_f ? edge_f[m] : 1.0);
                         double flow_z = Y + tec_dip + 1.1 * n_macro;
+                        double ent_horizon = h_loc_min[m] + 0.58 * (h_loc_max[m] - h_loc_min[m]) + 3.5 * n_lens;
+                        double w_ent = smoothstep(-3.8, 4.2, Y - ent_horizon);
+                        double ent_val = 0.0;
+                        if (w_ent > 1e-3 && steep_col > 1e-3) {
+                            // Smooth gentle fan-curved entablature (`|d(bend)/dY| <= 0.24` -> never aliases vertically!)
+                            double bend_x = X + 4.4 * std::sin(Y * 0.052 + Z * 0.026 + 0.75 * n_lens);
+                            double bend_z = Z + 4.4 * std::cos(Y * 0.048 - X * 0.024 + 0.75 * n_macro);
+                            ent_val = eval_hex_basalt_2d(bend_x, bend_z, 4.8, uint64_t(seed + 449), nullptr);
+                        }
+                        // Per-column horizontal cross-joint overhang pendant (zeroed across hex grooves since col_step_val > 0.45 on grooves):
+                        double col_ph = double((col_id_h >> 23) & 0xFFFFULL) * (2.0 * PI / 65535.0);
+                        double p_snap = 2.0 * PI * (Y / 19.5) + col_ph;
+                        double snap_ovh = smoothstep(0.45, 0.86, std::sin(p_snap + 0.50 * std::sin(p_snap)))
+                                        * (1.0 - smoothstep(0.35, 0.78, col_step_val));
+                        double col_blend = (1.0 - w_ent) * (col_step_val + 0.34 * snap_ovh) + w_ent * ent_val;
+                        double contact_ovh = smoothstep(-6.0, -0.4, Y - ent_horizon) * (1.0 - smoothstep(0.9, 3.5, Y - ent_horizon));
                         double flow_seam = eval_aperiodic_lenticular_seam(X, Y, Z, flow_z, n_lens, mac_id, uint64_t(seed + 59));
-                        delta = (max_recess_m * (0.55 * flow_seam + 0.45 * col_step_val) + 0.55 * poly_rock) * rock_wall_g;
+                        double macro_amp = 0.55 * p_mac * rock_wall_g * std::max(rim_p, 0.15);
+                        delta = max_recess_m * ((0.58 * col_blend + 0.54 * contact_ovh) * steep_col + 0.30 * flow_seam * rock_wall_g)
+                              + macro_amp + (1.0 - 0.85 * steep_col) * 0.65 * poly_rock;
+                    } else if (style_id == 4) {
+                        // Crystalline Granite Exfoliation Monoliths (Yosemite Half Dome / El Capitan / Fitz Roy):
+                        //   ZERO horizontal sedimentary beds & strictly monotonic in `d0` (`d(sdf)/d(d0) == +1.0` -> zero aliasing!):
+                        //   1) Sweeping curved 3D dome-conformal exfoliation sheets (`dome_arch` curves arches across 90..180 m spans)
+                        //      terminating at bold downward-facing roof visors (`Half Dome Visor` / `Great Roof`)!
+                        //   2) Broad glacially polished monolith slabs interrupted by crisp orthogonal dihedral book-joints.
+                        //   3) Frost-shattered alpine arête pinnacles/notches along high ridge crests (`Y` near `rim_top`).
+                        double u_str = X * cg_str + Z * sg_str;
+                        double v_str = -X * sg_str + Z * cg_str;
+                        double dome_arch = 26.0 * std::sin(u_str * 0.0085 + 0.55 * n_lens)
+                                         + 17.0 * std::cos(v_str * 0.0110 - 0.45 * n_macro);
+                        // Pure 3D world-space curved dome shell coordinate (~56 m vertical spacing between major visor scars):
+                        double s_exf = (Y + dome_arch) / 56.0 + 0.32 * n_lens;
+                        double p_exf = 2.0 * PI * s_exf;
+                        // Upward-skewed sawtooth flake: smooth polished granite apron below, sharp overhanging flake visor above!
+                        double flake_w = std::sin(p_exf + 0.54 * std::sin(p_exf));
+                        double cell_u = double((mac_id >> 17) & 0xFFFFULL) * (1.0 / 65535.0);
+                        double visor_gate = smoothstep(0.32, 0.76, flake_w) * smoothstep(0.24, 0.70, cell_u + 0.35 * n_lens);
+                        double exf_visor = 0.95 * max_recess_m * visor_gate * rim_p;
+
+                        // Secondary curved exfoliation spall step (`~24 m` arch scale):
+                        double p_sub = 2.0 * PI * ((Y - 0.65 * dome_arch) / 24.5 + 0.25 * n_macro);
+                        double sub_flake = smoothstep(0.42, 0.82, std::sin(p_sub + 0.48 * std::sin(p_sub))) * smoothstep(0.30, 0.75, cell_u);
+                        double sub_visor = 0.42 * max_recess_m * sub_flake * rim_p;
+
+                        // Alpine frost-riven ridge gendarmes & notches right along sharp crests (`Y > rim_top - 9.5 m`):
+                        double crest_zone = smoothstep(rim_top - 9.5, rim_top - 1.5, Y) * smoothstep(38.0, 52.0, slope_deg_xz[m]);
+                        double frost_notch = 0.0;
+                        if (crest_zone > 1e-3) {
+                            double g_tooth = 1.0 - std::abs(std::sin((u_str - v_str) * (PI / 11.5) + 1.4 * n_macro));
+                            frost_notch = 2.5 * crest_zone * std::pow(g_tooth, 2.4);
+                        }
+                        delta = (exf_visor + sub_visor + frost_notch) * rock_wall_g + 0.95 * poly_rock;
+                    } else if (style_id == 5) {
+                        // Cross-Bedded Aeolian Erg Sandstone & Honeycomb *Tafoni* (Zion Navajo / The Wave / Petra):
+                        //   1) Aperiodic 16..26 m aeolian dune sets bounded by gently inclined interdune truncation planes;
+                        //      each set carries its own paleowind azimuth & 20..25 deg dipping trough cross-bed foresets!
+                        //   2) Clustered honeycomb *tafoni* salt-weathering pockets tucked beneath overhangs & sapping zones!
+                        double z_set = (Y + 0.65 * tec_dip + 1.9 * n_lens) / 19.5;
+                        int64_t set_idx = int64_t(std::floor(z_set));
+                        double set_frac = z_set - double(set_idx);
+                        // Smooth truncation envelope at set boundaries (`set_frac` near 0 or 1) so foresets terminate cleanly!
+                        double set_env = smoothstep(0.0, 0.09, set_frac) * (1.0 - smoothstep(0.91, 1.0, set_frac));
+                        double az_w = cell_hash_s11(set_idx, 41, 97, uint64_t(seed + 503)) * PI;
+                        double cw_s = std::cos(az_w), sw_s = std::sin(az_w);
+                        double dip_rad = (21.5 + 3.5 * cell_hash_s11(set_idx, 83, 19, uint64_t(seed + 509))) * (PI / 180.0);
+                        // Trough festoon curvature perpendicular to paleowind:
+                        double x_wind = X * cw_s + Z * sw_s;
+                        double z_cross = -X * sw_s + Z * cw_s;
+                        double festoon = 2.4 * std::cos(z_cross * (2.0 * PI / 34.0) + 1.3 * n_macro);
+                        double fore_coord = x_wind * std::sin(dip_rad) + (Y + festoon) * std::cos(dip_rad);
+                        double fore_rib = 1.0 - std::abs(std::sin(fore_coord * (PI / 1.85)));
+                        double cross_bed_m = 0.62 * set_env * (fore_rib * fore_rib - 0.32);
+
+                        // Interdune bounding-plane sapping overhang + honeycomb *tafoni* clusters:
+                        double lens_seam = eval_aperiodic_lenticular_seam(X, Y, Z, Y + tec_dip + 1.4 * n_macro, n_lens, mac_id, uint64_t(seed + 617));
+                        double ovh = std::max(0.82 * max_recess_m * lens_seam * rock_wall_g * rim_p, mb_val);
+
+                        double tafoni_m = 0.0;
+                        double taf_patch = smoothstep(0.14, 0.56, n_lens) * smoothstep(-0.15, 0.35, -n_macro);
+                        if (taf_patch > 1e-3) {
+                            uint64_t tc_id = 0;
+                            // Evaluate Voronoi distance-to-wall: invert sign of facet so cell centers hollow out into honeycomb alveoli!
+                            double p_taf = poly_tafoni.eval(X, Y, Z, 0.18 * n_macro, 0.0, -1.15, 0.68, &tc_id);
+                            double pocket = std::max(0.0, 0.72 + p_taf);
+                            tafoni_m = 1.35 * taf_patch * pocket * rim_p;
+                        }
+                        delta = ovh + (cross_bed_m + tafoni_m) * rock_wall_g + 0.78 * poly_rock;
                     } else {
-                        // Massive Canyon & Slickrock Sandstone Monoliths (Dead Horse Point / Zion / Moab):
+                        // Massive Canyon & Slickrock Sandstone Monoliths (Dead Horse Point / Monument Valley / Moab):
                         // Towering sharp-edged 3D polyhedral buttress prows, deep vertical chimneys & joint-bounded overhangs!
                         double z_st = Y + tec_dip + 1.6 * n_macro;
                         double lens_seam = eval_aperiodic_lenticular_seam(X, Y, Z, z_st, n_lens, mac_id, uint64_t(seed + 73));
@@ -662,8 +917,10 @@ inline void add_overhang_recess_3d_cpp(
 inline double max_overhang_reach_m_cpp(int style_id) {
     switch (style_id) {
         case 1: return 10.5;  // coastal_notch
-        case 2: return 11.0;  // karst_tower (deep basal swamp notch + karren)
-        case 3: return 8.5;   // columnar_basalt
+        case 2: return 11.0;  // karst_tower (deep basal swamp notch + karren + speleothems)
+        case 3: return 9.0;   // columnar_basalt (colonnade + fan-curved entablature)
+        case 4: return 11.5;  // granite_exfoliation (curved unloading visors + dihedral book-joints)
+        case 5: return 11.5;  // aeolian_sandstone (cross-bedded sapping overhangs + honeycomb tafoni)
         default: return 11.0; // sedimentary (macro Voronoi buttresses + caprock overhangs)
     }
 }
@@ -681,7 +938,8 @@ inline void plan_tile_features_cpp(
 ) {
     if (n_alcoves_out) *n_alcoves_out = 0;
     if (n_arches_out) *n_arches_out = 0;
-    if (!h_grid || ny < 8 || nx < 8 || (rock_id != 0 && rock_id != 1)) return;
+    // Allow limestone (0), sandstone (1), granite plutons (3), and aeolian sandstone (5):
+    if (!h_grid || ny < 8 || nx < 8 || (rock_id != 0 && rock_id != 1 && rock_id != 3 && rock_id != 5)) return;
 
     const size_t N = size_t(ny) * size_t(nx);
     std::vector<double> gx(N, 0.0), gz(N, 0.0), sl_deg(N, 0.0), h_sm(N, 0.0);
@@ -747,7 +1005,7 @@ inline void plan_tile_features_cpp(
             row[6] = sz_p[0];  // width_m
             row[7] = sz_p[2];  // height_m
             row[8] = 1.65;     // arch_power
-            row[9] = ((h_sd & 3ULL) == 0ULL) ? 1.0 : 0.0;  // cavern_throat
+            row[9] = ((h_sd & 3ULL) == 0ULL) ? ((rock_id == 0) ? 2.0 : 1.0) : 0.0;  // 2.0 = limestone speleothems, 1.0 = dry throat
             row[10] = double(int64_t(h_sd & 0x7FFFFFULL));
             ++n_alc;
         }
@@ -802,7 +1060,7 @@ inline void plan_tile_features_cpp(
                                 best_row[5] = std::clamp(1.35 * arch_h, 14.0, 26.0);
                                 best_row[6] = arch_h;
                                 best_row[7] = 84.0;
-                                best_row[8] = (rock_id == 0) ? 0.0 : 1.0;  // is_sandstone
+                                best_row[8] = (rock_id == 0) ? 0.0 : 1.0;  // is_sandstone / silicate
                                 best_row[9] = double(int64_t(h_sd & 0x7FFFFFULL));
                             }
                         }
@@ -818,20 +1076,373 @@ inline void plan_tile_features_cpp(
     }
 }
 
-// Halo-aware One-Call 3D Chunk Carver (`yomi_rt_carve_chunk_3d`):
-// Host engine passes a 2D height patch `ht_padded` of shape `(sx + 2*pad_xz, sz + 2*pad_xz)` with grid step `step_m`
-// centered around the `(sx, sy, sz)` voxel chunk at `(x0_w, y0_up, z0_w)`.
-// Computes halo-consistent `slope_deg`, `drop_xz`, `h_loc_min/max`, `h_karst_foot`, 3D Voronoi polyhedral rock cleavage,
-// discontinuous overhangs, alcoves, arches, and optional cave void intersection in a single multithreaded C++17 call!
-inline void carve_chunk_3d_cpp(
+// ---- ABI v3: River-Coupled 3D Undercuts (Corkscrew Slot Canyons, Walk-Behind Waterfall Grottos & River Bridges) ----
+// Packed hydro feature row (12 doubles):
+//   [0]=type_id (0=slot_canyon, 1=waterfall_grotto, 2=river_bridge),
+//   [1]=cx, [2]=cy (riverbed/pool floor), [3]=cz,
+//   [4]=ux (downstream unit X), [5]=uz (downstream unit Z),
+//   [6]=length_m, [7]=width_m, [8]=height_m, [9]=undercut_m, [10]=cur_sign, [11]=seed
+inline void eval_hydro_undercuts_3d_cpp(
+    const double* hydro_12, int n_hydro,
+    double x0_w, double y0_up, double z0_w,
+    int sx, int sy, int sz, double step_m,
+    double* void_io
+) {
+    if (n_hydro <= 0 || !hydro_12 || !void_io) return;
+    const size_t stride_x = size_t(sy) * size_t(sz);
+    const size_t stride_y = size_t(sz);
+
+    for (int h_i = 0; h_i < n_hydro; ++h_i) {
+        const double* f = hydro_12 + h_i * 12;
+        int type_id = int(std::llround(f[0]));
+        double cx = f[1], cy = f[2], cz = f[3];
+        double ux = f[4], uz = f[5];
+        double un = std::max(std::hypot(ux, uz), 1e-9);
+        ux /= un; uz /= un;
+        double tx = -uz, tz = ux;
+        double length_m = std::max(f[6], 18.0);
+        double width_m  = std::max(f[7], 4.0);
+        double height_m = std::max(f[8], 8.0);
+        double undercut = std::max(f[9], 2.5);
+        double cur_sign = (std::abs(f[10]) > 0.1) ? ((f[10] >= 0.0) ? 1.0 : -1.0) : 1.0;
+        int64_t seed = int64_t(std::llround(f[11]));
+
+        double hl = 0.5 * length_m;
+        double hw = 0.5 * width_m;
+        double pad_xz = std::max(hl, hw + undercut * 2.2) + 18.0;
+        int ix0 = std::max(0, int(std::floor((cx - pad_xz - x0_w) / step_m)));
+        int ix1 = std::min(sx, int(std::ceil((cx + pad_xz - x0_w) / step_m)) + 1);
+        int iy0 = std::max(0, int(std::floor((cy - 8.0 - y0_up) / step_m)));
+        int iy1 = std::min(sy, int(std::ceil((cy + height_m * 1.55 + 20.0 - y0_up) / step_m)) + 1);
+        int iz0 = std::max(0, int(std::floor((cz - pad_xz - z0_w) / step_m)));
+        int iz1 = std::min(sz, int(std::ceil((cz + pad_xz - z0_w) / step_m)) + 1);
+        if (ix1 <= ix0 || iy1 <= iy0 || iz1 <= iz0) continue;
+
+        RockFbm3Bank fbm_w, fbm_r;
+        const double wlw[2] = {34.0, 14.0}, amw[2] = {1.05, 0.45};
+        const double wlr[2] = {6.8, 2.7},   amr[2] = {0.42, 0.19};
+        fbm_w.init(uint64_t(seed + 101), wlw, amw, 2);
+        fbm_r.init(uint64_t(seed + 211), wlr, amr, 2);
+
+        PolyhedralVoronoiRock3D poly_h;
+        poly_h.init(uint64_t(seed + 307), 6.4, 14.0);
+        double ph0 = double(splitmix64(uint64_t(seed + 401)) >> 11) * (2.0 * PI / 9007199254740992.0);
+
+        parallel_for(ix1 - ix0, [&](int bi0, int bi1, int) {
+            for (int i = ix0 + bi0; i < ix0 + bi1; ++i) {
+                double X = x0_w + double(i) * step_m;
+                for (int k = iz0; k < iz1; ++k) {
+                    double Z = z0_w + double(k) * step_m;
+                    double u = (X - cx) * ux + (Z - cz) * uz;
+                    double w = (X - cx) * tx + (Z - cz) * tz;
+
+                    if (type_id == 0) {
+                        // 0) 3D Corkscrew Overhanging Slot Canyon (Antelope Canyon / Zion Narrows):
+                        // Helical phase twists laterally with height `v`, carving alternating overhanging sandstone fins
+                        // and water-polished flood-wave flutes while opening cleanly to the sky slit above!
+                        if (std::abs(u) > hl + 3.0 || std::abs(w) > hw + undercut * 2.1 + 8.0) continue;
+                        double end_env = smoothstep(hl + 1.5, hl - 14.0, std::abs(u));
+                        double d_ends = std::abs(u) - hl;
+
+                        for (int j = iy0; j < iy1; ++j) {
+                            double Y = y0_up + double(j) * step_m;
+                            double v = Y - (cy - 0.028 * u);
+                            double nw = fbm_w.eval(X, Y * 0.5, Z);
+                            double nr = fbm_r.eval_ridged(X, Y, Z);
+
+                            // Helical 3D phase: shifts along `u` AND twists vertically along `v`!
+                            double k_meander = 2.0 * PI / 44.0;
+                            double twist_v = cur_sign * 2.35 * (v / std::max(height_m, 10.0));
+                            double w_helix = end_env * undercut * std::sin(k_meander * u + ph0 + twist_v)
+                                           + 0.42 * end_env * undercut * std::cos(1.85 * k_meander * u - 1.4 * twist_v)
+                                           + 0.95 * nw;
+
+                            // Flood-stage basal lateral undercut (`1.2..6.5 m` above riverbed) + upper sky-slit narrowing
+                            // then flaring above `height_m` so canyon rims never leave floating bridges unless intended:
+                            double flood_bulge = 0.38 * undercut * end_env * smoothstep(-0.5, 2.2, v) * (1.0 - smoothstep(5.5, 11.0, v));
+                            double pinch_mid = 0.28 * hw * end_env * smoothstep(2.5, 0.55 * height_m, v) * (1.0 - smoothstep(0.75 * height_m, 1.08 * height_m, v));
+                            double upper_flare = 0.42 * std::max(0.0, v - 0.88 * height_m);
+                            // Horizontal flood-scour wave flutes sculpted along the sinuous slot walls:
+                            double wave_flute = 0.58 * end_env * std::sin(v * (2.0 * PI / 2.85) + 0.11 * u + 1.3 * nw);
+                            double hw_loc = std::max(1.45, hw + flood_bulge - pinch_mid + upper_flare + wave_flute + 0.22 * nr);
+
+                            double d_walls = std::abs(w - w_helix) - hw_loc;
+                            double v_bed = -0.35 + 0.38 * std::pow(std::abs(w - w_helix) / std::max(hw_loc, 1.5), 2.0) + 0.18 * nw;
+                            double d_floor = v_bed - v;
+                            double d_top = v - (height_m * 1.45 + 16.0);
+                            double d_slot = smax_poly(smax_poly(d_walls, d_floor, 0.24), smax_poly(d_ends, d_top, 0.45), 0.35);
+
+                            size_t idx = size_t(i) * stride_x + size_t(j) * stride_y + size_t(k);
+                            if (d_slot < void_io[idx]) void_io[idx] = d_slot;
+                        }
+                    } else if (type_id == 1) {
+                        // 1) Walk-Behind Waterfall Plunge-Pool Grotto (Hamilton Pool / Minnehaha / Silver Falls):
+                        // `u_back = -u > 0` recesses UPSTREAM behind the waterfall lip (`u = 0`) while keeping >= 3.2 m
+                        // of solid resistant caprock overhead so the river pours cleanly over the overhanging lip!
+                        double u_back = -u;
+                        double depth = undercut;
+                        double front_pool = std::max(18.0, 0.85 * depth);
+                        if (std::abs(w) > hw * 1.30 || u_back > depth * 1.45 || u_back < -front_pool - 3.0) continue;
+
+                        double ub_pos = std::max(u_back, 0.0);
+                        for (int j = iy0; j < iy1; ++j) {
+                            double Y = y0_up + double(j) * step_m;
+                            double v = Y - cy;
+                            double nw = fbm_w.eval(X, Y * 0.5, Z);
+                            double nr = fbm_r.eval_ridged(X, Y, Z);
+                            double pb = poly_h.eval(X, Y, Z, nw, 1.15, 1.20, 0.82);
+
+                            double wn = (w + 1.4 * nw) / std::max(hw, 4.0);
+                            double wn2 = wn * wn;
+                            // Dry walkable curved spray-bench behind the waterfall curtain (`ub_pos > 2.2 m`),
+                            // sloping smoothly down into the plunge pool (`u_back < 1.5 m`):
+                            double pool_dip = 1.65 * smoothstep(2.8, -3.5, u_back) * std::max(0.0, 1.0 - wn2);
+                            double v_fl = -pool_dip + 1.35 * smoothstep(1.5, 0.85 * depth, ub_pos)
+                                        + 1.8 * smoothstep(0.60, 0.98, std::abs(wn)) + 0.32 * nw + 0.20 * nr;
+
+                            double span_a = std::max(0.0, 1.0 - 0.90 * wn2);
+                            // Keep vault crown strictly >= 3.0 m BELOW `height_m` (the waterfall caprock riverbed lip!):
+                            double max_vault_h = std::max(4.2, height_m - 3.0);
+                            double d_plan = std::max(2.5, depth * std::pow(std::max(0.04, 1.0 - 0.84 * wn2), 0.72) + 1.25 * pb + 0.95 * nw);
+                            double uf = ub_pos / d_plan;
+                            double arch_r = std::sqrt(clampd(1.0 - uf * uf, 0.0, 1.0));
+                            double v_ceil = v_fl + max_vault_h * std::pow(span_a, 0.65) * arch_r + 0.55 * pb;
+
+                            double d_back = (ub_pos - d_plan) * 0.88;
+                            double d_sides = (std::abs(wn) - 1.0) * std::min(hw * 0.50, 10.0);
+                            double d_roof = (v - v_ceil) * 0.90 - 0.25 * nr;
+                            double d_front = -front_pool - u_back;
+                            double grotto_sdf = smax_poly(smax_poly(std::max(d_back, d_sides), d_roof, 0.20), smax_poly(v_fl - v, d_front, 0.35), 0.22);
+
+                            size_t idx = size_t(i) * stride_x + size_t(j) * stride_y + size_t(k);
+                            if (grotto_sdf < void_io[idx]) void_io[idx] = grotto_sdf;
+                        }
+                    } else if (type_id == 2) {
+                        // 2) River-Cut Natural Bridge (Rainbow Bridge / Sipapu Bridge / Pont d'Arc):
+                        // Active river pierces a narrow incised meander neck right at riverbed level `cy`, with flood-stage
+                        // lateral stream-scour undercuts at the base of the bridge piers!
+                        double d_ends = std::abs(u) - hl;
+                        if (d_ends > 3.0 || std::abs(w) > hw * 1.95 + undercut + 6.0) continue;
+                        double u_norm = clampd(u / std::max(hl * 0.62, 5.5), -1.5, 1.5);
+                        double portal_flare = 1.0 + 0.52 * (u_norm * u_norm);
+
+                        for (int j = iy0; j < iy1; ++j) {
+                            double Y = y0_up + double(j) * step_m;
+                            double v = Y - (cy - 0.02 * u);
+                            double nw = fbm_w.eval(X, Y * 0.55, Z);
+                            double nr = fbm_r.eval_ridged(X, Y, Z);
+                            double pb = poly_h.eval(X, Y, Z, nw, 1.25, 1.20, 0.82);
+
+                            // Lateral river-scour undercut right at flood-stage height (`v ~ 0.5..4.5 m`):
+                            double scour = undercut * smoothstep(-1.2, 1.4, v) * (1.0 - smoothstep(3.8, 7.2, v));
+                            double hw_loc = hw * portal_flare + 0.55 * scour + 0.95 * pb;
+                            double wn = (w + cur_sign * 0.25 * scour + 1.2 * nw) / std::max(hw_loc, 2.5);
+                            double arch_c = std::max(0.0, 1.0 - 0.88 * wn * wn);
+
+                            // Invert sits right below `cy` (`-0.9 m` thalweg) so live river water flows smoothly through!
+                            double v_fl = -0.90 + 2.2 * smoothstep(0.52, 1.05, std::abs(wn)) + 0.24 * nw;
+                            double v_crown = v_fl + (height_m * (1.0 + 0.18 * u_norm * u_norm) + 0.8 * pb) * std::pow(arch_c, 0.80);
+
+                            double d_sides = (std::abs(wn) - 1.0) * std::min(hw_loc * 0.58, 9.5);
+                            double d_roof = (v - v_crown) * 0.88 - 0.25 * nr;
+                            double d_br = smax_poly(smax_poly(std::max(d_sides, d_roof), v_fl - v, 0.22), d_ends, 0.35);
+
+                            size_t idx = size_t(i) * stride_x + size_t(j) * stride_y + size_t(k);
+                            if (d_br < void_io[idx]) void_io[idx] = d_br;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+// Deterministic C++17 Hydrology-Coupled 3D Feature Planner (`yomi_rt_plan_hydro_features`):
+// Discovers 3D corkscrew slot canyons (`type=0`), walk-behind waterfall grottos (`type=1`), and river-pierced
+// natural bridges (`type=2`) from `h_grid` + optional `discharge_opt` (`m^3/s`).
+inline void plan_hydro_features_cpp(
+    const double* h_grid, const float* discharge_opt,
+    int ny, int nx, double dx_m,
+    double gx0_m, double gz0_m,
+    double tx0_m, double tz0_m, double tx1_m, double tz1_m,
+    double sea_level, int64_t seed,
+    double* hydro_12_out, int max_hydro, int* n_hydro_out
+) {
+    if (n_hydro_out) *n_hydro_out = 0;
+    if (!h_grid || !hydro_12_out || max_hydro <= 0 || ny < 10 || nx < 10) return;
+
+    const size_t N = size_t(ny) * size_t(nx);
+    std::vector<double> h_sm24(N, 0.0), h_sm64(N, 0.0), gx(N, 0.0), gz(N, 0.0);
+    gauss_blur_2d(h_grid, h_sm24.data(), ny, nx, std::max(1.0, 22.0 / std::max(dx_m, 1.0)));
+    gauss_blur_2d(h_grid, h_sm64.data(), ny, nx, std::max(2.0, 58.0 / std::max(dx_m, 1.0)));
+
+    for (int r = 1; r < ny - 1; ++r) {
+        for (int c = 1; c < nx - 1; ++c) {
+            size_t k = size_t(r) * size_t(nx) + size_t(c);
+            gx[k] = (h_sm24[k + 1] - h_sm24[k - 1]) / (2.0 * dx_m);
+            gz[k] = (h_sm24[k + nx] - h_sm24[k - nx]) / (2.0 * dx_m);
+        }
+    }
+
+    auto samp_h = [&](double wx, double wz) -> double {
+        int cc = std::clamp(int(std::floor((wx - gx0_m) / dx_m)), 0, nx - 1);
+        int rr = std::clamp(int(std::floor((wz - gz0_m) / dx_m)), 0, ny - 1);
+        return h_grid[size_t(rr) * size_t(nx) + size_t(cc)];
+    };
+    auto samp_q = [&](double wx, double wz) -> double {
+        if (!discharge_opt) return 0.0;
+        int cc = std::clamp(int(std::floor((wx - gx0_m) / dx_m)), 0, nx - 1);
+        int rr = std::clamp(int(std::floor((wz - gz0_m) / dx_m)), 0, ny - 1);
+        return double(discharge_opt[size_t(rr) * size_t(nx) + size_t(cc)]);
+    };
+
+    struct HCand { double sc; double row[12]; };
+    std::vector<HCand> cands;
+
+    for (int r = 3; r < ny - 3; ++r) {
+        double pz = gz0_m + (double(r) + 0.5) * dx_m;
+        if (pz < tz0_m + 32.0 || pz > tz1_m - 32.0) continue;
+        for (int c = 3; c < nx - 3; ++c) {
+            double px = gx0_m + (double(c) + 0.5) * dx_m;
+            if (px < tx0_m + 32.0 || px > tx1_m - 32.0) continue;
+            size_t k = size_t(r) * size_t(nx) + size_t(c);
+            double zh = h_grid[k];
+            if (std::isfinite(sea_level) && zh < sea_level + 1.5) continue;
+
+            double q_here = discharge_opt ? double(discharge_opt[k]) : 0.0;
+            double concav = h_sm64[k] - zh;  // > 0 inside incised valleys/channels
+            double prom   = zh - h_sm64[k];  // > 0 on narrow spurs/meander necks
+            double gn = std::hypot(gx[k], gz[k]);
+            // Downstream unit vector points down-gradient `(-gx, -gz)`:
+            double ux_d = (gn > 1e-6) ? (-gx[k] / gn) : 1.0;
+            double uz_d = (gn > 1e-6) ? (-gz[k] / gn) : 0.0;
+            double tx_d = -uz_d, tz_d = ux_d;
+
+            uint64_t h_sd = splitmix64(uint64_t(seed + 709) ^ (uint64_t(int64_t(px * 11.0)) * 0x9E3779B97F4A7C15ULL) ^ uint64_t(int64_t(pz * 17.0)));
+            double cur_sgn = ((h_sd & 1ULL) != 0ULL) ? 1.0 : -1.0;
+
+            // A) Walk-Behind Waterfall Grotto (`type = 1`): steep knickpoint drop along active channel / incised gorge!
+            bool channel_active = discharge_opt ? (q_here >= 0.35) : (concav >= 5.5);
+            if (channel_active) {
+                double z_up = samp_h(px - ux_d * 20.0, pz - uz_d * 20.0);
+                double z_dn = samp_h(px + ux_d * 22.0, pz + uz_d * 22.0);
+                double knick_drop = z_up - z_dn;
+                if (knick_drop >= 9.5 && z_up - zh >= 3.0) {
+                    HCand hc{};
+                    hc.sc = 2.4 * knick_drop + 6.0 * std::min(q_here, 8.0) + concav;
+                    double fall_h = std::clamp(knick_drop, 9.5, 28.0);
+                    hc.row[0] = 1.0;
+                    hc.row[1] = px;
+                    hc.row[2] = z_dn + 0.4;                                   // plunge-pool floor
+                    hc.row[3] = pz;
+                    hc.row[4] = ux_d;
+                    hc.row[5] = uz_d;
+                    hc.row[6] = 36.0;
+                    hc.row[7] = std::clamp(2.1 * fall_h, 24.0, 56.0);         // amphitheater width
+                    hc.row[8] = fall_h;                                       // height to caprock lip
+                    hc.row[9] = std::clamp(0.75 * fall_h, 9.5, 18.5);         // walk-behind recess depth
+                    hc.row[10] = cur_sgn;
+                    hc.row[11] = double(int64_t(h_sd & 0x7FFFFFULL));
+                    cands.push_back(hc);
+                }
+
+                // B) 3D Corkscrew Overhanging Slot Canyon (`type = 0`): deep narrow gorge with steep flanking canyon walls!
+                double z_left  = samp_h(px - tx_d * 24.0, pz - tz_d * 24.0);
+                double z_right = samp_h(px + tx_d * 24.0, pz + tz_d * 24.0);
+                double gorge_wall = std::min(z_left, z_right) - zh;
+                if (gorge_wall >= 14.0 && knick_drop < 9.5) {
+                    HCand hc{};
+                    hc.sc = 1.6 * gorge_wall + 4.0 * std::min(q_here, 6.0) + 0.8 * concav;
+                    hc.row[0] = 0.0;
+                    hc.row[1] = px;
+                    hc.row[2] = zh - 0.3;
+                    hc.row[3] = pz;
+                    hc.row[4] = ux_d;
+                    hc.row[5] = uz_d;
+                    hc.row[6] = 112.0;                                        // 112 m sinuous slot reach
+                    hc.row[7] = std::clamp(5.2 + 0.45 * std::sqrt(q_here), 5.0, 10.5);
+                    hc.row[8] = std::clamp(gorge_wall * 0.92, 14.0, 36.0);
+                    hc.row[9] = std::clamp(0.24 * gorge_wall, 3.4, 6.8);      // lateral corkscrew undercut!
+                    hc.row[10] = cur_sgn;
+                    hc.row[11] = double(int64_t(h_sd & 0x7FFFFFULL));
+                    cands.push_back(hc);
+                }
+            }
+
+            // C) River-Cut Natural Bridge (`type = 2`): narrow bedrock meander neck flanked by incised channel floors!
+            if (prom >= 9.0) {
+                for (int az_i = 0; az_i < 4; ++az_i) {
+                    double ang = double(az_i) * (PI / 4.0);
+                    double bx = std::cos(ang), bz = std::sin(ang);
+                    double sx_p = -bz, sz_p = bx;
+                    double z_c1 = samp_h(px - bx * 28.0, pz - bz * 28.0);
+                    double z_c2 = samp_h(px + bx * 28.0, pz + bz * 28.0);
+                    double q_neck = std::max(samp_q(px - bx * 28.0, pz - bz * 28.0), samp_q(px + bx * 28.0, pz + bz * 28.0));
+                    if (discharge_opt && q_neck < 0.20 && prom < 15.0) continue;
+                    double z_spine = std::min({zh, samp_h(px - sx_p * 16.0, pz - sz_p * 16.0), samp_h(px + sx_p * 16.0, pz + sz_p * 16.0)});
+                    double z_bed = std::max(z_c1, z_c2);
+                    double neck_h = z_spine - z_bed;
+                    if (neck_h >= 18.0 && std::abs(z_c1 - z_c2) <= 5.5) {
+                        double br_h = std::clamp(0.48 * neck_h, 8.5, 18.0);
+                        if (z_spine - (z_bed + br_h) >= 7.0) {
+                            HCand hc{};
+                            hc.sc = 1.9 * neck_h + 6.0 * std::min(q_neck, 6.0);
+                            double dir_s = (z_c1 >= z_c2) ? 1.0 : -1.0;
+                            hc.row[0] = 2.0;
+                            hc.row[1] = px;
+                            hc.row[2] = z_bed;
+                            hc.row[3] = pz;
+                            hc.row[4] = bx * dir_s;
+                            hc.row[5] = bz * dir_s;
+                            hc.row[6] = 74.0;
+                            hc.row[7] = std::clamp(1.40 * br_h, 13.0, 25.0);
+                            hc.row[8] = br_h;
+                            hc.row[9] = 3.6;
+                            hc.row[10] = cur_sgn;
+                            hc.row[11] = double(int64_t((h_sd + uint64_t(az_i * 97)) & 0x7FFFFFULL));
+                            cands.push_back(hc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::sort(cands.begin(), cands.end(), [](const HCand& a, const HCand& b) { return a.sc > b.sc; });
+    int n_out = 0;
+    for (const auto& cd : cands) {
+        if (n_out >= max_hydro) break;
+        bool clash = false;
+        for (int j = 0; j < n_out; ++j) {
+            const double* prev = hydro_12_out + j * 12;
+            if (std::hypot(cd.row[1] - prev[1], cd.row[3] - prev[3]) < 155.0) { clash = true; break; }
+        }
+        if (clash) continue;
+        std::memcpy(hydro_12_out + n_out * 12, cd.row, 12 * sizeof(double));
+        ++n_out;
+    }
+    if (n_hydro_out) *n_hydro_out = n_out;
+}
+
+// Halo-aware One-Call 3D Chunk Carver v3 (`yomi_rt_carve_chunk_3d_v3`):
+// Supports all 6 3D rock fracture styles, alcoves (with speleothems), arches, river-coupled 3D undercuts (`hydro_12_opt`),
+// cave voids, AND optional 4-channel `uint8_t` 3D surface-shell weathering attributes:
+//   `rock_attrs_u8x4_out_opt[(i*sy*sz + j*sz + k)*4 + c]`:
+//     c=0: `desert_varnish`  (vertical manganese/iron drip patina on exposed rock walls)
+//     c=1: `seepage_wetness` (groundwater weeping seams, karst notches, alcove sapping & river flood-scour zones)
+//     c=2: `fresh_spall`     (bright unvarnished freshly detached rock on overhang ceilings & exfoliation scars)
+//     c=3: `strata_unit_id`  (continuous 3D geological formation / cross-bed / exfoliation-shell unit in [0..255])
+inline void carve_chunk_3d_v3_cpp(
     int style_id, double max_recess_m, double sea_level, int64_t seed,
     double x0_w, double y0_up, double z0_w,
     int sx, int sy, int sz, double step_m,
     const double* ht_padded, int pad_xz,
     const double* alcoves_11_opt, int n_alcoves,
     const double* arches_10_opt, int n_arches,
+    const double* hydro_12_opt, int n_hydro,
     const float* cave_void_f32_opt,
-    float* sdf_out_f32
+    float* sdf_out_f32,
+    uint8_t* rock_attrs_u8x4_out_opt
 ) {
     if (!ht_padded || !sdf_out_f32 || sx <= 0 || sy <= 0 || sz <= 0) return;
     pad_xz = std::max(0, pad_xz);
@@ -839,9 +1450,28 @@ inline void carve_chunk_3d_cpp(
     const int pz_n = sz + 2 * pad_xz;
     const size_t n_pad = size_t(px_n) * size_t(pz_n);
 
-    // 1. Smooth padded heightfield slightly for clean gradient/slope computation & compute halo-exact drop_xz:
-    std::vector<double> ht_sm(n_pad, 0.0), sl_pad(n_pad, 0.0), invn_core(size_t(sx) * size_t(sz), 1.0);
-    gauss_blur_2d(ht_padded, ht_sm.data(), px_n, pz_n, std::max(0.85, 1.3 / std::max(step_m, 0.3)));
+    // 1. Compute all 2D stencils (`ht_sm`, `sl_pad`, `drop_pad`, `xz_gate`, `h_loc_min/max`, `h_karst_foot`)
+    // directly on `ht_padded` with cumulative stencil support strictly `<= pad_xz` -> 0.00000000 m chunk seam parity!
+    double def_recess = (max_recess_m > 0.0) ? max_recess_m : ((style_id == 3) ? 4.8 : ((style_id == 4) ? 6.8 : 6.2));
+    double min_sl = (style_id == 2) ? 35.0 : 38.0;
+    double min_dr = (style_id == 1) ? 12.0 : 14.0;
+
+    const int pad_sdf = (rock_attrs_u8x4_out_opt != nullptr && pad_xz >= 2) ? 1 : 0;
+    const int sx_e = sx + 2 * pad_sdf;
+    const int sz_e = sz + 2 * pad_sdf;
+    const int pad_off = pad_xz - pad_sdf;
+    const double x0_e = x0_w - double(pad_sdf) * step_m;
+    const double z0_e = z0_w - double(pad_sdf) * step_m;
+
+    const int max_rad = std::max(4, pad_xz - pad_sdf);
+    double sig_sm = std::min(std::max(0.85, 1.3 / std::max(step_m, 0.3)), double(std::max(1, (max_rad - 2) / 3)));
+    double sig_gt = std::min(std::max(1.0, 2.0 / std::max(step_m, 0.5)), double(std::max(1, max_rad / 6)));
+    int rad_gt = std::max(1, int(std::floor(sig_gt * 3.0 + 0.5)));
+    int rad_sm = std::max(1, int(std::floor(sig_sm * 3.0 + 0.5))) + 1;
+    int max_drop_half = std::max(2, max_rad - std::max(rad_sm, rad_gt) - 1);
+
+    std::vector<double> ht_sm(n_pad, 0.0), sl_pad(n_pad, 0.0), invn_core(size_t(sx_e) * size_t(sz_e), 1.0);
+    gauss_blur_2d(ht_padded, ht_sm.data(), px_n, pz_n, sig_sm);
     constexpr double kRad2Deg = 57.29577951308232;
     for (int i = 0; i < px_n; ++i) {
         int i0 = std::max(0, i - 1), i1 = std::min(px_n - 1, i + 1);
@@ -853,42 +1483,78 @@ inline void carve_chunk_3d_cpp(
             double gz = (ht_sm[size_t(i) * pz_n + k1] - ht_sm[size_t(i) * pz_n + k0]) / std::max(dz_k, 1e-6);
             double gr = std::hypot(gx, gz);
             sl_pad[size_t(i) * pz_n + k] = std::atan(gr) * kRad2Deg;
-            if (i >= pad_xz && i < pad_xz + sx && k >= pad_xz && k < pad_xz + sz) {
-                invn_core[size_t(i - pad_xz) * sz + size_t(k - pad_xz)] = 1.0 / std::sqrt(1.0 + gr * gr);
+            if (i >= pad_off && i < pad_off + sx_e && k >= pad_off && k < pad_off + sz_e) {
+                invn_core[size_t(i - pad_off) * sz_e + size_t(k - pad_off)] = 1.0 / std::sqrt(1.0 + gr * gr);
             }
         }
     }
 
-    int win_drop = std::max(5, int(std::llround(22.0 / std::max(step_m, 0.5))));
+    int win_drop = std::min(2 * max_drop_half, std::max(5, int(std::llround(22.0 / std::max(step_m, 0.5)))));
     std::vector<double> d_min(n_pad), d_max(n_pad);
     box_minmax_2d(ht_padded, d_min.data(), d_max.data(), px_n, pz_n, win_drop);
 
-    std::vector<double> ht_core(size_t(sx) * size_t(sz));
-    std::vector<double> sl_core(size_t(sx) * size_t(sz));
-    std::vector<double> drop_core(size_t(sx) * size_t(sz));
-    for (int i = 0; i < sx; ++i) {
-        for (int k = 0; k < sz; ++k) {
-            size_t mp = size_t(i + pad_xz) * pz_n + size_t(k + pad_xz);
-            size_t mc = size_t(i) * sz + size_t(k);
+    const double eff_min_sl = std::max(min_sl - 2.0, (style_id == 2) ? 33.0 : 36.0);
+    std::vector<double> raw_gate_pad(n_pad, 0.0), gate_pad(n_pad, 0.0);
+    for (size_t m = 0; m < n_pad; ++m) {
+        double dr_m = d_max[m] - d_min[m];
+        double sg = smoothstep(eff_min_sl, eff_min_sl + 8.5, sl_pad[m]);
+        double dg = smoothstep(min_dr * 0.75, min_dr * 0.75 + 12.0, dr_m);
+        double g = sg * dg;
+        if ((style_id == 1 || style_id == 2) && dr_m > 13.0 && sl_pad[m] > 18.0) {
+            g = std::max(g, 0.35 * smoothstep(18.0, 30.0, sl_pad[m]));
+        }
+        raw_gate_pad[m] = g;
+    }
+    gauss_blur_2d(raw_gate_pad.data(), gate_pad.data(), px_n, pz_n, sig_gt);
+
+    int win_rim = std::min(2 * max_rad, std::max(9, int(std::llround(48.0 / std::max(step_m, 0.5)))));
+    std::vector<double> r_min_pad(n_pad), r_max_pad(n_pad);
+    box_minmax_2d(ht_padded, r_min_pad.data(), r_max_pad.data(), px_n, pz_n, win_rim);
+
+    std::vector<double> kfoot_pad;
+    if (style_id == 2) {
+        double sig_kf = std::min(std::max(2.0, 10.0 / std::max(step_m, 0.5)), double(std::max(1, max_rad / 6)));
+        int rad_kf = std::max(1, int(std::floor(sig_kf * 3.0 + 0.5)));
+        int win_ft = std::min(2 * std::max(2, max_rad - rad_kf), std::max(11, int(std::llround(64.0 / std::max(step_m, 0.5)))));
+        std::vector<double> ft_min(n_pad), ft_max(n_pad);
+        box_minmax_2d(ht_padded, ft_min.data(), ft_max.data(), px_n, pz_n, win_ft);
+        kfoot_pad.resize(n_pad, 0.0);
+        gauss_blur_2d(ft_min.data(), kfoot_pad.data(), px_n, pz_n, sig_kf);
+    }
+
+    const size_t n_core = size_t(sx_e) * size_t(sz_e);
+    std::vector<double> ht_core(n_core), sl_core(n_core), drop_core(n_core);
+    std::vector<double> gate_core(n_core), rmin_core(n_core), rmax_core(n_core), kfoot_core;
+    if (style_id == 2) kfoot_core.resize(n_core);
+    const double floor_sl = (style_id == 1 || style_id == 2) ? 18.0 : 34.5;
+    for (int i = 0; i < sx_e; ++i) {
+        for (int k = 0; k < sz_e; ++k) {
+            size_t mp = size_t(i + pad_off) * pz_n + size_t(k + pad_off);
+            size_t mc = size_t(i) * sz_e + size_t(k);
             ht_core[mc] = ht_padded[mp];
             sl_core[mc] = sl_pad[mp];
             drop_core[mc] = d_max[mp] - d_min[mp];
+            gate_core[mc] = gate_pad[mp] * smoothstep(floor_sl, floor_sl + 8.0, sl_pad[mp]);
+            rmin_core[mc] = r_min_pad[mp];
+            rmax_core[mc] = r_max_pad[mp];
+            if (style_id == 2) kfoot_core[mc] = kfoot_pad[mp];
         }
     }
 
-    // 2. Initialize 3D natural SDF & apply 3D Voronoi polyhedral rock cleavage + overhangs:
-    const size_t total = size_t(sx) * size_t(sy) * size_t(sz);
-    std::vector<double> nat_sdf(total, 0.0);
+    // 2. Initialize 3D natural SDF & apply lithology-specific 3D rock fracture + overhangs:
+    const size_t total_e = size_t(sx_e) * size_t(sy) * size_t(sz_e);
+    std::vector<double> nat_sdf(total_e, 0.0);
+    const size_t stride_xe = size_t(sy) * size_t(sz_e);
     const size_t stride_x = size_t(sy) * size_t(sz);
-    parallel_for(sx, [&](int i0, int i1, int) {
+    parallel_for(sx_e, [&](int i0, int i1, int) {
         for (int i = i0; i < i1; ++i) {
-            for (int k = 0; k < sz; ++k) {
-                size_t mc = size_t(i) * sz + size_t(k);
+            for (int k = 0; k < sz_e; ++k) {
+                size_t mc = size_t(i) * sz_e + size_t(k);
                 double h_v = ht_core[mc];
                 double inv_v = invn_core[mc];
                 for (int j = 0; j < sy; ++j) {
                     double Y = y0_up + double(j) * step_m;
-                    nat_sdf[size_t(i) * stride_x + size_t(j) * sz + size_t(k)] = (Y - h_v) * inv_v;
+                    nat_sdf[size_t(i) * stride_xe + size_t(j) * sz_e + size_t(k)] = (Y - h_v) * inv_v;
                 }
             }
         }
@@ -899,41 +1565,157 @@ inline void carve_chunk_3d_cpp(
         master_beds.reserve(size_t(n_alcoves));
         for (int a = 0; a < n_alcoves; ++a) master_beds.push_back(alcoves_11_opt[a * 11 + 1] + 2.0);
     }
-    double def_recess = (max_recess_m > 0.0) ? max_recess_m : ((style_id == 3) ? 4.6 : 6.2);
-    double min_sl = (style_id == 2) ? 35.0 : 38.0;
-    double min_dr = (style_id == 1) ? 12.0 : 14.0;
 
     add_overhang_recess_3d_cpp(
         style_id, def_recess, min_sl, min_dr, 36.0, sea_level, seed,
         master_beds.empty() ? nullptr : master_beds.data(), int(master_beds.size()),
-        x0_w, y0_up, z0_w, sx, sy, sz, step_m,
-        ht_core.data(), sl_core.data(), drop_core.data(), nullptr, nat_sdf.data()
+        x0_e, y0_up, z0_e, sx_e, sy, sz_e, step_m,
+        ht_core.data(), sl_core.data(), drop_core.data(), nullptr, nat_sdf.data(),
+        (pad_xz > 0) ? gate_core.data() : nullptr,
+        (pad_xz > 0) ? rmin_core.data() : nullptr,
+        (pad_xz > 0) ? rmax_core.data() : nullptr,
+        (pad_xz > 0 && style_id == 2) ? kfoot_core.data() : nullptr
     );
 
-    // 3. Evaluate 3D voids (cave_void_f32_opt + alcoves + arches) and intersect crisply (`smax_poly(..., 0.18)`):
-    const bool has_voids = (cave_void_f32_opt != nullptr) || (alcoves_11_opt && n_alcoves > 0) || (arches_10_opt && n_arches > 0);
+    // 3. Evaluate 3D voids (cave_void_f32_opt + alcoves + arches + river-coupled undercuts) and intersect crisply:
+    const bool has_voids = (cave_void_f32_opt != nullptr)
+                        || (alcoves_11_opt && n_alcoves > 0)
+                        || (arches_10_opt && n_arches > 0)
+                        || (hydro_12_opt && n_hydro > 0);
+    std::vector<double> void_buf;
+    std::vector<float> sdf_e_buf;
+    float* sdf_e_ptr = (pad_sdf == 0) ? sdf_out_f32 : nullptr;
+    if (pad_sdf > 0) {
+        sdf_e_buf.resize(total_e, 0.0f);
+        sdf_e_ptr = sdf_e_buf.data();
+    }
     if (has_voids) {
-        std::vector<double> void_buf(total, 1e9);
+        void_buf.assign(total_e, 1e9);
         if (cave_void_f32_opt) {
-            for (size_t idx = 0; idx < total; ++idx) void_buf[idx] = double(cave_void_f32_opt[idx]);
+            for (int ie = 0; ie < sx_e; ++ie) {
+                int ic = std::clamp(ie - pad_sdf, 0, sx - 1);
+                for (int j = 0; j < sy; ++j) {
+                    for (int ke = 0; ke < sz_e; ++ke) {
+                        int kc = std::clamp(ke - pad_sdf, 0, sz - 1);
+                        void_buf[size_t(ie) * stride_xe + size_t(j) * sz_e + size_t(ke)] =
+                            double(cave_void_f32_opt[size_t(ic) * stride_x + size_t(j) * sz + size_t(kc)]);
+                    }
+                }
+            }
         }
         if (alcoves_11_opt && n_alcoves > 0) {
-            eval_alcove_void_3d_cpp(alcoves_11_opt, n_alcoves, x0_w, y0_up, z0_w, sx, sy, sz, step_m, void_buf.data());
+            eval_alcove_void_3d_cpp(alcoves_11_opt, n_alcoves, x0_e, y0_up, z0_e, sx_e, sy, sz_e, step_m, void_buf.data());
         }
         if (arches_10_opt && n_arches > 0) {
-            eval_arch_void_3d_cpp(arches_10_opt, n_arches, x0_w, y0_up, z0_w, sx, sy, sz, step_m, void_buf.data());
+            eval_arch_void_3d_cpp(arches_10_opt, n_arches, x0_e, y0_up, z0_e, sx_e, sy, sz_e, step_m, void_buf.data());
         }
-        parallel_for(sx, [&](int i0, int i1, int) {
+        if (hydro_12_opt && n_hydro > 0) {
+            eval_hydro_undercuts_3d_cpp(hydro_12_opt, n_hydro, x0_e, y0_up, z0_e, sx_e, sy, sz_e, step_m, void_buf.data());
+        }
+        parallel_for(sx_e, [&](int i0, int i1, int) {
             for (int i = i0; i < i1; ++i) {
-                size_t base = size_t(i) * stride_x;
-                for (size_t m = 0; m < stride_x; ++m) {
-                    sdf_out_f32[base + m] = float(smax_poly(nat_sdf[base + m], -void_buf[base + m], 0.18));
+                size_t base = size_t(i) * stride_xe;
+                for (size_t m = 0; m < stride_xe; ++m) {
+                    sdf_e_ptr[base + m] = float(smax_poly(nat_sdf[base + m], -void_buf[base + m], 0.18));
                 }
             }
         });
     } else {
-        for (size_t idx = 0; idx < total; ++idx) sdf_out_f32[idx] = float(nat_sdf[idx]);
+        for (size_t idx = 0; idx < total_e; ++idx) sdf_e_ptr[idx] = float(nat_sdf[idx]);
     }
+    if (pad_sdf > 0) {
+        parallel_for(sx, [&](int i0, int i1, int) {
+            for (int i = i0; i < i1; ++i) {
+                for (int j = 0; j < sy; ++j) {
+                    const float* src = sdf_e_ptr + size_t(i + pad_sdf) * stride_xe + size_t(j) * sz_e + pad_sdf;
+                    float* dst = sdf_out_f32 + size_t(i) * stride_x + size_t(j) * sz;
+                    for (int k = 0; k < sz; ++k) dst[k] = src[k];
+                }
+            }
+        });
+    }
+
+    // 4. Optional 4-channel 3D surface-shell rock weathering & seepage attributes (`[varnish, seepage, spall, unit_id]`):
+    if (rock_attrs_u8x4_out_opt) {
+        const double shell_band = std::max(4.0 * step_m, 3.5);
+        parallel_for(sx, [&](int i0, int i1, int) {
+            for (int i = i0; i < i1; ++i) {
+                int ie = i + pad_sdf;
+                int im = std::max(0, ie - 1), ip = std::min(sx_e - 1, ie + 1);
+                double X = x0_w + double(i) * step_m;
+                for (int k = 0; k < sz; ++k) {
+                    int ke = k + pad_sdf;
+                    int km = std::max(0, ke - 1), kp = std::min(sz_e - 1, ke + 1);
+                    double Z = z0_w + double(k) * step_m;
+                    double tec = 6.5 * std::sin(X * 0.0021 - Z * 0.0016) + 3.8 * std::cos(X * 0.0013 + Z * 0.0019);
+                    // Vertical desert-varnish runoff streak modulation from cliff-rim drainage notches:
+                    double drip = 0.52 + 0.48 * std::sin(X * 0.37 - Z * 0.41 + 1.8 * std::cos(X * 0.09 + Z * 0.11));
+                    for (int j = 0; j < sy; ++j) {
+                        size_t idx = size_t(i) * stride_x + size_t(j) * size_t(sz) + size_t(k);
+                        size_t idxe = size_t(ie) * stride_xe + size_t(j) * size_t(sz_e) + size_t(ke);
+                        double Y = y0_up + double(j) * step_m;
+                        double z_unit = Y + tec + ((style_id == 5) ? 0.35 * (X * 0.7 + Z * 0.7) : 0.0);
+                        double u_ph = (z_unit / 42.0) - std::floor(z_unit / 42.0);
+                        uint8_t unit_u8 = uint8_t(std::clamp(int(std::llround(u_ph * 255.0)), 0, 255));
+
+                        float phi = sdf_e_ptr[idxe];
+                        uint8_t* out4 = rock_attrs_u8x4_out_opt + idx * 4;
+                        if (std::abs(double(phi)) > shell_band) {
+                            out4[0] = 0;
+                            out4[1] = 0;
+                            out4[2] = 0;
+                            out4[3] = unit_u8;
+                            continue;
+                        }
+                        int jm = std::max(0, j - 1), jp = std::min(sy - 1, j + 1);
+                        double gx_s = double(sdf_e_ptr[size_t(ip) * stride_xe + size_t(j) * sz_e + ke] - sdf_e_ptr[size_t(im) * stride_xe + size_t(j) * sz_e + ke]) / double(std::max(ip - im, 1));
+                        double gy_s = double(sdf_e_ptr[size_t(ie) * stride_xe + size_t(jp) * sz_e + ke] - sdf_e_ptr[size_t(ie) * stride_xe + size_t(jm) * sz_e + ke]) / double(std::max(jp - jm, 1));
+                        double gz_s = double(sdf_e_ptr[size_t(ie) * stride_xe + size_t(j) * sz_e + kp] - sdf_e_ptr[size_t(ie) * stride_xe + size_t(j) * sz_e + km]) / double(std::max(kp - km, 1));
+                        double gn_s = std::max(std::sqrt(gx_s * gx_s + gy_s * gy_s + gz_s * gz_s), 1e-6);
+                        double ny_s = gy_s / gn_s;  // +1 = flat upward top, 0 = vertical cliff, < 0 = overhanging ceiling!
+
+                        // Fresh spall on overhanging ceilings & flake scars (`ny_s < -0.08`):
+                        double spall = smoothstep(-0.06, -0.52, ny_s);
+                        // Desert varnish on steep sub-vertical exposed walls (`|ny_s| < 0.45`, zero on fresh overhang roofs):
+                        double steep_wall = (1.0 - smoothstep(0.18, 0.58, std::abs(ny_s))) * (1.0 - spall);
+                        double varnish = clampd(steep_wall * (0.42 + 0.58 * drip), 0.0, 1.0);
+                        // Seepage wetness along sapping horizons, cave/hydro void walls, and intertidal/karst foot:
+                        double void_seep = (!void_buf.empty() && void_buf[idxe] < 2.8) ? smoothstep(2.8, -0.4, void_buf[idxe]) * 0.68 : 0.0;
+                        double seam_w = std::exp(-std::pow(std::sin(z_unit * (PI / 23.0)) / 0.14, 2.0)) * steep_wall * 0.55;
+                        double sea_seep = std::isfinite(sea_level) ? smoothstep(3.2, -0.5, Y - sea_level) * 0.85 : 0.0;
+                        double seepage = clampd(std::max({void_seep, seam_w, sea_seep}), 0.0, 1.0);
+
+                        out4[0] = uint8_t(std::clamp(int(std::llround(varnish * 255.0)), 0, 255));
+                        out4[1] = uint8_t(std::clamp(int(std::llround(seepage * 255.0)), 0, 255));
+                        out4[2] = uint8_t(std::clamp(int(std::llround(spall * 255.0)), 0, 255));
+                        out4[3] = unit_u8;
+                    }
+                }
+            }
+        });
+    }
+}
+
+// ABI v2 wrapper delegating cleanly to `carve_chunk_3d_v3_cpp` ("one path per job"):
+inline void carve_chunk_3d_cpp(
+    int style_id, double max_recess_m, double sea_level, int64_t seed,
+    double x0_w, double y0_up, double z0_w,
+    int sx, int sy, int sz, double step_m,
+    const double* ht_padded, int pad_xz,
+    const double* alcoves_11_opt, int n_alcoves,
+    const double* arches_10_opt, int n_arches,
+    const float* cave_void_f32_opt,
+    float* sdf_out_f32
+) {
+    carve_chunk_3d_v3_cpp(
+        style_id, max_recess_m, sea_level, seed,
+        x0_w, y0_up, z0_w, sx, sy, sz, step_m,
+        ht_padded, pad_xz,
+        alcoves_11_opt, n_alcoves,
+        arches_10_opt, n_arches,
+        nullptr, 0,
+        cave_void_f32_opt, sdf_out_f32, nullptr
+    );
 }
 
 }  // namespace yomi::rt

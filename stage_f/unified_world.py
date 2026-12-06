@@ -340,14 +340,13 @@ class UnifiedWorld:
         seed: int = 42,
         mode_30m: str = "unified_ane",
         as_trained_inputs: bool = True,
-        enable_selective_60m: bool = True,
         use_strata_physics: bool = True,
         use_biome_physics: bool = True,
         **streamer_kwargs,
     ) -> "UnifiedWorld":
         """Open Pilgrim's canonical planet (`world-r77-real`: Earth + South China Karst + Utah Canyons + Mars)
         as a full Stage 1..6 UnifiedWorld with coupled surface-subsurface hydrology and 3D volumetrics."""
-        ws = WorldStore240Source(world_dir=world_dir, enable_selective_60m=enable_selective_60m) if world_dir is not None else WorldStore240Source(enable_selective_60m=enable_selective_60m)
+        ws = WorldStore240Source(world_dir=world_dir) if world_dir is not None else WorldStore240Source()
         return cls(
             world_store=ws,
             seed=seed,
@@ -756,9 +755,15 @@ class UnifiedWorld:
         master_beds_att = tuple(float(a.center_world[1] + 2.0) for a in alcoves[:2])
         overhang_spec: CliffOverhangSpec | None = None
         carve_outcrop_m = 0.0
-        if fam_l in _SANDSTONE_FAMILIES:
-            overhang_spec = CliffOverhangSpec(style="sedimentary", max_recess_m=3.2, min_slope_deg=44.0, min_drop_m=22.0, bed_spacing_m=20.0, master_bed_elevs=master_beds_att, seed=alc_seed + 13)
-            carve_outcrop_m = 1.6
+        if fam_l in ("sandstone_hills", "sandstone_pillars"):
+            overhang_spec = CliffOverhangSpec(style="aeolian_sandstone", max_recess_m=4.8, min_slope_deg=40.0, min_drop_m=18.0, bed_spacing_m=20.0, master_bed_elevs=master_beds_att, seed=alc_seed + 13)
+            carve_outcrop_m = 1.2
+        elif fam_l in _SANDSTONE_FAMILIES:
+            overhang_spec = CliffOverhangSpec(style="sedimentary", max_recess_m=4.6, min_slope_deg=42.0, min_drop_m=20.0, bed_spacing_m=20.0, master_bed_elevs=master_beds_att, seed=alc_seed + 13)
+            carve_outcrop_m = 1.4
+        elif fam_l in _CRYSTALLINE_FAMILIES:
+            overhang_spec = CliffOverhangSpec(style="granite_exfoliation", max_recess_m=5.6, min_slope_deg=40.0, min_drop_m=18.0, bed_spacing_m=28.0, seed=alc_seed + 31)
+            carve_outcrop_m = 0.85
         elif fam_l in _KARST_FAMILIES:
             if math.isfinite(sea_level) and coast_rock_id >= 0:
                 overhang_spec = CliffOverhangSpec(style="coastal_notch", max_recess_m=5.2, min_slope_deg=34.0, min_drop_m=14.0, sea_level=float(sea_level), seed=alc_seed + 17)
@@ -1044,6 +1049,7 @@ class UnifiedWorld:
                                     inward_xz=(nxi, nzi),
                                     width_m=w_m, depth_m=d_m, height_m=h_m,
                                     cavern_throat=bool(rng_a.random() > 0.45),
+                                    speleothems=(fam in _KARST_FAMILIES),
                                     seed=seed + 101 * len(alcoves_f),
                                 )
                             )
@@ -1079,7 +1085,7 @@ class UnifiedWorld:
                                     best_a = (sc_a, px, ay_cand, pz, nxi, nzi)
                     if best_a is not None:
                         _, ax, ay, az, aix, aiz = best_a
-                        alcoves_f.append(CliffAlcove(center_world=(ax, ay + z_shift, az), inward_xz=(aix, aiz), width_m=w_m, depth_m=d_m, height_m=h_m, seed=sd_a))
+                        alcoves_f.append(CliffAlcove(center_world=(ax, ay + z_shift, az), inward_xz=(aix, aiz), width_m=w_m, depth_m=d_m, height_m=h_m, speleothems=(fam in _KARST_FAMILIES), seed=sd_a))
 
         # Detect narrow ridge-fin / coastal-headland spot inside `[hx0..hx1, hz0..hz1]` where a `NaturalArch` pierces cleanly through to open air!
         # v0.2.0 geological integrity rules (Bruthans et al. 2014):
@@ -1151,12 +1157,39 @@ class UnifiedWorld:
             ovh_f = CliffOverhangSpec(style="karst_tower", max_recess_m=6.2, min_slope_deg=35.0, min_drop_m=14.0, bed_spacing_m=38.0, master_bed_elevs=(), seed=seed + 17)
             outcrop_m = 0.40
         elif fam_l in _VOLCANIC_FAMILIES:
-            ovh_f = CliffOverhangSpec(style="columnar_basalt", max_recess_m=4.6, min_slope_deg=40.0, min_drop_m=15.0, bed_spacing_m=36.0, master_bed_elevs=(), seed=seed + 19)
+            ovh_f = CliffOverhangSpec(style="columnar_basalt", max_recess_m=5.8, min_slope_deg=38.0, min_drop_m=15.0, bed_spacing_m=36.0, master_bed_elevs=(), seed=seed + 19)
             outcrop_m = 0.40
-            cb_amp_m = 1.40
+            cb_amp_m = 0.0
+        elif fam_l in _CRYSTALLINE_FAMILIES:
+            ovh_f = CliffOverhangSpec(style="granite_exfoliation", max_recess_m=6.6, min_slope_deg=38.0, min_drop_m=15.0, bed_spacing_m=36.0, master_bed_elevs=(), seed=seed + 31)
+            outcrop_m = 0.35
+        elif fam_l in ("sandstone_hills", "sandstone_pillars"):
+            ovh_f = CliffOverhangSpec(style="aeolian_sandstone", max_recess_m=6.4, min_slope_deg=38.0, min_drop_m=14.0, bed_spacing_m=36.0, master_bed_elevs=master_beds_f, seed=seed + 13)
+            outcrop_m = 0.40
         else:
             ovh_f = CliffOverhangSpec(style="sedimentary", max_recess_m=6.4, min_slope_deg=38.0, min_drop_m=14.0, bed_spacing_m=36.0, master_bed_elevs=master_beds_f, seed=seed + 13)
             outcrop_m = 0.45
+
+        # ABI v3: Discover river-coupled 3D undercuts (corkscrew slot canyons, walk-behind waterfall grottos, river bridges)
+        from runtime.engine import load_runtime_lib, ptr_f32, ptr_f64, ptr_i32
+        rt_lib = load_runtime_lib()
+        h_plan_grid = np.ascontiguousarray(H_er + z_shift, dtype=np.float64)
+        q_plan_grid = np.ascontiguousarray(sol.discharge_m3s, dtype=np.float32) if sol is not None and sol.discharge_m3s is not None else None
+        hyd_buf_12 = np.zeros((4, 12), dtype=np.float64)
+        n_hyd_c = np.zeros(1, dtype=np.int32)
+        hy_x0 = (base_x + 75.0) if full_landscape_volumetrics else hx0
+        hy_x1 = (base_x + actual_span - 75.0) if full_landscape_volumetrics else hx1
+        hy_z0 = (base_z + 75.0) if full_landscape_volumetrics else hz0
+        hy_z1 = (base_z + actual_span - 75.0) if full_landscape_volumetrics else hz1
+        rt_lib.yomi_rt_plan_hydro_features(
+            ptr_f64(h_plan_grid), ptr_f32(q_plan_grid),
+            int(H_er.shape[0]), int(H_er.shape[1]), float(dx),
+            float(base_x), float(base_z),
+            float(hy_x0), float(hy_z0), float(hy_x1), float(hy_z1),
+            float(sea_lvl + z_shift) if has_ocean else float("nan"), int(seed + 77),
+            ptr_f64(hyd_buf_12), 4, ptr_i32(n_hyd_c),
+        )
+        hydro_f = hyd_buf_12[:int(n_hyd_c[0])].copy() if int(n_hyd_c[0]) > 0 else None
 
         i_z0, i_z1 = int((hz0 - base_z) / dx), int((hz1 - base_z) / dx) + 1
         i_x0, i_x1 = int((hx0 - base_x) / dx), int((hx1 - base_x) / dx) + 1
@@ -1296,7 +1329,7 @@ class UnifiedWorld:
                     )
                     mb = tile.extract_mesh(
                         box_b, step_m=v_step, mode="carved",
-                        alcoves=alcoves_f, arches=arches_f, overhang_spec=ovh_f,
+                        alcoves=alcoves_f, arches=arches_f, hydro_features_12=hydro_f, overhang_spec=ovh_f,
                         carve_outcrop_m=0.0, columnar_basalt_amp_m=cb_amp_m, columnar_basalt_dia_m=cb_dia_m,
                         fine_heightfield=full_hf_tuple, export_ply=None, export_glb=None,
                         taubin_iters=0, surface_attrs=False, watertight_export=False,
@@ -1336,6 +1369,7 @@ class UnifiedWorld:
                 mode="carved",
                 alcoves=alcoves_f,
                 arches=arches_f,
+                hydro_features_12=hydro_f,
                 overhang_spec=ovh_f,
                 carve_outcrop_m=outcrop_m,
                 columnar_basalt_amp_m=cb_amp_m,

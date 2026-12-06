@@ -65,7 +65,7 @@ def load_runtime_lib(force_rebuild: bool = False) -> ctypes.CDLL:
                 "clang++", "-O3", "-mcpu=native", "-std=c++17", "-ffp-contract=off",
                 "-Wall", "-Wextra", "-pthread", "-shared", "-fPIC",
                 "-Wl,-install_name,@rpath/libyomi_runtime.dylib",
-                "-current_version", "0.2.0", "-compatibility_version", "0.1.0",
+                "-current_version", "0.3.0", "-compatibility_version", "0.1.0",
                 str(src), "-o", str(BUILD_LIB),
             ],
             check=True,
@@ -119,6 +119,60 @@ def load_runtime_lib(force_rebuild: bool = False) -> ctypes.CDLL:
         c_dp, c_dp, c_dp, c_dp, c_dp,
     ]
     lib.yomi_rt_add_overhang_recess_3d.restype = None
+
+    lib.yomi_rt_max_overhang_reach_m.argtypes = [ctypes.c_int32]
+    lib.yomi_rt_max_overhang_reach_m.restype = ctypes.c_double
+
+    lib.yomi_rt_plan_tile_features.argtypes = [
+        c_dp, ctypes.c_int32, ctypes.c_int32, ctypes.c_double,
+        ctypes.c_double, ctypes.c_double,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_int64,
+        c_dp, ctypes.c_int32, c_i32p,
+        c_dp, ctypes.c_int32, c_i32p,
+    ]
+    lib.yomi_rt_plan_tile_features.restype = None
+
+    lib.yomi_rt_carve_chunk_3d.argtypes = [
+        ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_int64,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_double,
+        c_dp, ctypes.c_int32,
+        c_dp, ctypes.c_int32,
+        c_dp, ctypes.c_int32,
+        c_fp, c_fp,
+    ]
+    lib.yomi_rt_carve_chunk_3d.restype = None
+
+    lib.yomi_rt_eval_hydro_undercuts_3d.argtypes = [
+        c_dp, ctypes.c_int32,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_double,
+        c_dp,
+    ]
+    lib.yomi_rt_eval_hydro_undercuts_3d.restype = None
+
+    lib.yomi_rt_plan_hydro_features.argtypes = [
+        c_dp, c_fp,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_double,
+        ctypes.c_double, ctypes.c_double,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_double, ctypes.c_int64,
+        c_dp, ctypes.c_int32, c_i32p,
+    ]
+    lib.yomi_rt_plan_hydro_features.restype = None
+
+    lib.yomi_rt_carve_chunk_3d_v3.argtypes = [
+        ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_int64,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_double,
+        c_dp, ctypes.c_int32,
+        c_dp, ctypes.c_int32,
+        c_dp, ctypes.c_int32,
+        c_dp, ctypes.c_int32,
+        c_fp, c_fp, c_u8p,
+    ]
+    lib.yomi_rt_carve_chunk_3d_v3.restype = None
 
     lib.yomi_rt_priority_flood.argtypes = [c_dp, c_u8p, ctypes.c_int32, ctypes.c_int32, c_dp, c_i64p, c_i64p]
     lib.yomi_rt_priority_flood.restype = None
@@ -235,6 +289,14 @@ def load_runtime_lib(force_rebuild: bool = False) -> ctypes.CDLL:
         ctypes.c_int32, c_dp,
     ]
     lib.yomi_rt_biome_extras_run.restype = None
+
+    lib.yomi_rt_biome_v3_run.argtypes = [
+        c_dp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int64, ctypes.c_int64, ctypes.c_double, ctypes.c_int64,
+        ctypes.c_int32, c_dp,
+        ctypes.c_int32, c_dp,
+        ctypes.c_int32, c_dp,
+    ]
+    lib.yomi_rt_biome_v3_run.restype = None
 
     _LIB = lib
     return lib

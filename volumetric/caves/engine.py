@@ -59,7 +59,7 @@ def load_lib() -> ctypes.CDLL:
             [
                 "clang++", "-O3", "-std=c++17", "-ffp-contract=off", "-shared", "-fPIC",
                 "-Wl,-install_name,@rpath/libyomi_caves.dylib",
-                "-current_version", "0.2.0", "-compatibility_version", "0.1.0",
+                "-current_version", "0.3.0", "-compatibility_version", "0.1.0",
                 "-o", str(LIB_PATH), str(src),
             ],
             check=True,
@@ -167,13 +167,14 @@ class CliffAlcove:
     height_m: float = 26.0                     # vaulted brow height above alcove floor lip (16..42 m)
     arch_power: float = 2.0                    # lateral arch fullness
     cavern_throat: bool = True                 # recessed shadowed inner seepage cavern mouth in back wall
+    speleothems: bool = False                  # limestone stalactites, stalagmites & flowstone draperies (a[9] == 2.0)
     seed: int = 101
 
 
 @dataclass
 class CliffOverhangSpec:
     """Continuous 3D bedding-controlled & joint-block cliff overhang / undercut field across steep walls."""
-    style: str = "sedimentary"        # "sedimentary" | "columnar_basalt" | "coastal_notch" | "karst_tower"
+    style: str = "sedimentary"        # "sedimentary" | "coastal_notch" | "karst_tower" | "columnar_basalt" | "granite_exfoliation" | "aeolian_sandstone"
     max_recess_m: float = 7.5         # max horizontal undercut depth into steep rock face (m)
     min_slope_deg: float = 40.0       # strictly 0.0 overhang below this slope (preserves seamless chunk seams!)
     min_drop_m: float = 18.0          # minimum local cliff relief (m) required to engage overhangs
@@ -224,6 +225,8 @@ _OVERHANG_STYLE_IDS = {
     "coastal_notch": 1,
     "karst_tower": 2,
     "columnar_basalt": 3,
+    "granite_exfoliation": 4,
+    "aeolian_sandstone": 5,
 }
 
 
@@ -234,7 +237,7 @@ def _pack_alcoves_11(alcoves: list[CliffAlcove]) -> np.ndarray:
                 float(a.center_world[0]), float(a.center_world[1]), float(a.center_world[2]),
                 float(a.inward_xz[0]), float(a.inward_xz[1]),
                 float(a.depth_m), float(a.width_m), float(a.height_m),
-                float(a.arch_power), 1.0 if a.cavern_throat else 0.0, float(a.seed),
+                float(a.arch_power), (2.0 if a.speleothems else (1.0 if a.cavern_throat else 0.0)), float(a.seed),
             ]
             for a in alcoves
         ],
@@ -1282,6 +1285,7 @@ class CaveTile:
         alcoves: list[CliffAlcove] | None = None,
         overhang_spec: CliffOverhangSpec | None = None,
         arches: list[NaturalArch] | None = None,
+        hydro_features_12: np.ndarray | None = None,
         carve_outcrop_m: float = 0.0,
         apply_karst_seating: bool = True,
         carve_springs_sinks: bool = False,
@@ -1327,6 +1331,14 @@ class CaveTile:
             alcove_void_field(alcoves, x0, y0, z0, sx, sy, sz, step_m, void_io=void)
         if arches:
             arch_void_field(arches, x0, y0, z0, sx, sy, sz, step_m, void_io=void)
+        if hydro_features_12 is not None and len(hydro_features_12) > 0:
+            hf_arr = np.ascontiguousarray(hydro_features_12, dtype=np.float64).reshape(-1, 12)
+            load_runtime_lib().yomi_rt_eval_hydro_undercuts_3d(
+                ptr_f64(hf_arr), int(len(hf_arr)),
+                float(x0), float(y0), float(z0),
+                int(sx), int(sy), int(sz), float(step_m),
+                ptr_f64(void),
+            )
         if carve_springs_sinks:
             sp_w = self.springs(world_frame=True)
             sk_w = self.sinks(world_frame=True)
@@ -1450,19 +1462,6 @@ class CaveTile:
                 if float(vert_w.max()) > 1e-4:
                     ht_rel = ndimage.gaussian_filter(ht_base, sigma=max(2.4, 2.2 / max(step_m, 0.3)), mode="nearest")
                     ht_base = (1.0 - 0.72 * vert_w) * ht_base + (0.72 * vert_w) * ht_rel
-                if overhang_spec.style == "columnar_basalt":
-                    # Flood-basalt colonnade / entablature step steepening strictly on steep (>= 44 deg) volcanic gorge walls
-                    # with lateral flow-lobe pinch-out so gentle hills never get periodic rings!
-                    col_gate = np.clip((grad_ht - 0.96) / 0.38, 0.0, 1.0)
-                    lobe_w = np.clip(0.45 + 0.75 * np.sin(xs[:, None] / 68.0 + 0.7) * np.cos(zs[None, :] / 59.0 - 0.4), 0.0, 1.0)
-                    col_gate = col_gate * col_gate * (3.0 - 2.0 * col_gate) * edge_f * w_cub * lobe_w
-                    if float(col_gate.max()) > 1e-4:
-                        h_flow = max(float(overhang_spec.bed_spacing_m), 32.0)
-                        ht_sm_c = ndimage.gaussian_filter(ht_base, sigma=max(1.6, 3.0 / max(step_m, 0.35)), mode="nearest")
-                        u_fl = (ht_sm_c / h_flow) - np.floor(ht_sm_c / h_flow)
-                        s_pi_c = np.sin(np.pi * u_fl)
-                        dh_col = -0.16 * h_flow * np.sin(2.0 * np.pi * u_fl) * (s_pi_c * s_pi_c)
-                        ht_base = ht_base + col_gate * dh_col
 
             if ht_base is not ht:
                 ht_g = ndimage.gaussian_filter(ht_base, sigma=max(0.85, 1.3 / max(step_m, 0.3)), mode="nearest")

@@ -353,6 +353,37 @@ class BiomePhysicsEngine:
         """Apply halo-bounded (`HALO_WALK = 20`) `1.875 m` or `0.46875 m` walkable process solvers (`0.00000000 m` seam parity)."""
         return self._run_padded(h_pad, int(ix), int(iy), float(dx_m), fweights_grid)
 
+    def apply_v3_macro_padded(
+        self,
+        h_pad: np.ndarray,
+        ix: int,
+        iy: int,
+        dx_m: float,
+        w_glacial: np.ndarray | None = None,
+        w_crater: np.ndarray | None = None,
+        w_braided: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Apply ABI v3 stateless `0.00000000 m`-seam macro geomorphic solvers (parabolic glacial U-troughs,
+        terraced planetary impact craters, and braided proglacial/delta distributary networks)."""
+        h64 = np.ascontiguousarray(h_pad, dtype=np.float64)
+        H, W = h64.shape
+        has_g = w_glacial is not None and float(np.max(w_glacial)) > 1e-4
+        has_c = w_crater is not None and float(np.max(w_crater)) > 1e-4
+        has_b = w_braided is not None and float(np.max(w_braided)) > 1e-4
+        if not (has_g or has_c or has_b):
+            return h_pad.astype(np.float32)
+        wg_c = np.ascontiguousarray(w_glacial, dtype=np.float64) if has_g else None
+        wc_c = np.ascontiguousarray(w_crater, dtype=np.float64) if has_c else None
+        wb_c = np.ascontiguousarray(w_braided, dtype=np.float64) if has_b else None
+        load_runtime_lib().yomi_rt_biome_v3_run(
+            ptr_f64(h64), int(H), int(W),
+            int(ix), int(iy), float(dx_m), int(self.seed),
+            1 if has_g else 0, ptr_f64(wg_c),
+            1 if has_c else 0, ptr_f64(wc_c),
+            1 if has_b else 0, ptr_f64(wb_c),
+        )
+        return h64.astype(np.float32)
+
 
 def warmup_jit() -> None:
     """Ensure C++17 runtime library is loaded (`0.00 s` Numba JIT compilation!)."""
@@ -531,6 +562,31 @@ def _selftest() -> None:
         rk1 = float(np.sqrt(np.mean((rep_pr[core_k, core_k] - gt_pr_f[core_k, core_k]) ** 2)))
         print(f"  OK {'pr_karst':18s} | FixedPt RMSE={fp_k:.3f}m | Repair RMSE {rk0:.3f}->{rk1:.3f}m")
         assert fp_k < 0.25 and rk1 < rk0, f"pr_karst Fixed-Point/Repair failed: fp={fp_k:.3f}, {rk0:.3f}->{rk1:.3f}"
+
+    # Verify ABI v3 stateless macro solvers (`yomi_rt_biome_v3_run`: glacial U-troughs, craters, braided channels)
+    # have exact `0.00000000 m` overlap seam parity across adjacent tiles (`HALO_WALK = 20`)!
+    eng_v3 = BiomePhysicsEngine(None, seed=77)
+    W_tot, H_tot = 256 + 64 + 2 * HALO_WALK, 192 + 2 * HALO_WALK
+    xx = np.arange(W_tot, dtype=np.float64)[None, :] * 7.5
+    zz = np.arange(H_tot, dtype=np.float64)[:, None] * 7.5
+    h_syn = (120.0 + 42.0 * np.abs(np.sin(zz / 180.0)) + 0.015 * xx).astype(np.float32)
+    ones_syn = np.ones_like(h_syn, dtype=np.float64)
+    t_left = eng_v3.apply_v3_macro_padded(
+        h_syn[:, :192 + 2 * HALO_WALK], 0, 0, 7.5,
+        w_glacial=ones_syn[:, :192 + 2 * HALO_WALK],
+        w_crater=ones_syn[:, :192 + 2 * HALO_WALK],
+        w_braided=ones_syn[:, :192 + 2 * HALO_WALK],
+    )
+    t_right = eng_v3.apply_v3_macro_padded(
+        h_syn[:, 64:256 + 2 * HALO_WALK], 64, 0, 7.5,
+        w_glacial=ones_syn[:, 64:256 + 2 * HALO_WALK],
+        w_crater=ones_syn[:, 64:256 + 2 * HALO_WALK],
+        w_braided=ones_syn[:, 64:256 + 2 * HALO_WALK],
+    )
+    seam_v3 = float(np.max(np.abs(t_left[HALO_WALK:-HALO_WALK, HALO_WALK + 64:-HALO_WALK] - t_right[HALO_WALK:-HALO_WALK, HALO_WALK:HALO_WALK + 128])))
+    diff_v3 = float(np.max(np.abs(t_left[HALO_WALK:-HALO_WALK, HALO_WALK:-HALO_WALK] - h_syn[HALO_WALK:-HALO_WALK, HALO_WALK:192 + HALO_WALK])))
+    print(f"  OK ABI v3 macro solvers (glacial U-trough + terraced craters + braided) | max_delta={diff_v3:.2f}m | seam_err={seam_v3:.8f}m")
+    assert seam_v3 == 0.0 and diff_v3 > 8.0, f"ABI v3 macro solver seam/effect check failed: seam={seam_v3}, diff={diff_v3}"
 
     print("[4/4] stage_f/biome_physics.py --selftest ALL PASSED!", flush=True)
 

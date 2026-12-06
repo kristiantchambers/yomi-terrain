@@ -9,8 +9,8 @@
 extern "C" {
 #endif
 
-#define YOMI_TERRAIN_VERSION "0.2.0"
-#define YOMI_RUNTIME_ABI_VERSION 2
+#define YOMI_TERRAIN_VERSION "0.3.0"
+#define YOMI_RUNTIME_ABI_VERSION 3
 
 const char* yomi_rt_version(void);
 int32_t yomi_rt_abi_version(void);
@@ -87,6 +87,37 @@ void yomi_rt_carve_chunk_3d(
     float* sdf_out_f32
 );
 
+// ABI v3: River-Coupled 3D Undercuts (Corkscrew Slot Canyons, Walk-Behind Waterfall Grottos & River Bridges)
+// + 6 Rock Fracture Styles (`STYLE_GRANITE_EXFOLIATION=4`, `STYLE_AEOLIAN_SANDSTONE=5`) + 4-ch 3D Weathering Attributes:
+void yomi_rt_eval_hydro_undercuts_3d(
+    const double* hydro_12, int32_t n_hydro,
+    double x0_w, double y0_up, double z0_w,
+    int32_t sx, int32_t sy, int32_t sz, double step_m,
+    double* void_io
+);
+
+void yomi_rt_plan_hydro_features(
+    const double* h_grid, const float* discharge_opt,
+    int32_t ny, int32_t nx, double dx_m,
+    double gx0_m, double gz0_m,
+    double tx0_m, double tz0_m, double tx1_m, double tz1_m,
+    double sea_level, int64_t seed,
+    double* hydro_12_out, int32_t max_hydro, int32_t* n_hydro_out
+);
+
+void yomi_rt_carve_chunk_3d_v3(
+    int32_t style_id, double max_recess_m, double sea_level, int64_t seed,
+    double x0_w, double y0_up, double z0_w,
+    int32_t sx, int32_t sy, int32_t sz, double step_m,
+    const double* ht_padded, int32_t pad_xz,
+    const double* alcoves_11_opt, int32_t n_alcoves,
+    const double* arches_10_opt, int32_t n_arches,
+    const double* hydro_12_opt, int32_t n_hydro,
+    const float* cave_void_f32_opt,
+    float* sdf_out_f32,
+    uint8_t* rock_attrs_u8x4_out_opt
+);
+
 // ---- 3) Coupled Surface-Subsurface Hydrology, Meanders, Plunge Pools & 3D Water Mesh ----
 void yomi_rt_priority_flood(
     const double* h_in, const uint8_t* sea_mask_opt,
@@ -160,6 +191,15 @@ void yomi_rt_biome_extras_run(
     int32_t has_coast, const double* w_coast, double sea_level,
     int32_t has_fan, const double* w_fan,
     int32_t has_lava, const double* w_lava
+);
+
+// ABI v3 Stateless Macro Geomorphic Solvers (Glacial U-Troughs, Planetary Impact Craters & Braided Distributaries):
+void yomi_rt_biome_v3_run(
+    double* h_io, int32_t H, int32_t W,
+    int64_t ix_pad, int64_t iy_pad, double dx_m, int64_t seed,
+    int32_t has_glacial_trough, const double* w_glacial,
+    int32_t has_craters, const double* w_crater,
+    int32_t has_braided, const double* w_braided
 );
 
 // ---- 5) 4-Tier Sedimentary Strata, Sub-Cell VOF Mesas & Walkable Cleavage/Rills ----

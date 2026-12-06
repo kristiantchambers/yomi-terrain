@@ -36,10 +36,18 @@ namespace yomi {
 namespace sdk {
 
 enum RockStyle : int32_t {
-    STYLE_SEDIMENTARY     = 0,
-    STYLE_COASTAL_NOTCH   = 1,
-    STYLE_KARST_TOWER     = 2,
-    STYLE_COLUMNAR_BASALT = 3,
+    STYLE_SEDIMENTARY         = 0,
+    STYLE_COASTAL_NOTCH       = 1,
+    STYLE_KARST_TOWER         = 2,
+    STYLE_COLUMNAR_BASALT     = 3,
+    STYLE_GRANITE_EXFOLIATION = 4,
+    STYLE_AEOLIAN_SANDSTONE   = 5,
+};
+
+enum HydroFeatureType : int32_t {
+    HYDRO_SLOT_CANYON      = 0,
+    HYDRO_WATERFALL_GROTTO = 1,
+    HYDRO_RIVER_BRIDGE     = 2,
 };
 
 struct Runtime {
@@ -71,6 +79,12 @@ struct Runtime {
     decltype(&::yomi_rt_solve_hydrology_v2) solve_hydrology_v2 = nullptr;
     decltype(&::yomi_rt_surface_materials) surface_materials = nullptr;
     decltype(&::yomi_rt_biome_extras_run) biome_extras_run = nullptr;
+
+    // ABI v3 extended symbols (populated automatically when `abi >= 3`)
+    decltype(&::yomi_rt_eval_hydro_undercuts_3d) eval_hydro_undercuts_3d = nullptr;
+    decltype(&::yomi_rt_plan_hydro_features) plan_hydro_features = nullptr;
+    decltype(&::yomi_rt_carve_chunk_3d_v3) carve_chunk_3d_v3 = nullptr;
+    decltype(&::yomi_rt_biome_v3_run) biome_v3_run = nullptr;
 
     static const Runtime& get(const char* explicit_sdk_or_lib_path = nullptr) {
         static Runtime instance = load_from_candidates(explicit_sdk_or_lib_path);
@@ -151,6 +165,12 @@ struct Runtime {
                 r.surface_materials = sym<decltype(&::yomi_rt_surface_materials)>(h, "yomi_rt_surface_materials");
                 r.biome_extras_run = sym<decltype(&::yomi_rt_biome_extras_run)>(h, "yomi_rt_biome_extras_run");
             }
+            if (r.abi >= 3) {
+                r.eval_hydro_undercuts_3d = sym<decltype(&::yomi_rt_eval_hydro_undercuts_3d)>(h, "yomi_rt_eval_hydro_undercuts_3d");
+                r.plan_hydro_features = sym<decltype(&::yomi_rt_plan_hydro_features)>(h, "yomi_rt_plan_hydro_features");
+                r.carve_chunk_3d_v3 = sym<decltype(&::yomi_rt_carve_chunk_3d_v3)>(h, "yomi_rt_carve_chunk_3d_v3");
+                r.biome_v3_run = sym<decltype(&::yomi_rt_biome_v3_run)>(h, "yomi_rt_biome_v3_run");
+            }
 
             if (r.eval_alcoves_3d && r.eval_arches_3d && r.add_overhang_recess_3d) {
                 r.loaded = true;
@@ -199,6 +219,7 @@ public:
     struct TileFeatures {
         std::vector<double> alcoves_11;
         std::vector<double> arches_10;
+        std::vector<double> hydro_12;
     };
 
     static TileFeatureCache& shared() {
@@ -252,6 +273,62 @@ public:
         }
     }
 
+    template <typename HeightFn, typename RockFn, typename OceanFn>
+    void query_chunk_features_v3(
+        const Runtime& rt,
+        double x0, double y0, double z0,
+        double x1, double y1, double z1,
+        double sea_level, int64_t world_seed,
+        HeightFn&& height_fn,
+        RockFn&& rock_fn,
+        OceanFn&& ocean_fn,
+        std::vector<double>& out_alcoves_11,
+        std::vector<double>& out_arches_10,
+        std::vector<double>& out_hydro_12
+    ) {
+        out_alcoves_11.clear();
+        out_arches_10.clear();
+        out_hydro_12.clear();
+        if (!rt.loaded || !rt.plan_tile_features) return;
+
+        constexpr double kTileM = 512.0;
+        constexpr double kPadM = 84.0;
+        const int64_t tx0 = int64_t(std::floor((x0 - kPadM) / kTileM));
+        const int64_t tx1 = int64_t(std::floor((x1 + kPadM) / kTileM));
+        const int64_t tz0 = int64_t(std::floor((z0 - kPadM) / kTileM));
+        const int64_t tz1 = int64_t(std::floor((z1 + kPadM) / kTileM));
+
+        for (int64_t tz = tz0; tz <= tz1; ++tz) {
+            for (int64_t tx = tx0; tx <= tx1; ++tx) {
+                TileFeatures tf = get_or_plan(rt, tx, tz, sea_level, world_seed, height_fn, rock_fn, ocean_fn);
+                for (size_t i = 0; i + 11 <= tf.alcoves_11.size(); i += 11) {
+                    const double* a = &tf.alcoves_11[i];
+                    const double pad = std::max(0.5 * a[6], a[5] * 1.8) + 16.0;
+                    if (x1 < a[0] - pad || x0 > a[0] + pad ||
+                        z1 < a[2] - pad || z0 > a[2] + pad ||
+                        y1 < a[1] - 18.0 || y0 > a[1] + a[7] * 1.5 + 18.0) continue;
+                    out_alcoves_11.insert(out_alcoves_11.end(), a, a + 11);
+                }
+                for (size_t i = 0; i + 10 <= tf.arches_10.size(); i += 10) {
+                    const double* a = &tf.arches_10[i];
+                    const double pad = std::max(0.5 * a[5] * 1.8, 0.5 * a[7]) + 18.0;
+                    if (x1 < a[0] - pad || x0 > a[0] + pad ||
+                        z1 < a[2] - pad || z0 > a[2] + pad ||
+                        y1 < a[1] - 14.0 || y0 > a[1] + a[6] * 1.5 + 18.0) continue;
+                    out_arches_10.insert(out_arches_10.end(), a, a + 10);
+                }
+                for (size_t i = 0; i + 12 <= tf.hydro_12.size(); i += 12) {
+                    const double* f = &tf.hydro_12[i];
+                    const double pad = std::max(0.5 * f[6], 0.5 * f[7] + f[9] * 2.2) + 20.0;
+                    if (x1 < f[1] - pad || x0 > f[1] + pad ||
+                        z1 < f[3] - pad || z0 > f[3] + pad ||
+                        y1 < f[2] - 12.0 || y0 > f[2] + f[8] * 1.6 + 22.0) continue;
+                    out_hydro_12.insert(out_hydro_12.end(), f, f + 12);
+                }
+            }
+        }
+    }
+
 private:
     struct PairHash {
         size_t operator()(const std::pair<int64_t, int64_t>& p) const noexcept {
@@ -292,7 +369,7 @@ private:
         const double cz = tz0 + 0.5 * kTileM;
 
         int rock = rock_fn(cx, cz);
-        if (rock == 0 || rock == 1) {
+        if (rock == 0 || rock == 1 || rock == 3 || rock == 5) {
             const double gx0 = tx0 - double(kMargin) * kDx;
             const double gz0 = tz0 - double(kMargin) * kDx;
             std::vector<double> h_grid(size_t(kN) * kN, 0.0);
@@ -317,6 +394,15 @@ private:
                 );
                 if (na > 0) tf.alcoves_11.assign(alc_buf, alc_buf + na * 11);
                 if (nr > 0) tf.arches_10.assign(arc_buf, arc_buf + nr * 10);
+                if (rt.plan_hydro_features && !ocean_fn(cx, cz)) {
+                    double hyd_buf[3 * 12] = {};
+                    int32_t nh = 0;
+                    rt.plan_hydro_features(
+                        h_grid.data(), nullptr, kN, kN, kDx, gx0, gz0, tx0, tz0, tx0 + kTileM, tz0 + kTileM,
+                        sea_level, t_seed + 17, hyd_buf, 3, &nh
+                    );
+                    if (nh > 0) tf.hydro_12.assign(hyd_buf, hyd_buf + nh * 12);
+                }
             }
         }
 

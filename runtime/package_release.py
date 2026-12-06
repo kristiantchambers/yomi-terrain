@@ -262,8 +262,8 @@ Libs: -L${{libdir}} -Wl,-rpath,${{libdir}} -lyomi_runtime -lyomi_caves -lyomi_ph
 int main(int argc, char** argv) {
     const char* sdk_root = (argc > 1) ? argv[1] : ".";
     const auto rt = yomi::sdk::Runtime::load_from_candidates(sdk_root);
-    if (!rt.loaded || rt.abi < 2 || !rt.carve_chunk_3d || !rt.dual_contour || !rt.surface_materials) {
-        std::fprintf(stderr, "Failed to load yomi_runtime ABI >= 2 from %s\\n", sdk_root);
+    if (!rt.loaded || rt.abi < 3 || !rt.carve_chunk_3d_v3 || !rt.dual_contour || !rt.surface_materials) {
+        std::fprintf(stderr, "Failed to load yomi_runtime ABI >= 3 from %s\\n", sdk_root);
         return 1;
     }
 
@@ -271,14 +271,14 @@ int main(int argc, char** argv) {
     auto height_at = [](double x, double z) -> double {
         return 140.0 + 55.0 * std::tanh((x - 24.0) / 14.0) + 4.0 * std::sin(z * 0.08);
     };
-    std::vector<double> alcoves_11, arches_10;
-    yomi::sdk::TileFeatureCache::shared().query_chunk_features(
+    std::vector<double> alcoves_11, arches_10, hydro_12;
+    yomi::sdk::TileFeatureCache::shared().query_chunk_features_v3(
         rt, 0.0, 80.0, 0.0, 32.0, 210.0, 32.0, 0.0, 505,
-        height_at, [](double, double) { return 1; }, [](double, double) { return false; },
-        alcoves_11, arches_10
+        height_at, [](double, double) { return 3; }, [](double, double) { return false; },
+        alcoves_11, arches_10, hydro_12
     );
 
-    const int sx = 24, sy = 36, sz = 24, pad = 10;
+    const int sx = 24, sy = 36, sz = 24, pad = 12;
     const double step = 1.5;
     std::vector<double> ht_pad(size_t(sx + 2 * pad) * size_t(sz + 2 * pad));
     for (int i = 0; i < sx + 2 * pad; ++i) {
@@ -287,15 +287,17 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 2) One-call halo-aware 3D polyhedral cliff & alcove SDF carve + Manifold Dual Contouring!
+    // 2) One-call halo-aware ABI v3 3D cliff carve + 4-ch rock weathering attributes + Manifold Dual Contouring!
     std::vector<float> sdf(size_t(sx) * sy * sz, 0.0f);
-    rt.carve_chunk_3d(
-        yomi::sdk::STYLE_SEDIMENTARY, 6.2, 0.0, 505,
+    std::vector<uint8_t> rock_attrs(size_t(sx) * sy * sz * 4, 0);
+    rt.carve_chunk_3d_v3(
+        yomi::sdk::STYLE_GRANITE_EXFOLIATION, 6.6, 0.0, 505,
         0.0, 110.0, 0.0, sx, sy, sz, step,
         ht_pad.data(), pad,
         alcoves_11.empty() ? nullptr : alcoves_11.data(), int32_t(alcoves_11.size() / 11),
         arches_10.empty() ? nullptr : arches_10.data(), int32_t(arches_10.size() / 10),
-        nullptr, sdf.data()
+        hydro_12.empty() ? nullptr : hydro_12.data(), int32_t(hydro_12.size() / 12),
+        nullptr, sdf.data(), rock_attrs.data()
     );
     YomiMeshHandle* mh = rt.dual_contour(sdf.data(), sx, sy, sz, 0.0, 110.0, 0.0, step, 0.0f, 0.20, 0);
     int32_t n_verts = rt.mesh_num_verts(mh);
@@ -317,7 +319,7 @@ int main(int argc, char** argv) {
     )
 
     (pkg_dir / "README.md").write_text(
-        f"""# Yomi-Terrain SDK v{version} (ABI v2)
+        f"""# Yomi-Terrain SDK v{version} (ABI v3)
 
 Self-contained C/C++17 gameplay runtime + 100% ANE (`.mlmodelc`), MLX (`.safetensors`), and cross-platform ONNX (`.onnx`) neural terrain cascade.
 
@@ -395,7 +397,7 @@ target_link_libraries(my_engine PRIVATE YomiTerrain::sdk)  # or YomiTerrain::run
         "schema": "yomi.terrain.pilgrim_package.v1",
         "package_name": "yomi-terrain",
         "version": version,
-        "abi_version": 2,
+        "abi_version": 3,
         "package_sha256": package_sha256,
         "paths_relative_to_package": {
             "include_dir": "include",
@@ -426,7 +428,7 @@ target_link_libraries(my_engine PRIVATE YomiTerrain::sdk)  # or YomiTerrain::run
         "schema": "yomi.terrain.release.v1",
         "name": "yomi-terrain",
         "version": version,
-        "abi_version": 2,
+        "abi_version": 3,
         "package_sha256": package_sha256,
         "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git": git_head_info(),
@@ -435,7 +437,7 @@ target_link_libraries(my_engine PRIVATE YomiTerrain::sdk)  # or YomiTerrain::run
         "total_bytes": total_bytes,
         "components": {
             "native_sdk": {
-                "abi_version": 2,
+                "abi_version": 3,
                 "headers": list(headers.keys()),
                 "libraries": list(libs.keys()),
                 "max_worker_threads": 6,
@@ -468,7 +470,7 @@ def verify_release(pkg_dir: Path) -> dict:
     expected_version = read_version()
     manifest = json.loads((pkg_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["version"] == expected_version, f"Version mismatch: {manifest['version']} != {expected_version}"
-    assert manifest["abi_version"] == 2
+    assert manifest["abi_version"] == 3
 
     # 1. Verify every SHA-256 entry in SHA256SUMS
     sums_lines = [ln.strip() for ln in (pkg_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -505,7 +507,7 @@ def verify_release(pkg_dir: Path) -> dict:
     ver_str = rt.yomi_rt_version().decode("utf-8")
     abi_ver = int(rt.yomi_rt_abi_version())
     assert ver_str == expected_version, f"C ABI version mismatch: {ver_str} != {expected_version}"
-    assert abi_ver == 2, f"C ABI int mismatch: {abi_ver}"
+    assert abi_ver == 3, f"C ABI int mismatch: {abi_ver}"
 
     # Quick 16^3 sphere Dual Contouring smoke test against staged dylib
     g = np.linspace(-4.0, 4.0, 16, dtype=np.float32)

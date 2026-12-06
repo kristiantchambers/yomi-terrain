@@ -36,7 +36,6 @@ import os
 import struct
 import sys
 import time
-import zlib
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Callable
@@ -70,123 +69,6 @@ def _macro_tent_weights_2d() -> np.ndarray:
 
 
 _MAC_TENT2D = _macro_tent_weights_2d()
-
-C60 = 128                                      # 60 m cells per 7.68 km world cell (4 x 4 per 240 m cell)
-_S60_P99_THRESH = 4.0                          # selective 60 m activation gate: p99(|s60 - up240(s240)|) > 4.0 m
-_S60_SUB_GATE = 2.0                            # 8x8 (480 m) sub-block activity threshold (m)
-_S60_QBASE = 1.05                              # base quantization step floor in 8x8 ortho-DCT norm
-_S60_EDGE_TAPER = 24.0                         # 24 cells = 1.44 km C^1 boundary taper to inactive 240 m-only cells
-
-
-def _make_dct8_matrix() -> np.ndarray:
-    k = np.arange(8, dtype=np.float64)[:, None]
-    n = np.arange(8, dtype=np.float64)[None, :]
-    mat = np.cos(np.pi * (2.0 * n + 1.0) * k / 16.0)
-    mat[0, :] *= 1.0 / math.sqrt(8.0)
-    mat[1:, :] *= math.sqrt(2.0 / 8.0)
-    return mat
-
-
-_DCT8 = _make_dct8_matrix()
-_DCT8_U, _DCT8_V = np.meshgrid(np.arange(8, dtype=np.float64), np.arange(8, dtype=np.float64), indexing="ij")
-_S60_QMAT = 1.0 + 0.28 * (_DCT8_U * _DCT8_U + _DCT8_V * _DCT8_V)
-_S60_UP96_MAT: np.ndarray | None = None
-_S60_SGRID256 = ((np.arange(C * SUB, dtype=np.float64) + 0.5) / (C * SUB) - 0.5)
-
-
-def _up240_96_to_384(a96: np.ndarray) -> np.ndarray:
-    """Exact separable cubic B-spline upsampling (96, 96) @ 240 m -> (384, 384) @ 60 m (matches lv30_inputs.up240_np)."""
-    global _S60_UP96_MAT
-    if _S60_UP96_MAT is None:
-        from scipy import ndimage
-        m, c = 96, 4
-        u = (np.arange(m * c, dtype=np.float64) + 0.5) / c - 0.5
-        mat = np.zeros((m * c, m), dtype=np.float64)
-        eye = np.eye(m, dtype=np.float64)
-        for j in range(m):
-            coef = ndimage.spline_filter1d(eye[j], order=3, mode="grid-mirror")
-            mat[:, j] = ndimage.map_coordinates(coef, [u], order=3, mode="grid-mirror", prefilter=False)
-        _S60_UP96_MAT = mat
-    a = np.asarray(a96, dtype=np.float64)
-    m0 = float(a.mean())
-    return np.matmul(np.matmul(_S60_UP96_MAT, a - m0), _S60_UP96_MAT.T) + m0
-
-
-def encode_s60_delta_cell(delta60: np.ndarray) -> bytes:
-    """Compress (128, 128) 60 m residual `s60 - up240(s240)` via 8x8 ortho-DCT + 2-bit block exponents + zlib (~2-4 KB/cell)."""
-    blks = np.asarray(delta60, dtype=np.float64).reshape(16, 8, 16, 8).transpose(0, 2, 1, 3).reshape(256, 8, 8)
-    bmax = np.max(np.abs(blks), axis=(1, 2))
-    act = bmax >= _S60_SUB_GATE
-    n_act = int(act.sum())
-    if n_act == 0:
-        return zlib.compress(np.zeros(32, dtype=np.uint8).tobytes(), level=6)
-    coefs = np.matmul(np.matmul(_DCT8, blks[act]), _DCT8.T)
-    norm_c = coefs / _S60_QMAT
-    blk_mx = np.max(np.abs(norm_c), axis=(1, 2))
-    base_scale = np.float16(max(_S60_QBASE, float(blk_mx.max()) / (127.0 * 8.0)))
-    bs_f = float(base_scale)
-    ratio = blk_mx / (127.0 * bs_f)
-    exp2 = np.where(ratio <= 1.0, 0, np.where(ratio <= 2.0, 1, np.where(ratio <= 4.0, 2, 3))).astype(np.uint8)
-    mult = (1 << exp2).astype(np.float64)[:, None, None]
-    q = np.clip(np.rint(norm_c / (bs_f * mult)), -127, 127).astype(np.int8)
-    pad_e = np.zeros(((n_act + 3) // 4) * 4, dtype=np.uint8)
-    pad_e[:n_act] = exp2
-    exp_bytes = ((pad_e[0::4]) | (pad_e[1::4] << 2) | (pad_e[2::4] << 4) | (pad_e[3::4] << 6)).tobytes()
-    payload = np.packbits(act).tobytes() + np.array([base_scale], dtype="<f2").tobytes() + exp_bytes + q.reshape(n_act, 64).T.tobytes()
-    return zlib.compress(payload, level=6)
-
-
-def decode_s60_delta_cell(comp: bytes) -> np.ndarray:
-    """Decompress bitstream from `encode_s60_delta_cell` back to (128, 128) float32 60 m residual."""
-    raw = zlib.decompress(comp)
-    act = np.unpackbits(np.frombuffer(raw, dtype=np.uint8, count=32)).astype(bool)
-    n_act = int(act.sum())
-    if n_act == 0:
-        return np.zeros((C60, C60), dtype=np.float32)
-    bs_f = float(np.frombuffer(raw, dtype="<f2", count=1, offset=32)[0])
-    n_eb = (n_act + 3) // 4
-    eb = np.frombuffer(raw, dtype=np.uint8, count=n_eb, offset=34)
-    exp_unp = np.empty(n_eb * 4, dtype=np.uint8)
-    exp_unp[0::4] = eb & 3
-    exp_unp[1::4] = (eb >> 2) & 3
-    exp_unp[2::4] = (eb >> 4) & 3
-    exp_unp[3::4] = (eb >> 6) & 3
-    mult = (1 << exp_unp[:n_act]).astype(np.float64)[:, None, None]
-    q_t = np.frombuffer(raw, dtype=np.int8, count=64 * n_act, offset=34 + n_eb).reshape(64, n_act)
-    q = q_t.T.reshape(n_act, 8, 8).astype(np.float64)
-    rec_act = np.matmul(np.matmul(_DCT8.T, q * (bs_f * mult * _S60_QMAT)), _DCT8)
-    rec_all = np.zeros((256, 8, 8), dtype=np.float32)
-    rec_all[act] = rec_act.astype(np.float32)
-    return rec_all.reshape(16, 16, 8, 8).transpose(0, 2, 1, 3).reshape(C60, C60)
-
-
-def _s60_edge_taper_mask(act3x3: np.ndarray) -> np.ndarray:
-    """Exact global Euclidean C^1 distance taper in [0, 1] on (128, 128) to any inactive cell in `act3x3` (3x3).
-    Equals 1.0 identically across active<->active cell edges and 0.0 with zero normal gradient at inactive borders."""
-    if act3x3.all():
-        return np.ones((C60, C60), dtype=np.float64)
-    yc = (np.arange(C60, dtype=np.float64) + 0.5)[:, None]
-    xc = (np.arange(C60, dtype=np.float64) + 0.5)[None, :]
-    d_min = np.full((C60, C60), _S60_EDGE_TAPER, dtype=np.float64)
-    for dz in (-1, 0, 1):
-        if dz == -1:
-            dy = yc
-        elif dz == 1:
-            dy = C60 - yc
-        else:
-            dy = np.zeros((C60, 1), dtype=np.float64)
-        for dx in (-1, 0, 1):
-            if act3x3[dz + 1, dx + 1]:
-                continue
-            if dx == -1:
-                dx_a = xc
-            elif dx == 1:
-                dx_a = C60 - xc
-            else:
-                dx_a = np.zeros((1, C60), dtype=np.float64)
-            d_min = np.minimum(d_min, np.hypot(dy, dx_a))
-    t = np.clip(d_min * (1.0 / _S60_EDGE_TAPER), 0.0, 1.0)
-    return t * t * (3.0 - 2.0 * t)
 
 
 @numba.njit(cache=True)
@@ -686,7 +568,6 @@ class WorldStore240Source:
         use_world_drainage: bool = True,
         sharpen_soft_dem: bool = True,
         flatten_inland_lakes: bool = True,
-        enable_selective_60m: bool = True,
         family_override: str | Callable[[float, float], str | None] | None = None,
         block_cache_size: int = 96,
     ):
@@ -698,7 +579,6 @@ class WorldStore240Source:
         self.use_world_drainage = bool(use_world_drainage)
         self.sharpen_soft_dem = bool(sharpen_soft_dem)
         self.flatten_inland_lakes = bool(flatten_inland_lakes)
-        self.enable_selective_60m = bool(enable_selective_60m)
         self.family_override = family_override
         self.rivers_world_m: list[dict] = []
 
@@ -725,10 +605,6 @@ class WorldStore240Source:
         self._area_macro_cache: collections.OrderedDict[tuple[int, int, int, int], tuple[np.ndarray, np.ndarray, int, int]] = collections.OrderedDict()
         self._area_tile_cache: collections.OrderedDict[tuple[int, int], np.ndarray] = collections.OrderedDict()
         self._mars_fam_cache: collections.OrderedDict[tuple[int, int], dict[str, float]] = collections.OrderedDict()
-        self._real30_mmap: np.ndarray | None = None
-        self._s60_raw_cache: collections.OrderedDict[tuple[int, int], tuple[bool, np.ndarray | None, int, float]] = collections.OrderedDict()
-        self._s60_tile_cache: collections.OrderedDict[tuple[int, int], tuple[np.ndarray, np.ndarray] | None] = collections.OrderedDict()
-        self._s60_up240_cache: collections.OrderedDict[tuple[int, int], np.ndarray] = collections.OrderedDict()
         self._trunk_by_recv: dict[tuple[int, int], list[tuple[int, int, float]]] | None = None
         self._strata_tables: np.ndarray | None = None
         self._strata_means: np.ndarray | None = None
@@ -1571,192 +1447,6 @@ class WorldStore240Source:
         if float(beds.max()) <= 1e-4:
             return None
         return beds
-
-    # ---- Selective 60 m Adaptive Store (`~2.2 GB` world-r77-real / `~4.8 GB` 100%-covered 2.78M land cells) ----
-
-    def _ensure_real30(self) -> np.ndarray | None:
-        if self._real30_mmap is not None:
-            return self._real30_mmap
-        p = self.world_dir / "real30.npy"
-        if not p.exists() or not EARTH30.exists():
-            return None
-        self._real30_mmap = np.load(p, mmap_mode="r")
-        return self._real30_mmap
-
-    def _bilinear_7km_60(self, arr: np.ndarray, gz60_0: int, gx60_0: int, nz60: int, nx60: int) -> np.ndarray:
-        """Bilinear sample of a `(H7, W7)` 7.68 km world grid at 60 m cell centres."""
-        vz = np.clip((np.arange(gz60_0, gz60_0 + nz60, dtype=np.float64) + 0.5) / C60 - 0.5 - self.orig_z, 0.0, self.H7 - 1.0)
-        vx = np.clip((np.arange(gx60_0, gx60_0 + nx60, dtype=np.float64) + 0.5) / C60 - 0.5 - self.orig_x, 0.0, self.W7 - 1.0)
-        z0 = np.minimum(np.floor(vz).astype(np.int64), self.H7 - 2)
-        x0 = np.minimum(np.floor(vx).astype(np.int64), self.W7 - 2)
-        fz = (vz - z0)[:, None]
-        fx = (vx - x0)[None, :]
-        v00 = arr[np.ix_(z0, x0)].astype(np.float64)
-        v01 = arr[np.ix_(z0, x0 + 1)].astype(np.float64)
-        v10 = arr[np.ix_(z0 + 1, x0)].astype(np.float64)
-        v11 = arr[np.ix_(z0 + 1, x0 + 1)].astype(np.float64)
-        return (1.0 - fz) * ((1.0 - fx) * v00 + fx * v01) + fz * ((1.0 - fx) * v10 + fx * v11)
-
-    def _up240_cell_60(self, tz: int, tx: int) -> np.ndarray:
-        """Canonical world-aligned (128, 128) @ 60 m cubic B-spline upsample of `sample_240` for cell `(tz, tx)`
-        using a full 32-cell (7.68 km) 240 m margin (`(2 - sqrt(3))^32 < 2e-19` -> exact float64 seam parity!)."""
-        key = (int(tz), int(tx))
-        hit = self._s60_up240_cache.get(key)
-        if hit is not None:
-            self._s60_up240_cache.move_to_end(key)
-            return hit
-        s240_96 = self.sample_240((int(tx) - 1) * C, (int(tz) - 1) * C, 3 * C, 3 * C)
-        up = np.ascontiguousarray(_up240_96_to_384(s240_96)[C60:2 * C60, C60:2 * C60], dtype=np.float64)
-        self._s60_up240_cache[key] = up
-        self._s60_up240_cache.move_to_end(key)
-        while len(self._s60_up240_cache) > 128:
-            self._s60_up240_cache.popitem(last=False)
-        return up
-
-    def _get_s60_raw_cell(self, tz: int, tx: int) -> tuple[bool, np.ndarray | None, int, float]:
-        """Evaluate & cache `(active, delta60_decoded, compressed_bytes, p99_m)` for 7.68 km world cell `(tz, tx)`.
-        Returns `(False, None, 0, 0.0)` in O(1) on Mars, ocean, procedural cells, or smooth Earth (`p99 <= 4.0 m`)."""
-        key = (int(tz), int(tx))
-        hit = self._s60_raw_cache.get(key)
-        if hit is not None:
-            self._s60_raw_cache.move_to_end(key)
-            return hit
-
-        iz, ix = int(tz) - self.orig_z, int(tx) - self.orig_x
-        val: tuple[bool, np.ndarray | None, int, float] = (False, None, 0, 0.0)
-        if 0 <= iz < self.H7 and 0 <= ix < self.W7:
-            if int(self.soft_dem_u8[iz, ix]) == 0 and int(self.weight_u8[iz, ix]) > 0:
-                r30 = self._ensure_real30()
-                if r30 is not None:
-                    ent = np.asarray(r30[iz, ix], dtype=np.float64)
-                    if ent[7] > 0.0 and math.isfinite(ent[0]) and math.isfinite(ent[1]):
-                        real240_96 = self._read_layer_cached("real", self.real_dir, (int(tz) - 1) * C, (int(tx) - 1) * C, 3 * C, 3 * C)
-                        if np.isfinite(real240_96).all():
-                            core240 = real240_96[C:2 * C, C:2 * C]
-                            is_flat_sea = (not bool(self.land7[iz, ix])) and float(np.ptp(core240)) < 0.05
-                            if not is_flat_sea:
-                                fu = _S60_SGRID256[:, None]
-                                fv = _S60_SGRID256[None, :]
-                                lat = ent[0] + fu * ent[2] + fv * ent[4]
-                                lon = (ent[1] + fu * ent[3] + fv * ent[5] + 180.0) % 360.0 - 180.0
-                                h30_e, cov = ground30(lat, lon)
-                                if float(cov.mean()) >= 0.90:
-                                    h30_lifted = np.where(h30_e != 0.0, h30_e + np.float32(ent[6]), np.float32(0.0))
-                                    h60_earth = h30_lifted.reshape(C60, 2, C60, 2).mean(axis=(1, 3), dtype=np.float64)
-                                    if abs(float(h60_earth.mean()) - float(core240.mean())) <= OTHER_BODY_M:
-                                        up60_real = _up240_96_to_384(real240_96)[C60:2 * C60, C60:2 * C60]
-                                        delta60 = h60_earth - up60_real
-                                        p99 = float(np.percentile(np.abs(delta60), 99))
-                                        if p99 > _S60_P99_THRESH:
-                                            comp = encode_s60_delta_cell(delta60)
-                                            dec = decode_s60_delta_cell(comp)
-                                            val = (True, dec, len(comp), p99)
-                                        else:
-                                            val = (False, None, 0, p99)
-
-        self._s60_raw_cache[key] = val
-        self._s60_raw_cache.move_to_end(key)
-        while len(self._s60_raw_cache) > 512:
-            self._s60_raw_cache.popitem(last=False)
-        return val
-
-    def s60_cell_stats(self, tz: int, tx: int) -> dict:
-        """Inspect selective 60 m codec activation, `p99(|s60 - up240|)` (m), and exact compressed byte size for `(tz, tx)`."""
-        act, _, nbytes, p99 = self._get_s60_raw_cell(tz, tx)
-        return {"tz": int(tz), "tx": int(tx), "active": bool(act), "p99_m": round(float(p99), 3), "compressed_bytes": int(nbytes)}
-
-    def _get_s60_assembled_cell(self, tz: int, tx: int) -> tuple[np.ndarray, np.ndarray] | None:
-        """Assemble cached `(s60_cell, w60_cell)` (`float32` `(128, 128)`) with exact global Euclidean C^1 border taper."""
-        key = (int(tz), int(tx))
-        if key in self._s60_tile_cache:
-            val = self._s60_tile_cache[key]
-            self._s60_tile_cache.move_to_end(key)
-            return val
-        act, delta60_q, _, _ = self._get_s60_raw_cell(tz, tx)
-        if not act or delta60_q is None:
-            self._s60_tile_cache[key] = None
-            while len(self._s60_tile_cache) > 256:
-                self._s60_tile_cache.popitem(last=False)
-            return None
-
-        act3x3 = np.empty((3, 3), dtype=bool)
-        for dz in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                act3x3[dz + 1, dx + 1] = True if (dz == 0 and dx == 0) else self._get_s60_raw_cell(tz + dz, tx + dx)[0]
-        w_edge = _s60_edge_taper_mask(act3x3)
-        if self.blend_model:
-            wt60 = self._bilinear_7km_60(self.weight_u8, int(tz) * C60, int(tx) * C60, C60, C60) * (1.0 / 255.0)
-            w_tot = np.clip(w_edge * wt60, 0.0, 1.0)
-        else:
-            w_tot = w_edge
-        w60_cell = np.ascontiguousarray(w_tot, dtype=np.float32)
-        up60 = self._up240_cell_60(tz, tx)
-        s60_f = up60 + w_tot * delta60_q.astype(np.float64)
-        lk = self.lake_level_grid(float(int(tx) * C60 * 60), float(int(tz) * C60 * 60), 60.0, C60, C60)
-        if lk is not None:
-            bw, zl = lk
-            zf = zl.astype(np.float64)
-            t_lk = np.clip((s60_f - zf - 0.25) / 1.5, 0.0, 1.0)
-            s60_f = s60_f + (bw.astype(np.float64) * (1.0 - t_lk * t_lk * (3.0 - 2.0 * t_lk))) * (zf - s60_f)
-        s60_cell = np.ascontiguousarray(s60_f, dtype=np.float32)
-        res = (s60_cell, w60_cell)
-        self._s60_tile_cache[key] = res
-        self._s60_tile_cache.move_to_end(key)
-        while len(self._s60_tile_cache) > 256:
-            self._s60_tile_cache.popitem(last=False)
-        return res
-
-    def sample_60_selective(self, ox60: int, oz60: int, w60: int, h60: int) -> tuple[np.ndarray, np.ndarray] | None:
-        """Read selective 60 m `(s60, w60_mask)` (`float32` `(h60, w60)`) at signed global 60 m cell corner `(ox60, oz60)`.
-
-        - Exact `2x2` block-mean of `earth30` (`128x128` per `7.68 km` cell), round-tripped through `encode_s60_delta_cell` /
-          `decode_s60_delta_cell` (`8x8` frequency-shaped ortho-DCT + 2-bit block exponents + `zlib`, `~2.15 GB` across
-          `world-r77-real` and `~4.8 GB` if 100% of Pilgrim's `2.78M` land cells were real-covered).
-        - Activates strictly on rugged Earth cells where `p99(|s60 - up240(s240)|) > 4.0 m`, returning `None` in `O(1)`
-          on smooth basins (e.g. Death Valley `1.26 m`), ocean, Mars (`soft_dem_u8 > 0`), and procedural cells.
-        - `w60_mask` applies an exact global Euclidean `C^1` smoothstep taper (`1.44 km`) to `0.0` at every inactive
-          `7.68 km` border, guaranteeing `0.000000 m` seam steps AND `0.00000000 m` query-overlap parity.
-        """
-        if not self.enable_selective_60m or w60 <= 0 or h60 <= 0:
-            return None
-        ox, oz, w, h = int(ox60), int(oz60), int(w60), int(h60)
-        tz0, tz1 = oz // C60, (oz + h - 1) // C60
-        tx0, tx1 = ox // C60, (ox + w - 1) // C60
-
-        any_active = False
-        for tz in range(tz0, tz1 + 1):
-            for tx in range(tx0, tx1 + 1):
-                if self._get_s60_raw_cell(tz, tx)[0]:
-                    any_active = True
-                    break
-            if any_active:
-                break
-        if not any_active:
-            return None
-
-        s60 = np.empty((h, w), dtype=np.float32)
-        w60_mask = np.zeros((h, w), dtype=np.float32)
-        for tz in range(tz0, tz1 + 1):
-            za = max(oz, tz * C60)
-            zb = min(oz + h, (tz + 1) * C60)
-            for tx in range(tx0, tx1 + 1):
-                xa = max(ox, tx * C60)
-                xb = min(ox + w, (tx + 1) * C60)
-                dz0, dz1 = za - oz, zb - oz
-                dx0, dx1 = xa - ox, xb - ox
-                sz0, sz1 = za - tz * C60, zb - tz * C60
-                sx0, sx1 = xa - tx * C60, xb - tx * C60
-                assembled = self._get_s60_assembled_cell(tz, tx)
-                if assembled is not None:
-                    sc, wc = assembled
-                    s60[dz0:dz1, dx0:dx1] = sc[sz0:sz1, sx0:sx1]
-                    w60_mask[dz0:dz1, dx0:dx1] = wc[sz0:sz1, sx0:sx1]
-                else:
-                    up60 = self._up240_cell_60(tz, tx)
-                    s60[dz0:dz1, dx0:dx1] = up60[sz0:sz1, sx0:sx1].astype(np.float32)
-        if float(w60_mask.max()) <= 1e-5:
-            return None
-        return s60, w60_mask
 
 
 # --- the 30 m tiles -------------------------------------------------------------------------------------------------
